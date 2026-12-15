@@ -946,7 +946,8 @@ impl rustls::client::danger::ServerCertVerifier for TakesAny {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        pingora::tls::CryptoProvider::get_default()
+            .unwrap()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -991,10 +992,14 @@ async fn connect_tls(
     host: &str,
 ) -> std::io::Result<pingora::tls::ClientTlsStream<tokio::net::TcpStream>> {
     pingora::tls::install_default_crypto_provider();
-    let mut config = pingora::tls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TakesAny))
-        .with_no_client_auth();
+    let mut config = pingora::tls::ClientConfig::builder_with_provider(
+        pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(TakesAny))
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await

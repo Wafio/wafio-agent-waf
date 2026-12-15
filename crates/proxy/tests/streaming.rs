@@ -1,5 +1,6 @@
-//! A response with no length up front (chunked, or ended by the upstream closing) reaches the
-//! client piece by piece while the upstream is still sending it.
+//! A response with no length up front (chunked, or ended by the upstream closing), or one longer
+//! than the agent reads whole, reaches the client piece by piece while the upstream is still
+//! sending it.
 
 mod common;
 
@@ -241,4 +242,41 @@ async fn the_upstream_timeout_is_an_idle_one_once_the_body_flows() {
     );
     let cut = within("the cut", read_chunk(&mut c)).await;
     assert!(cut.is_err(), "the closing chunk came: {cut:?}");
+}
+
+#[tokio::test]
+async fn a_long_body_with_a_length_is_relayed_as_it_arrives() {
+    // Over the 8 MiB a route without a cache reads whole.
+    const LEN: usize = 9 << 20;
+    const FIRST: usize = 1 << 20;
+    let release = Arc::new(Notify::new());
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {LEN}\r\n\r\n"
+    );
+    let up = scripted_upstream(
+        vec![
+            Step::Send([head.as_bytes(), &[b'a'; FIRST][..]].concat()),
+            Step::Wait(release.clone()),
+            Step::Send(vec![b'b'; LEN - FIRST]),
+        ],
+        false,
+    )
+    .await;
+    let (_h, s) = start(up, "").await;
+    let mut c = BufReader::new(s);
+    c.get_mut().write_all(&get("/big")).await.unwrap();
+    let (line, headers) = within("the head", read_head(&mut c))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.split(' ').nth(1), Some("200"));
+    assert_eq!(
+        header(&headers, "content-length"),
+        Some(LEN.to_string().as_str())
+    );
+    release.notify_one();
+    let mut body = vec![0; LEN];
+    within("the body", c.read_exact(&mut body)).await.unwrap();
+    assert!(body[..FIRST].iter().all(|&b| b == b'a'));
+    assert!(body[FIRST..].iter().all(|&b| b == b'b'));
 }

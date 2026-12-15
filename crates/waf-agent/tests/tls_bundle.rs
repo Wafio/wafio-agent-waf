@@ -226,9 +226,13 @@ fn client_config(authority: Vec<u8>) -> Arc<ClientConfig> {
     pingora::tls::install_default_crypto_provider();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(authority)).unwrap();
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(
+        pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     // A resumed session skips the server's certificate, so a test that asks which one a new
     // handshake gets must not resume.
@@ -1746,7 +1750,8 @@ impl rustls::client::danger::ServerCertVerifier for TakesAny {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        pingora::tls::CryptoProvider::get_default()
+            .unwrap()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1754,10 +1759,14 @@ impl rustls::client::danger::ServerCertVerifier for TakesAny {
 
 fn client_taking_any() -> Arc<ClientConfig> {
     pingora::tls::install_default_crypto_provider();
-    let mut config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TakesAny))
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(
+        pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(TakesAny))
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Arc::new(config)

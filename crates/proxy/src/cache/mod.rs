@@ -210,6 +210,10 @@ impl Settings {
         }
     }
 
+    pub(crate) fn max_object_bytes(&self) -> u64 {
+        self.max_object_bytes
+    }
+
     fn rule_for(&self, path: &[u8]) -> Option<&CacheRule> {
         self.rules
             .iter()

@@ -346,10 +346,12 @@ pub fn chain_pem(chain: &[CertificateDer<'_>]) -> Vec<u8> {
 /// browser never offers it, a certificate authority validating a name offers only it.
 pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Arc<ServerConfig> {
     pingora::tls::install_default_crypto_provider();
-    let mut config =
-        ServerConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
+    let provider = CryptoProvider::get_default().expect("the crypto provider was just installed");
+    let mut config = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+        .expect("the crypto provider has TLS 1.2 and 1.3 cipher suites")
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
     config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec(), b"http/1.1".to_vec()];
     Arc::new(config)
 }

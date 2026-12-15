@@ -148,6 +148,12 @@ impl OutboundResponse {
         !skips_content_length(self.status) && matches!(self.declared_length, Some((n, _)) if n < 0)
     }
 
+    /// Whether the body's declared length is over `limit` bytes.
+    pub fn body_longer_than(&self, limit: usize) -> bool {
+        !skips_content_length(self.status)
+            && matches!(self.declared_length, Some((n, _)) if usize::try_from(n).is_ok_and(|n| n > limit))
+    }
+
     /// Whether the upstream sent the body chunked.
     pub fn upstream_chunked(&self) -> bool {
         matches!(self.declared_length, Some((-1, _)))

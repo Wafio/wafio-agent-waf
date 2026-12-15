@@ -315,7 +315,7 @@
       "name": "invalid UTF-8",
       "in": {
         "enabled": false,
-        "root": "/var/www/\ufffd",
+        "root": "/var/www/�",
         "missing": "",
         "max_age_s": 0
       },
