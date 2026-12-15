@@ -149,9 +149,13 @@ impl Pki {
         let mut roots = RootCertStore::empty();
         let ca = CertificateDer::from_pem_slice(&fs::read(self.path("ca.crt")).unwrap()).unwrap();
         roots.add(ca).unwrap();
-        let mut config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(
+            pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(config)
     }

@@ -589,11 +589,16 @@ async fn tls_to_proxy(
     tcp: tokio::net::TcpStream,
     host: &str,
 ) -> Result<pingora::tls::ClientTlsStream<tokio::net::TcpStream>, String> {
-    use pingora::tls::{ClientConfig, RootCertStore, ServerName, TlsConnector, version};
+    use pingora::tls::{
+        ClientConfig, CryptoProvider, RootCertStore, ServerName, TlsConnector, version,
+    };
     pingora::tls::install_default_crypto_provider();
     let mut roots = RootCertStore::empty();
     pingora::tls::load_platform_certs_incl_env_into_store(&mut roots).map_err(|e| e.to_string())?;
-    let config = ClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
+    let provider = CryptoProvider::get_default().ok_or("no TLS crypto provider")?;
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+        .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;

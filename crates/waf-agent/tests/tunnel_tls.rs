@@ -25,10 +25,14 @@ fn acceptor() -> TlsAcceptor {
     )
     .unwrap()
     .expect("fixture certificate and key");
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let config = ServerConfig::builder_with_provider(
+        pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
     TlsAcceptor::from(Arc::new(config))
 }
 
