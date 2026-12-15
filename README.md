@@ -249,7 +249,8 @@ connections.
   event stream is open-ended, like a session, and would keep the backend busy through the whole maintenance window.
 - Every other streamed body (a chunked download, an export, a streamed API answer) finishes. It is a request that started before
   maintenance; cutting it hands the visitor a broken file, and the upstream timeout already ends a stalled one. Answers with a
-  `Content-Length` are read whole before they are sent and are not affected. A request that is still waiting for its answer (a long
+  `Content-Length` of at most 8 MiB (or the app's cache `max_object_bytes`, when larger) are read whole before they are sent and
+  are not affected; a longer one is streamed and finishes like the others. A request that is still waiting for its answer (a long
   poll, for example) gets it, within the app's upstream timeout.
 - When the listener stops, which a reload (SIGUSR2) and a shutdown do and removing the app from the bundle does, every open WebSocket
   session gets close 1001 with the reason `Going away`. After a reload the old process never learns of a later bundle, so it closes
@@ -764,7 +765,8 @@ to the answers the agent reads whole from an HTTP or FastCGI application.
   only when it is smaller.
 - What is compressed: `text/*` except `text/event-stream`, JSON, JavaScript, XML, WebAssembly, any `+json` or `+xml` type,
   `image/svg+xml` and the fonts `font/ttf`, `font/otf` and `application/vnd.ms-fontobject`, when the answer has a body of at least
-  `min_bytes` and at most 8 MiB. Not compressed: a streamed answer (no length up front, only counted), the agent's own pages, answers
+  `min_bytes` and at most 8 MiB. Not compressed: a streamed answer (no length up front, or a length over 8 MiB that
+  the app's cache would not keep; only counted), the agent's own pages, answers
   to `HEAD`, `1xx`, `204`, `206`, `304`, an answer with `Content-Range`, `Cache-Control: no-transform` or a `Content-Encoding` other
   than `identity`, and any other type (images, video, archives, PDF).
 - A compressed answer has its `Content-Length` computed again, a strong `ETag` made weak (`W/`), `Accept-Ranges` dropped and
@@ -955,7 +957,7 @@ bucket, and the application's own gzip answer is the copy. An application that a
 what the application said without the headers of the connection (`Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
 `Upgrade`), `Date`, `Age` and `X-Cache`, with compression's changes: compression runs before the copy is made, so each bucket has its own copy.
 The response header rules (`resp_headers`) run on every answer as it is sent, FastCGI pages and copies included, so a change to them reaches stored
-copies at once. A path's `response_decrypt_aes` and `response_field_rules` run on HTTP and FastCGI answers alike; such a path is never cached. The copy is written behind the answer: the visitor does not wait for the disk.
+copies at once. A path's `response_decrypt_aes` and `response_field_rules` run on HTTP and FastCGI answers alike; such a path is never cached, and an HTTP answer it rewrites is read whole up to 64 MiB (a longer one is a `502`). The copy is written behind the answer: the visitor does not wait for the disk.
 
 **A copy that is fresh** is sent with `Age` (the age the application gave plus the time here). `HEAD` is answered from the copy of a `GET`.
 `If-None-Match` (weak comparison, `*`), else `If-Modified-Since` against the copy's `Last-Modified`, gives `304` with the headers a `304`

@@ -2,10 +2,12 @@
 //! the client request plus the hop-by-hop strip, the body (field rules applied), the Host mode,
 //! client headers, `X-Forwarded-Host/Proto` and the route's request-header rules; sent with
 //! Pingora's `Connector` after analysis, with the route's connection cap and wait, the upstream
-//! timeout and the one retry on a stale connection. The response is read whole into an
+//! timeout and at most one retry ([`may_retry`]). The response is read whole into an
 //! [`OutboundResponse`], except a body with no length up front (chunked, or ended by the
-//! upstream closing): that one is a [`Streamed`] answer, relayed piece by piece as it arrives.
+//! upstream closing) or one longer than [`whole_limit`]: that one is a [`Streamed`] answer,
+//! relayed piece by piece as it arrives.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -354,16 +356,36 @@ async fn peer_for(route: &Route, t: &HttpTarget) -> pingora::Result<HttpPeer> {
     Ok(peer)
 }
 
-fn retryable(e: &Error) -> bool {
-    // A refused or unroutable connection, a bad header and a failed TLS handshake are not retried.
-    !matches!(
+/// Whether a failed exchange is sent once more. Never after a timeout, when the upstream may still
+/// be working on the request. A request that went out whole only when its method is idempotent
+/// (RFC 9110 9.2.2): a POST the upstream may have acted on is not repeated.
+fn may_retry(e: &Error, method: &Method, sent: bool) -> bool {
+    let last = matches!(
         e.etype(),
         ErrorType::ConnectRefused
             | ErrorType::ConnectNoRoute
             | ErrorType::InvalidHTTPHeader
             | ErrorType::TLSHandshakeFailure
-    )
+            | ErrorType::ReadTimedout
+            | ErrorType::WriteTimedout
+            | ErrorType::Custom(RESPONSE_TOO_LARGE)
+    );
+    !last && (!sent || method.is_idempotent())
 }
+
+/// The largest body with a length up front that is read whole: the most compression or the
+/// route's cache would use. A longer one is relayed as it arrives.
+fn whole_limit(route: &Route) -> usize {
+    let cached = route
+        .cache_active()
+        .map_or(0, |(s, _)| s.max_object_bytes());
+    crate::compress::MAX_BODY.max(usize::try_from(cached).unwrap_or(usize::MAX))
+}
+
+/// The most a body read whole may hold. Only a path whose rules rewrite the response body reads
+/// one that is longer than [`whole_limit`] or has no length up front.
+const WHOLE_BODY_MAX: usize = crate::cache::MAX_OBJECT_BYTES as usize;
+const RESPONSE_TOO_LARGE: &str = "upstream response body over the size limit";
 
 /// Informational responses accepted in front of the final one.
 const INTERIM_RESPONSE_LIMIT: usize = 100;
@@ -429,7 +451,7 @@ pub(crate) enum Forwarded {
 }
 
 /// One exchange: the response read whole, or with `stream` its head only when the body has no
-/// length up front.
+/// length up front or is longer than [`whole_limit`]. `sent` is set once the request went out whole.
 async fn exchange(
     shared: &Shared,
     route: &Route,
@@ -437,6 +459,7 @@ async fn exchange(
     head: &RequestHeader,
     body: &[u8],
     stream: bool,
+    sent: &AtomicBool,
 ) -> pingora::Result<Exchange> {
     let (mut up, _reused) = shared.connector.get_http_session(peer).await?;
     up.write_request_header(Box::new(head.clone())).await?;
@@ -444,6 +467,7 @@ async fn exchange(
         up.write_request_body(body.to_vec().into(), true).await?;
     }
     up.finish_request_body().await?;
+    sent.store(true, Ordering::Relaxed);
     up.read_response_header().await?;
     // Every 1xx but 101 (100 Continue, 103 Early Hints, …) is skipped, up to the interim response
     // limit; the next one is an error.
@@ -485,7 +509,10 @@ async fn exchange(
         // The answer of a 101 has no body; the connection is no longer HTTP.
         return Ok(Exchange::Whole(out));
     }
-    if stream && out.body_unframed() && head.method != Method::HEAD {
+    if stream
+        && head.method != Method::HEAD
+        && (out.body_unframed() || out.body_longer_than(whole_limit(route)))
+    {
         // The whole-exchange deadline ends here; from now on only the idle one applies, per read.
         if !route.upstream_unlimited {
             up.set_read_timeout(Some(route.upstream_timeout));
@@ -494,6 +521,12 @@ async fn exchange(
     }
     let mut whole = Vec::new();
     while let Some(chunk) = up.read_response_body().await? {
+        if whole.len() + chunk.len() > WHOLE_BODY_MAX {
+            return Err(Error::explain(
+                ErrorType::Custom(RESPONSE_TOO_LARGE),
+                RESPONSE_TOO_LARGE,
+            ));
+        }
         whole.extend_from_slice(&chunk);
     }
     out.body = whole.into();
@@ -506,8 +539,8 @@ async fn exchange(
     Ok(Exchange::Whole(out))
 }
 
-/// Sends the request and reads the response, retried once. `stream`: a body with no length up
-/// front is not read here.
+/// Sends the request and reads the response, retried once when [`may_retry`] allows. `stream`: a
+/// body with no length up front or longer than [`whole_limit`] is not read here.
 pub(crate) async fn forward_http(
     shared: &Shared,
     route: &Route,
@@ -535,13 +568,14 @@ pub(crate) async fn forward_http(
         }
     };
     let peer = peer_for(route, t).await.map_err(|e| e.to_string())?;
+    let sent = AtomicBool::new(false);
     let attempt = || async {
         if route.upstream_unlimited {
-            exchange(shared, route, &peer, &head, body, stream).await
+            exchange(shared, route, &peer, &head, body, stream, &sent).await
         } else {
             match tokio::time::timeout(
                 route.upstream_timeout,
-                exchange(shared, route, &peer, &head, body, stream),
+                exchange(shared, route, &peer, &head, body, stream, &sent),
             )
             .await
             {
@@ -551,7 +585,7 @@ pub(crate) async fn forward_http(
         }
     };
     let res = match attempt().await {
-        Err(e) if retryable(&e) => attempt().await,
+        Err(e) if may_retry(&e, &head.method, sent.load(Ordering::Relaxed)) => attempt().await,
         r => r,
     };
     match res {
