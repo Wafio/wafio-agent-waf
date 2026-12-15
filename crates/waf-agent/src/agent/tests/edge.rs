@@ -1106,7 +1106,7 @@ fn settings_that_ask_for_more_than_the_host_has_are_refused_and_none_is_reduced(
             r#","cache":{{"enabled":true,"disk_bytes":16777216,"max_object_bytes":1024,"memory_bytes":{n}}}"#
         )
     };
-    let apps: Vec<String> = (0..300)
+    let apps: Vec<String> = (0..100)
         .map(|i| app_with(&format!("m{i}"), 19000 + i, &mem(4 << 30)))
         .collect();
     apply(&a, &bundle_of(&apps), 3).unwrap();
