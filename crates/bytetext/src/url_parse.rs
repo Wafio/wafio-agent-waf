@@ -170,7 +170,7 @@ impl Url {
         split_host_and_port(&self.host).0
     }
 
-    /// The query with its errors dropped, as (key, values) in first-seen key order, so callers
+    /// The query without its pairs that hold a `;`, as (key, values) in first-seen key order, so callers
     /// that stop at the first hit get a deterministic one (`crate::url::parse_query` returns
     /// sorted keys instead).
     pub fn query(&self) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
@@ -187,12 +187,8 @@ impl Url {
                 continue;
             }
             let (k, v, _) = cut(key, b"=");
-            let (Ok(k), Ok(v)) = (
-                crate::url::unescape_query_component(k),
-                crate::url::unescape_query_component(v),
-            ) else {
-                continue;
-            };
+            let k = crate::url::decode_query_component(k).into_owned();
+            let v = crate::url::decode_query_component(v).into_owned();
             match m.iter_mut().find(|(ek, _)| *ek == k) {
                 Some((_, vals)) => vals.push(v),
                 None => m.push((k, vec![v])),
@@ -407,6 +403,7 @@ mod tests {
             vec![
                 (b"b".to_vec(), vec![b"1".to_vec(), b"3".to_vec()]),
                 (b"a".to_vec(), vec![b"2".to_vec()]),
+                (b"c".to_vec(), vec![b"%zz".to_vec()]),
                 (b"e".to_vec(), vec![Vec::new()])
             ]
         );

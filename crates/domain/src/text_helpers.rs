@@ -4,7 +4,7 @@
 pub use wafio_bytetext::CodePoint;
 pub use wafio_bytetext::strings::{eq_ignore_case, to_lowercase, trim_whitespace};
 pub use wafio_bytetext::unicode::is_space;
-pub use wafio_bytetext::url::unescape_query_component;
+pub use wafio_bytetext::url::decode_query_component;
 pub use wafio_bytetext::utf8::{
     REPLACEMENT_CODE_POINT, decode_code_point, decode_last_code_point, is_valid as is_valid_utf8,
     push_code_point,
