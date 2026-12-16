@@ -3,7 +3,7 @@
 
 use wafio_bytetext::pattern::CompiledRegex;
 use wafio_bytetext::strings::{eq_ignore_case, replace_all, trim_whitespace};
-use wafio_bytetext::url::unescape_query_component;
+use wafio_bytetext::url::decode_query_component;
 use wafio_domain::json_text::append_quoted_string;
 use wafio_domain::{
     AnalysisResult, Headers, IncomingRequest, MatchEvidence, redact_guessed_cookie,
@@ -285,7 +285,7 @@ pub fn injection_fields_for_header_log(headers: &Headers) -> Vec<u8> {
             if v.is_empty() {
                 continue;
             }
-            let decoded = unescape_query_component(v).unwrap_or_else(|_| v.clone());
+            let decoded = decode_query_component(v).into_owned();
             let engine = engine();
             if !(engine.header_value_looks_suspicious(v)
                 || engine.header_value_looks_suspicious(&decoded))
@@ -303,9 +303,7 @@ pub fn injection_fields_for_header_log(headers: &Headers) -> Vec<u8> {
                 // So do ?access_token= and ;jsessionid= of the referring URL.
                 "Referer" => {
                     display = redact_stored_uri(v, &MatchEvidence::default());
-                    if let Ok(dec) = unescape_query_component(&display) {
-                        display = dec;
-                    }
+                    display = decode_query_component(&display).into_owned();
                 }
                 _ => {}
             }

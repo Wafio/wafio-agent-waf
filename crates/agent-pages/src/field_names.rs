@@ -5,43 +5,9 @@ use crate::json_tree::JValue;
 use wafio_bytetext::strings::{eq_ignore_case, split, trim_start_chars};
 use wafio_bytetext::utf8::count_code_points;
 
-fn is_hex_digit(c: u8) -> bool {
-    c.is_ascii_hexdigit()
-}
-
-fn hex_digit_value(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        _ => 0,
-    }
-}
-
-/// '+' and valid %XX decoded, anything else kept literally.
+/// '+' is a space, valid %XX escapes decoded, invalid kept.
 pub fn unescape_form_leniently(s: &[u8]) -> Vec<u8> {
-    if !s.contains(&b'%') && !s.contains(&b'+') {
-        return s.to_vec();
-    }
-    let mut b = Vec::with_capacity(s.len());
-    push_form_unescaped(&mut b, s);
-    b
-}
-
-fn push_form_unescaped(b: &mut Vec<u8>, s: &[u8]) {
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        if c == b'+' {
-            b.push(b' ');
-        } else if c == b'%' && i + 2 < s.len() && is_hex_digit(s[i + 1]) && is_hex_digit(s[i + 2]) {
-            b.push(hex_digit_value(s[i + 1]) << 4 | hex_digit_value(s[i + 2]));
-            i += 2;
-        } else {
-            b.push(c);
-        }
-        i += 1;
-    }
+    wafio_bytetext::url::decode_query_component(s).into_owned()
 }
 
 /// Case-insensitive, PHP-mangled, NUL-cut and array-element spellings.
@@ -84,13 +50,12 @@ impl FormKeyMatcher {
         if k.len() < self.min_len || k.len() > self.max_len {
             return false;
         }
-        let mut owned = Vec::new();
-        let mut key: &[u8] = if urlencoded {
-            push_form_unescaped(&mut owned, k);
-            &owned
+        let owned = if urlencoded {
+            wafio_bytetext::url::decode_query_component(k)
         } else {
-            k
+            std::borrow::Cow::Borrowed(k)
         };
+        let mut key: &[u8] = &owned;
         if let Some(i) = key.iter().position(|&c| c == 0) {
             key = &key[..i];
         }

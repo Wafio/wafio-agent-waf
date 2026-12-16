@@ -1,14 +1,13 @@
 //! Decision secret redaction of request headers, query strings and URIs. Idempotent: redacting an already
 //! redacted decision with the same evidence changes nothing. Body redaction is in `decision_redact_body`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::decision_redact_body::unescape_json_string;
 use crate::request::AnalysisResult;
-use crate::text_helpers::{
-    eq_ignore_case, to_lowercase, trim_whitespace, unescape_query_component,
-};
-use wafio_bytetext::url::unescape_path_segment;
+use crate::text_helpers::{decode_query_component, eq_ignore_case, to_lowercase, trim_whitespace};
+use wafio_bytetext::url::decode_path_segment;
 
 /// Replaces a credential value; the name is kept.
 pub const DECISION_REDACTED_MARKER: &str = "[redacted]";
@@ -246,8 +245,8 @@ impl Evidence {
             if !d.contains(&b'%') && !d.contains(&b'+') {
                 break;
             }
-            match unescape_query_component(&d) {
-                Ok(u) if u != d => {
+            match decode_query_component(&d) {
+                Cow::Owned(u) if u != d => {
                     if u == f {
                         return true;
                     }
@@ -599,13 +598,13 @@ pub fn resembles_attack_payload(v: &[u8]) -> bool {
     if has_token_shape(v) {
         return contains(v, b"../");
     }
-    if v.contains(&b'%')
-        && let Ok(dec) = unescape_path_segment(v)
-        && has_token_shape(&dec)
-    {
-        return contains(&dec, b"../");
+    if v.contains(&b'%') {
+        let dec = decode_path_segment(v);
+        if has_token_shape(&dec) {
+            return contains(&dec, b"../");
+        }
     }
-    let decoded = unescape_query_component(v).unwrap_or_else(|_| v.to_vec());
+    let decoded = decode_query_component(v);
     header_value_looks_suspicious(v)
         || header_value_looks_suspicious(&decoded)
         || has_strong_attack_shape(&decoded)
@@ -641,11 +640,11 @@ pub fn infer_query_match_source(raw_query: &[u8]) -> Vec<u8> {
         if name.is_empty() {
             continue;
         }
-        let name = unescape_query_component(name).unwrap_or_else(|_| name.to_vec());
+        let name = decode_query_component(name);
         if name.is_empty() || is_sensitive_field_name(&name) || !resembles_attack_payload(val) {
             continue;
         }
-        return [b"query:", name.as_slice()].concat();
+        return [b"query:", name.as_ref()].concat();
     }
     b"query".to_vec()
 }
@@ -709,7 +708,7 @@ fn count_query_pairs(q: &[u8], target: &[u8]) -> usize {
             if is_redaction_marker(val) {
                 return false;
             }
-            unescape_query_component(name).unwrap_or_else(|_| name.to_vec()) == target
+            *decode_query_component(name) == *target
         })
         .count()
 }
@@ -726,7 +725,7 @@ fn value_of_query_pair(
     if !has_value || val.is_empty() || is_redaction_marker(val) {
         return None;
     }
-    let dn = unescape_query_component(name).unwrap_or_else(|_| name.to_vec());
+    let dn = decode_query_component(name);
     if !is_sensitive_field_name(&dn) {
         return None;
     }
@@ -765,7 +764,7 @@ fn redact_path_parameters(p: &[u8]) -> Vec<u8> {
             Some((n, v)) => (n, v, true),
             None => (seg, &b""[..], false),
         };
-        let dn = unescape_path_segment(name).unwrap_or_else(|_| name.to_vec());
+        let dn = decode_path_segment(name);
         if ok
             && !val.is_empty()
             && !is_redaction_marker(val)

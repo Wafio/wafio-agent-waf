@@ -3,42 +3,9 @@
 use crate::custom_rules_v2::DynamicJson;
 use wafio_domain::text_helpers::eq_ignore_case;
 
-fn is_hex_digit(c: u8) -> bool {
-    c.is_ascii_hexdigit()
-}
-
-fn hex_digit_value(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        _ => c - b'A' + 10,
-    }
-}
-
 /// '+' is a space, valid %XX escapes decoded, invalid kept.
 pub fn unescape_form_leniently(s: &[u8]) -> Vec<u8> {
-    if !s.contains(&b'%') && !s.contains(&b'+') {
-        return s.to_vec();
-    }
-    let mut b = Vec::with_capacity(s.len());
-    push_form_unescaped(&mut b, s);
-    b
-}
-
-fn push_form_unescaped(b: &mut Vec<u8>, s: &[u8]) {
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        if c == b'+' {
-            b.push(b' ');
-        } else if c == b'%' && i + 2 < s.len() && is_hex_digit(s[i + 1]) && is_hex_digit(s[i + 2]) {
-            b.push(hex_digit_value(s[i + 1]) << 4 | hex_digit_value(s[i + 2]));
-            i += 2;
-        } else {
-            b.push(c);
-        }
-        i += 1;
-    }
+    wafio_bytetext::url::decode_query_component(s).into_owned()
 }
 
 /// FormKeyMatcher: whether a form key names a field, the way apps bind it.
@@ -79,12 +46,11 @@ impl FormKeyMatcher {
         if k.len() < self.min_len || k.len() > self.max_len {
             return false;
         }
-        let mut key = Vec::with_capacity(k.len());
-        if urlencoded {
-            push_form_unescaped(&mut key, k);
+        let mut key = if urlencoded {
+            unescape_form_leniently(k)
         } else {
-            key.extend_from_slice(k);
-        }
+            k.to_vec()
+        };
         if let Some(i) = key.iter().position(|&c| c == 0) {
             key.truncate(i);
         }

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use wafio_bytetext::strings::to_lowercase_cow;
 use wafio_bytetext::strings::{eq_ignore_case, to_lowercase, to_uppercase, trim_whitespace};
-use wafio_bytetext::url::unescape_query_component_cow;
+use wafio_bytetext::url::decode_query_component;
 use wafio_domain::{
     ANALYZE_METHOD_BODY_LIMIT, ANALYZE_METHOD_BOT, ANALYZE_METHOD_CONTENT_SCAN,
     ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_ERROR, ANALYZE_METHOD_GEO, ANALYZE_METHOD_POLICY,
@@ -30,15 +30,15 @@ use crate::ratelimit::RateLimitStore;
 use crate::script_rules::{ScriptRunner, mark_script_incomplete, merge_coverage_flags};
 use crate::uninspected::{UnscannedContentFloor, apply_uninspected_action};
 
-/// Query-component unescape of `s` (`%` escapes and `+`), or the input unchanged on error.
+/// Query-component unescape of `s` (`%` escapes and `+`); a malformed escape stays as text.
 pub fn decode_or_keep_url_escapes(s: &[u8]) -> Vec<u8> {
     decode_or_keep_url_escapes_cow(s).into_owned()
 }
 
-/// `decode_or_keep_url_escapes` that borrows `s` back when nothing decodes (no `%` escape, no `+`) or
-/// the decode fails; for a caller that only reads the result.
+/// `decode_or_keep_url_escapes` that borrows `s` back when nothing decodes (no `%` escape, no `+`), for a caller
+/// that only reads the result.
 pub fn decode_or_keep_url_escapes_cow(s: &[u8]) -> Cow<'_, [u8]> {
-    unescape_query_component_cow(s).unwrap_or(Cow::Borrowed(s))
+    decode_query_component(s)
 }
 
 /// Whether the lower-cased `name` equals `lower` (which holds no ASCII upper case): an ASCII

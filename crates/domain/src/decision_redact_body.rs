@@ -6,16 +6,14 @@ use crate::decision_redact::{
     is_sensitive_field_name, redact_query_pairs, resembles_attack_payload,
 };
 use crate::text_helpers::{
-    CodePoint, REPLACEMENT_CODE_POINT, eq_ignore_case, is_valid_utf8, push_code_point,
-    to_lowercase, trim_whitespace, unescape_query_component,
+    CodePoint, REPLACEMENT_CODE_POINT, decode_query_component, eq_ignore_case, is_valid_utf8,
+    push_code_point, to_lowercase, trim_whitespace,
 };
 
-/// URL-decodes a key carrying '%'; keys that do not decode are kept.
+/// URL-decodes a key carrying '%'.
 fn decode_percent_json_key(key: &[u8]) -> Vec<u8> {
-    if key.contains(&b'%')
-        && let Ok(d) = unescape_query_component(key)
-    {
-        return d;
+    if key.contains(&b'%') {
+        return decode_query_component(key).into_owned();
     }
     key.to_vec()
 }

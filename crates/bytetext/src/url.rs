@@ -102,6 +102,48 @@ pub fn unescape_path_segment_cow(s: &[u8]) -> Result<Cow<'_, [u8]>, UrlError> {
     unescape_cow(s, false)
 }
 
+/// What a server that tolerates a malformed escape reads (PHP, Python, Node's querystring): every whole `%XX` decoded,
+/// any other `%` kept as text. Text that is inspected is decoded this way, so that one stray `%` hides nothing.
+fn decode(s: &[u8], plus_is_space: bool) -> Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let (mut copied, mut i) = (0, 0);
+    while let Some(k) = memchr::memchr2(b'%', b'+', &s[i..]) {
+        i += k;
+        let (byte, width) = match s[i..] {
+            [b'%', a, b, ..] if is_hex_digit(a) && is_hex_digit(b) => {
+                (hex_digit_value(a) << 4 | hex_digit_value(b), 3)
+            }
+            [b'+', ..] if plus_is_space => (b' ', 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let t = out.get_or_insert_with(|| Vec::with_capacity(s.len()));
+        t.extend_from_slice(&s[copied..i]);
+        t.push(byte);
+        i += width;
+        copied = i;
+    }
+    match out {
+        Some(mut t) => {
+            t.extend_from_slice(&s[copied..]);
+            Cow::Owned(t)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
+
+/// `%XX` decoded and `+` → space, a malformed `%` kept as text; borrows `s` back when nothing decodes.
+pub fn decode_query_component(s: &[u8]) -> Cow<'_, [u8]> {
+    decode(s, true)
+}
+
+/// Like [`decode_query_component`] but `+` stays `+`.
+pub fn decode_path_segment(s: &[u8]) -> Cow<'_, [u8]> {
+    decode(s, false)
+}
+
 /// `%XX` decoded, `+` → space; a malformed `%` is an error.
 pub fn unescape_query_component(s: &[u8]) -> Result<Vec<u8>, UrlError> {
     unescape(s, true)
@@ -222,6 +264,39 @@ mod tests {
             b"a bA"
         );
         assert!(unescape_query_component_cow(b"%zz").is_err());
+    }
+
+    #[test]
+    fn a_malformed_escape_hides_nothing_around_it() {
+        for (s, query, path) in [
+            (&b"a%20b+c"[..], &b"a b c"[..], &b"a b+c"[..]),
+            (b"%3Cb%3E%", b"<b>%", b"<b>%"),
+            (b"%zz%3Cb%3E%4", b"%zz<b>%4", b"%zz<b>%4"),
+            (b"%%33c", b"%3c", b"%3c"),
+            (b"100% a+b", b"100% a b", b"100% a+b"),
+        ] {
+            assert_eq!(decode_query_component(s), query);
+            assert_eq!(decode_path_segment(s), path);
+        }
+        assert!(matches!(
+            decode_query_component(b"100% of it"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(decode_path_segment(b"a+b"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_lenient_decoder_agrees_with_the_strict_one_on_well_formed_text() {
+        for s in [&b"a%20b+c%2B"[..], b"%ff%00", b"", b"plain", b"%25%32%35"] {
+            assert_eq!(
+                decode_query_component(s).as_ref(),
+                unescape_query_component(s).unwrap()
+            );
+            assert_eq!(
+                decode_path_segment(s).as_ref(),
+                unescape_path_segment(s).unwrap()
+            );
+        }
     }
 
     #[test]
