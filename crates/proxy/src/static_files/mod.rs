@@ -575,7 +575,7 @@ fn refusal(status: u16) -> Done {
 /// `308` to the same path with a final slash, for a directory asked for without one. The
 /// location is the public path, re-quoted, so no byte of the request can end the header line or
 /// name another host.
-fn add_slash(req: &InboundRequest) -> Done {
+pub(crate) fn add_slash(req: &InboundRequest) -> OutboundResponse {
     let mut r = OutboundResponse::new(308);
     let mut location = Vec::with_capacity(req.forward_path.len() + req.query.len() + 2);
     push_escaped_path(&mut location, &req.forward_path);
@@ -585,8 +585,7 @@ fn add_slash(req: &InboundRequest) -> Done {
         push_forward_query(&mut location, &req.query);
     }
     r.set(b"Location", &location);
-    crate::metrics::count_static(308, 0);
-    Done::Respond(r)
+    r
 }
 
 /// The folder's answer for `req`, or `None` when the request is the application's: a file that is
@@ -624,7 +623,10 @@ pub(crate) async fn serve(
     };
     let hit = match outcome {
         Outcome::Missing => return own.then(|| refusal(404)),
-        Outcome::Slash => return Some(add_slash(req)),
+        Outcome::Slash => {
+            crate::metrics::count_static(308, 0);
+            return Some(Done::Respond(add_slash(req)));
+        }
         Outcome::Hit(hit) => hit,
     };
     let mut response = head_of(&hit, head, folder.spec.max_age_s);

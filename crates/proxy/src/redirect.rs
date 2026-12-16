@@ -74,7 +74,7 @@ pub(crate) fn https_location(host: &str, port: u16, target: &[u8]) -> Vec<u8> {
 
 /// What follows `prefix` in `path`: `/` when nothing does, the rest when it starts with `/`, and
 /// `None` when the path is not under the prefix (`/shopping` is not under `/shop`).
-fn below_prefix<'a>(prefix: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn below_prefix<'a>(prefix: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     match path.strip_prefix(prefix)? {
         [] => Some(b"/"),
         rest if rest.starts_with(b"/") => Some(rest),
@@ -82,33 +82,37 @@ fn below_prefix<'a>(prefix: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     }
 }
 
-/// Whether the route has a path prefix and the request is for a path outside it. Such a request
-/// is answered `404` and never reaches the application: it would arrive under a path that no
-/// rule written for the public one covers (`/admin` for the page that is public at
-/// `/shop/admin`). The path is the one the pipeline inspects, decoded with its dot segments
-/// resolved, so `/shop/../admin` is outside `/shop`.
+/// Whether the route has a path prefix and the request is for a path outside it that no other
+/// backend has. Such a request is answered `404` and never reaches the application: it would
+/// arrive under a path that no rule written for the public one covers (`/admin` for the page that
+/// is public at `/shop/admin`). The path is the one the pipeline inspects, decoded with its dot
+/// segments resolved, so `/shop/../admin` is outside `/shop`.
 pub(crate) fn outside_prefix(route: &Route, req: &InboundRequest) -> bool {
-    let prefix = route.proxy_config.strip_path_prefix.as_bytes();
+    let prefix = route.backend(&req.forward_path).strip.as_bytes();
     !prefix.is_empty() && below_prefix(prefix, &req.forward_path).is_none()
 }
 
-/// The decoded path the application sees: the request path with the route's path prefix taken
-/// off (as for [`upstream_target`]), else the path as it is.
-pub(crate) fn app_path<'a>(route: &Route, req: &'a InboundRequest) -> &'a [u8] {
-    let prefix = route.proxy_config.strip_path_prefix.as_bytes();
+/// `path` with `prefix` taken off, or as it is when there is no prefix or it is outside it.
+pub(crate) fn without_prefix<'a>(prefix: &str, path: &'a [u8]) -> &'a [u8] {
     if prefix.is_empty() {
-        return &req.forward_path;
+        return path;
     }
-    below_prefix(prefix, &req.forward_path).unwrap_or(&req.forward_path)
+    below_prefix(prefix.as_bytes(), path).unwrap_or(path)
 }
 
-/// The request target the upstream gets: the public one, with the route's path prefix taken off
+/// The decoded path the backend sees: the request path with what its backend is not sent taken
+/// off (as for [`upstream_target`]), else the path as it is.
+pub(crate) fn app_path<'a>(route: &Route, req: &'a InboundRequest) -> &'a [u8] {
+    without_prefix(&route.backend(&req.forward_path).strip, &req.forward_path)
+}
+
+/// The request target the backend gets: the public one, with the prefix of its backend taken off
 /// when the path equals it or goes on with `/` (`/` when nothing is left). The prefix is matched
 /// on the decoded path, dot segments already resolved. Every request gets the short path, one
 /// that asks for an upgrade included: the client never decides which path the application sees.
 /// A path outside the prefix never gets here (`outside_prefix`); it is left as it is.
 pub(crate) fn upstream_target<'a>(route: &Route, req: &'a InboundRequest) -> Cow<'a, [u8]> {
-    let prefix = route.proxy_config.strip_path_prefix.as_bytes();
+    let prefix = route.backend(&req.forward_path).strip.as_bytes();
     if prefix.is_empty() {
         return Cow::Borrowed(&req.forward_request_target);
     }

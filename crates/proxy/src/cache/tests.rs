@@ -144,6 +144,43 @@ fn is_bypass(plan: &Plan) -> bool {
     matches!(plan, Plan::Bypass)
 }
 
+/// What a path runs may not be what it says: a script that is never kept stays so under the name of
+/// its folder, and an answer that may come from the wrong page is not kept.
+#[test]
+fn the_script_that_runs_has_a_say_in_the_plan() {
+    let rules = vec![
+        bypass("/blog/private.php"),
+        bypass("/blog/me/index.php"),
+        keep("/blog/", 60, false),
+    ];
+    let s = site(Some(with_rules(rules)), "", &[]);
+    for (target, runs, never) in [
+        ("/blog/me/", None, false),
+        (
+            "/blog/me/",
+            Some(FcgiScript::Index(b"/blog/me/index.php".to_vec())),
+            true,
+        ),
+        (
+            "/blog/you/",
+            Some(FcgiScript::Index(b"/blog/you/index.php".to_vec())),
+            false,
+        ),
+        (
+            "/blog/x.php/",
+            Some(FcgiScript::Named(b"/blog/private.php".to_vec())),
+            true,
+        ),
+        ("/blog/me/", Some(FcgiScript::Unknown), true),
+        ("/blog/me", Some(FcgiScript::AddSlash), false),
+    ] {
+        let mut req = get(target, "");
+        req.fcgi_script = runs;
+        let plan = planned(&s, &req);
+        assert_eq!(is_bypass(&plan), never, "{target} {:?}", req.fcgi_script);
+    }
+}
+
 // The settings.
 
 #[test]
@@ -1241,6 +1278,7 @@ async fn a_request_that_leads_keeps_the_copy_enter_read_and_reads_nothing_again(
         book: Arc::default(),
         edge: EdgeStats::default(),
         disk: DiskGate::new(4, Duration::from_secs(5)),
+        site_roots: DiskGate::new(4, Duration::from_secs(5)),
         cache: None,
     });
     let peer = client();

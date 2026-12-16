@@ -244,6 +244,36 @@ async fn a_handshake_outside_the_path_prefix_never_reaches_the_upstream() {
     assert!(head.starts_with("GET /ws?room=1 HTTP/1.1"), "{head}");
 }
 
+/// A path with an HTTP backend takes a handshake in an app whose own upstream is FastCGI, and its
+/// frames are inspected as any others are.
+#[tokio::test]
+async fn a_path_of_a_fastcgi_app_takes_a_handshake_for_its_http_backend() {
+    let (up, echo) = echo_upstream().await;
+    let (fcgi, php) = fake_fcgi().await;
+    let mut a = fcgi_app(free_port(), format!("fcgi://{fcgi}"), "/srv", "");
+    a.proxy_config = format!(
+        r#"{{"host_header":{{"mode":"upstream"}},"path_upstreams":[{{"path":"/app","upstream_url":"http://{up}"}},{{"path":"/cut","upstream_url":"http://{up}","strip_path":true}}]}}"#
+    )
+    .into_bytes();
+    let (h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+    for (sent, seen) in [("/app/key?v=7", "/app/key?v=7"), ("/cut/ws", "/ws")] {
+        let c = ws_client(proxy, sent, &[]).await.unwrap();
+        c.send_data_message(1, b"hi").await.unwrap();
+        assert_eq!(c.next_data_message().await.unwrap(), (1, b"hi".to_vec()));
+        let head = echo.heads.lock().unwrap().last().unwrap().clone();
+        assert!(head.starts_with(&format!("GET {seen} HTTP/1.1")), "{head}");
+        assert!(head.contains(&format!("Host: {up}")), "{head}");
+    }
+    let c = ws_client(proxy, "/app/key", &[]).await.unwrap();
+    c.send_data_message(1, b"wafio-test-sql").await.unwrap();
+    assert!(c.next_data_message().await.is_err(), "the frame is blocked");
+    assert_eq!(s(&h.last_event().action), "block");
+    // The app's own upstream still gets a handshake as a plain request.
+    assert!(ws_client(proxy, "/apple", &[]).await.is_err());
+    assert_eq!(php.params.lock().unwrap().len(), 1);
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn blocked_handshake_and_origin_check_never_reach_upstream() {
     let (up, echo) = echo_upstream().await;

@@ -550,17 +550,13 @@ pub(crate) async fn forward_http(
     stream: bool,
 ) -> Result<Forwarded, String> {
     // The connection cap and the wait for a free slot (0 = no wait): no slot is an error.
-    let permit = match route.connection_slots.clone().try_acquire_owned() {
+    let permit = match t.slots.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) if route.connection_wait.is_zero() => {
             return Err("no free connections available to host".into());
         }
         Err(_) => {
-            match tokio::time::timeout(
-                route.connection_wait,
-                route.connection_slots.clone().acquire_owned(),
-            )
-            .await
+            match tokio::time::timeout(route.connection_wait, t.slots.clone().acquire_owned()).await
             {
                 Ok(Ok(p)) => p,
                 _ => return Err("timeout while waiting for a free connection to host".into()),

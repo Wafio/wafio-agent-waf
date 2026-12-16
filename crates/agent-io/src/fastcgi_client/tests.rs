@@ -137,7 +137,7 @@ async fn a_failed_write_is_not_retried() {
     for keep_conn in [false, true] {
         let (pool, flags) = fake_pool_with(1, keep_conn, true, FastCgiDeadlines::default());
         let err = pool
-            .send_request(b"POST", b"/", b"h", b"r", &[], b"body")
+            .send_request(b"POST", b"/", None, b"h", b"r", &[], b"body")
             .await
             .unwrap_err();
         assert_eq!(err, "broken pipe");
@@ -367,6 +367,7 @@ fn build_cgi_variables_sets_http_host() {
     let params = p.build_cgi_variables(
         b"GET",
         b"/?a=1",
+        None,
         b"www.example.com",
         b"203.0.113.7",
         &lines(&[("X-Forwarded-Proto", "https"), ("User-Agent", "t")]),
@@ -397,7 +398,7 @@ fn build_cgi_variables_drops_httpoxy_proxy_header() {
         ("proxy", "x"),
         ("X-Proxy", "ok"),
     ]);
-    let m = as_map(&p.build_cgi_variables(b"GET", b"/", b"h", b"1.2.3.4", &h, b"", 0));
+    let m = as_map(&p.build_cgi_variables(b"GET", b"/", None, b"h", b"1.2.3.4", &h, b"", 0));
     assert!(!m.contains_key("HTTP_PROXY"), "{m:?}");
     assert_eq!(m["HTTP_X_PROXY"], "ok");
 }
@@ -424,6 +425,7 @@ fn build_cgi_variables_script_and_headers() {
     let params = p.build_cgi_variables(
         b"POST",
         b"/../../etc/x.php?q",
+        None,
         b"h:8080",
         b"1.2.3.4",
         &h,
@@ -451,11 +453,124 @@ fn build_cgi_variables_script_and_headers() {
     assert!(!m.contains_key("HTTP_CONTENT_TYPE") && !m.contains_key("HTTPS"));
     let mut bare = FastCgiConnectionPool::new("tcp", "x", 1, FastCgiDeadlines::default());
     Arc::get_mut(&mut bare).unwrap().index = b"index.php".to_vec();
-    let m = as_map(&bare.build_cgi_variables(b"GET", b"/a/b", b"h", b"r", &[], b"", 0));
+    let m = as_map(&bare.build_cgi_variables(b"GET", b"/a/b", None, b"h", b"r", &[], b"", 0));
     assert_eq!(
         (m["SCRIPT_FILENAME"].as_str(), m["SCRIPT_NAME"].as_str()),
         ("/index.php", "/a/b")
     );
+}
+
+fn pool_at(root: &str, index: &str) -> Arc<FastCgiConnectionPool> {
+    parse_upstream_spec(
+        "fcgi:unix:/run/app.sock",
+        root,
+        index,
+        false,
+        1,
+        FastCgiDeadlines::default(),
+    )
+    .unwrap()
+}
+
+/// A script is known by the ending of the index file, so a server of another language runs its own
+/// files; `.php` always counts, as it did before.
+#[test]
+fn the_ending_of_the_index_file_says_what_a_script_is() {
+    for (index, path, script) in [
+        ("index.php", "/a.php", true),
+        ("index.php", "/a.pl", false),
+        ("index.pl", "/a.pl", true),
+        ("index.pl", "/a.php", true),
+        ("index.pl", "/a.plx", false),
+        ("cgi/start.fcgi", "/a.fcgi", true),
+        ("app", "/a.php", true),
+        ("app", "/app", false),
+        ("v1.2/app", "/x.2/app", false),
+    ] {
+        let p = pool_at("/srv", index);
+        assert_eq!(p.names_script(path.as_bytes()), script, "{index} {path}");
+        let m =
+            as_map(&p.build_cgi_variables(b"GET", path.as_bytes(), None, b"h", b"r", &[], b"", 0));
+        let runs = if script {
+            path.to_owned()
+        } else {
+            format!("/{index}")
+        };
+        assert_eq!(
+            (m["SCRIPT_NAME"].as_str(), m["SCRIPT_FILENAME"].as_str()),
+            (runs.as_str(), format!("/srv{runs}").as_str()),
+            "{index} {path}"
+        );
+    }
+}
+
+#[test]
+fn the_script_on_a_path_is_the_first_one_it_passes() {
+    for (index, path, script) in [
+        ("index.php", "/a.php", Some("/a.php")),
+        ("index.php", "/a.php/", Some("/a.php")),
+        ("index.php", "/a.php/b.php", Some("/a.php")),
+        ("index.php", "/a.php/b.php/c/d.php/", Some("/a.php")),
+        ("index.php", "/x.y/a.php/b.php", Some("/x.y/a.php")),
+        ("index.pl", "/a.pl/b.php", Some("/a.pl")),
+        // The index of the site root answers these.
+        ("index.php", "/a.php/b", None),
+        ("index.php", "/a.pl/", None),
+        ("index.php", "/a/", None),
+        ("index.php", "/", None),
+    ] {
+        let p = pool_at("/srv", index);
+        let got = p.script_on(path.as_bytes());
+        assert_eq!(got, script.map(str::as_bytes), "{index} {path}");
+    }
+}
+
+#[test]
+fn a_folder_script_sets_the_script_and_leaves_the_request_uri() {
+    let p = pool_at("/srv", "index.php");
+    let script = Some(&b"/caf\xc3\xa9/index.php"[..]);
+    let m =
+        as_map(&p.build_cgi_variables(b"GET", b"/caf%C3%A9/?a=1", script, b"h", b"r", &[], b"", 0));
+    assert_eq!(m["SCRIPT_FILENAME"], "/srv/caf\u{e9}/index.php");
+    assert_eq!(m["SCRIPT_NAME"], "/caf\u{e9}/index.php");
+    assert_eq!(
+        (m["REQUEST_URI"].as_str(), m["QUERY_STRING"].as_str()),
+        ("/caf%C3%A9/?a=1", "a=1")
+    );
+}
+
+#[test]
+fn a_folder_index_is_a_file_below_the_site_root() {
+    let dir = std::env::temp_dir().join(format!("wafio-fcgi-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("site/blog")).unwrap();
+    std::fs::create_dir_all(dir.join("site/odd/index.php")).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(dir.join("site/blog/index.php"), "").unwrap();
+    std::fs::write(dir.join("out/index.php"), "").unwrap();
+    std::os::unix::fs::symlink(dir.join("out"), dir.join("site/linked")).unwrap();
+    let root = dir.join("site");
+    // The index of the app may sit in a folder itself: only its name counts below another.
+    for index in ["index.php", "blog/index.php"] {
+        let p = pool_at(root.to_str().unwrap(), index);
+        for (path, found) in [
+            (&b"/blog/"[..], true),
+            (b"/blog", true),
+            (b"/linked/", true),
+            (b"/odd/", false),
+            (b"/none/", false),
+            (b"/blog/index.php/", false),
+            (b"/../out/", false),
+            (b"/blog/../../out/", false),
+            (b"/blog\0/", false),
+        ] {
+            assert_eq!(p.has_folder_index(path), found, "{path:?}");
+        }
+        let long = [&b"/"[..], &[b'a'; 5000]].concat();
+        assert!(!p.has_folder_index(&long));
+    }
+    assert!(!pool_at("", "index.php").has_folder_index(b"/blog/"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -578,11 +693,24 @@ fn parse_upstream_forms() {
         (p.address.as_str(), p.site_root.as_slice()),
         ("php:9001", &b"/a"[..])
     );
+    for (stored, want) in [
+        ("fcgi:127.0.0.1:9001", "127.0.0.1:9001"),
+        ("fcgi:php", "php:9000"),
+        ("fcgi:[::1]:9001", "[::1]:9001"),
+    ] {
+        let p = parse_upstream_spec(stored, "", "", false, 4, FastCgiDeadlines::default()).unwrap();
+        assert_eq!(
+            (p.network.as_str(), p.address.as_str()),
+            ("tcp", want),
+            "{stored}"
+        );
+    }
     for bad in [
         "http://x",
         "fcgi:unix:",
         "fcgi:unix::",
         "fcgi:",
+        "fcgi:/path",
         "fcgi:///path",
     ] {
         assert!(
@@ -796,6 +924,7 @@ async fn do_request_against_fake_responder() {
         .send_request(
             b"POST",
             b"/up.php?a=1",
+            None,
             b"site",
             b"203.0.113.9",
             &headers,
@@ -827,7 +956,7 @@ async fn each_request_gets_its_own_connection_and_flags_zero() {
         FastCgiConnectionPool::new("tcp", &fpm.addr.to_string(), 4, FastCgiDeadlines::default());
     for _ in 0..2 {
         let resp = pool
-            .send_request(b"GET", b"/", b"site", b"203.0.113.9", &[], b"")
+            .send_request(b"GET", b"/", None, b"site", b"203.0.113.9", &[], b"")
             .await
             .unwrap();
         assert_eq!(resp.status, 201);
@@ -870,7 +999,7 @@ async fn a_record_for_another_request_fails_the_request() {
             FastCgiDeadlines::default(),
         );
         let err = pool
-            .send_request(b"GET", b"/", b"h", b"r", &[], b"")
+            .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
             .await
             .unwrap_err();
         assert_eq!(
@@ -903,7 +1032,7 @@ fn kept_upstream(fpm: &FakeFpm) -> Arc<FastCgiConnectionPool> {
 
 /// One GET through `pool`.
 async fn get_once(pool: &Arc<FastCgiConnectionPool>) -> Result<FastCgiReply, String> {
-    pool.send_request(b"GET", b"/", b"site", b"203.0.113.9", &[], b"")
+    pool.send_request(b"GET", b"/", None, b"site", b"203.0.113.9", &[], b"")
         .await
 }
 
@@ -913,7 +1042,15 @@ async fn a_kept_connection_is_reused_and_every_request_has_its_own_random_id() {
     let pool = kept_upstream(&fpm);
     let body = vec![b'x'; 70_000];
     let first = pool
-        .send_request(b"POST", b"/up.php", b"site", b"203.0.113.9", &[], &body)
+        .send_request(
+            b"POST",
+            b"/up.php",
+            None,
+            b"site",
+            b"203.0.113.9",
+            &[],
+            &body,
+        )
         .await
         .unwrap();
     assert_eq!((first.status, first.body), (201, body));
@@ -1081,7 +1218,7 @@ async fn read_timeout_and_dial_error() {
         },
     );
     let err = pool
-        .send_request(b"GET", b"/", b"h", b"r", &[], b"")
+        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
         .await
         .unwrap_err();
     assert_eq!(err, "fcgi: read header: timed out");
@@ -1097,7 +1234,7 @@ async fn read_timeout_and_dial_error() {
         FastCgiDeadlines::default(),
     );
     let err = dead
-        .send_request(b"GET", b"/", b"h", b"r", &[], b"")
+        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
         .await
         .unwrap_err();
     assert!(

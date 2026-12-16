@@ -21,14 +21,14 @@ use wafio_agent_pages::challenge::ChallengeSettings;
 use wafio_application::AnalyzeConfig;
 use wafio_domain::text_helpers::quote;
 use wafio_domain::{
-    ProxyConfig, is_unlimited, parse_maintenance, parse_proxy_config, strip_path_prefix_fault,
-    timeout_or_default_ms,
+    ProxyConfig, is_unlimited, parse_maintenance, parse_proxy_config, path_upstreams_fault,
+    strip_path_prefix_fault, timeout_or_default_ms,
 };
 
 use crate::cache::{AppCache, CacheSpec, RouteCache, Settings};
 use crate::cert_store::BookChange;
 use crate::maintenance::MaintenanceRoute;
-use crate::redirect::MainHost;
+use crate::redirect::{MainHost, below_prefix};
 use crate::signed_in::SessionNames;
 use crate::static_files::{StaticFolder, StaticSpec};
 
@@ -128,8 +128,18 @@ impl fmt::Debug for TlsSite {
     }
 }
 
+/// What answers the requests of a route, or of one path of it.
+pub(crate) struct Backend {
+    /// The address as configured, for the log.
+    pub upstream: String,
+    pub target: Target,
+    /// The start of the public path that is not sent on: `strip_path_prefix` for the app's own
+    /// upstream, the path itself for a path that is taken off. Empty = nothing is taken off.
+    pub strip: String,
+}
+
 pub(crate) enum Target {
-    Http(HttpTarget),
+    Http(Arc<HttpTarget>),
     Fcgi(Arc<FastCgiConnectionPool>),
 }
 
@@ -140,6 +150,9 @@ pub(crate) struct HttpTarget {
     pub host: String,
     /// `Some(path)` for a unix-socket upstream.
     pub unix: Option<String>,
+    /// The connection cap (`max_conns`), for this backend alone: one that hangs does not take the
+    /// connections of another.
+    pub slots: Arc<Semaphore>,
     /// Resolved per dial with a one-minute DNS cache.
     dns: Mutex<Option<(Instant, SocketAddr)>>,
 }
@@ -165,7 +178,6 @@ impl HttpTarget {
 /// A built route: the app's upstream, limits and analysis setup.
 pub struct Route {
     pub(crate) app_id: String,
-    pub(crate) upstream: String,
     pub(crate) mode: String,
     pub(crate) proxy_config: ProxyConfig,
     pub(crate) ws: WsAppPolicy,
@@ -184,14 +196,16 @@ pub struct Route {
     pub(crate) cache: Option<RouteCache>,
     /// The cookie names the app says are sessions.
     pub(crate) session: SessionNames,
-    pub(crate) target: Target,
+    /// The app's own upstream.
+    pub(crate) main: Backend,
+    /// The paths another backend answers, the longest first.
+    pub(crate) paths: Vec<(String, Backend)>,
     /// `timeouts.upstream_ms` resolved (default 30 s); ignored when `upstream_unlimited`.
     pub(crate) upstream_timeout: Duration,
     pub(crate) upstream_unlimited: bool,
     /// `timeouts.connect_ms` (default 3 s when unset or unlimited).
     pub(crate) connect_deadline: Duration,
-    /// Upstream connection cap and how long a request waits for a slot.
-    pub(crate) connection_slots: Arc<Semaphore>,
+    /// How long a request waits for a free connection of its backend.
     pub(crate) connection_wait: Duration,
     /// How long an idle upstream connection is kept.
     pub(crate) idle_connection_timeout: Duration,
@@ -214,19 +228,28 @@ impl Route {
         self.main_host.is_some() || !self.proxy_config.strip_path_prefix.is_empty()
     }
 
-    /// The HTTP upstream's address (resolved per dial, one-minute DNS cache).
-    pub(crate) async fn target_address(&self) -> std::io::Result<SocketAddr> {
-        match &self.target {
-            Target::Http(t) => t.resolve().await,
-            Target::Fcgi(_) => Err(std::io::Error::other("FastCGI route")),
-        }
+    /// The backend that has `path` for itself, `None` when the app's own upstream answers it.
+    /// `path` is the one the pipeline inspects: decoded, dot segments resolved.
+    pub(crate) fn path_backend(&self, path: &[u8]) -> Option<&Backend> {
+        self.paths
+            .iter()
+            .find(|(prefix, _)| below_prefix(prefix.as_bytes(), path).is_some())
+            .map(|(_, backend)| backend)
     }
 
-    pub(crate) fn fcgi(&self) -> Option<&Arc<FastCgiConnectionPool>> {
-        match &self.target {
-            Target::Fcgi(p) => Some(p),
-            Target::Http(_) => None,
-        }
+    /// What answers `path`.
+    pub(crate) fn backend(&self, path: &[u8]) -> &Backend {
+        self.path_backend(path).unwrap_or(&self.main)
+    }
+
+    /// The FastCGI pools of the route.
+    pub(crate) fn fcgi_pools(&self) -> impl Iterator<Item = &Arc<FastCgiConnectionPool>> {
+        std::iter::once(&self.main)
+            .chain(self.paths.iter().map(|(_, backend)| backend))
+            .filter_map(|backend| match &backend.target {
+                Target::Fcgi(pool) => Some(pool),
+                Target::Http(_) => None,
+            })
     }
 
     /// The inbound header buffer size, never below 16 KiB.
@@ -290,7 +313,7 @@ fn parse_http_upstream(app_id: &str, upstream: &str) -> Result<(&'static str, St
         }
     };
     let mut host = String::from_utf8_lossy(&u.host).into_owned();
-    if !host.contains(':') {
+    if !host.contains(':') || host.ends_with(']') {
         host.push_str(if scheme == "https" { ":443" } else { ":80" });
     }
     Ok((scheme, host))
@@ -322,6 +345,9 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
             quote(app.app_id.as_bytes())
         ));
     }
+    if let Some(why) = path_upstreams_fault(&pxy.path_upstreams) {
+        return Err(format!("app {}: {why}", quote(app.app_id.as_bytes())));
+    }
     if app
         .compression
         .is_some_and(|c| c.min_bytes > MAX_MIN_COMPRESS_BYTES)
@@ -348,48 +374,71 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
         Duration::from_millis(timeout_or_default_ms(pxy.timeouts.upstream_ms, 30000).max(0) as u64);
     let upstream_unlimited = is_unlimited(pxy.timeouts.upstream_ms);
     let connect_ms = timeout_or_default_ms(pxy.timeouts.connect_ms, 0);
-    let target = if upstream.starts_with("fcgi:") {
-        let to = FastCgiDeadlines {
-            read: upstream_to,
-            write: upstream_to,
-            unlimited: upstream_unlimited,
-            dial: Duration::from_millis(
-                timeout_or_default_ms(pxy.timeouts.connect_ms, 5000).max(0) as u64,
-            ),
-            slot_wait: Duration::from_millis(pxy.conn_wait_ms.max(0) as u64),
-            max_idle_age: resolve_idle_timeout(pxy.idle_conn_ms),
+    let target = |upstream: &str, doc_root: &str, index: &str, keep_conn: bool| {
+        if upstream.starts_with("fcgi:") {
+            let to = FastCgiDeadlines {
+                read: upstream_to,
+                write: upstream_to,
+                unlimited: upstream_unlimited,
+                dial: Duration::from_millis(
+                    timeout_or_default_ms(pxy.timeouts.connect_ms, 5000).max(0) as u64,
+                ),
+                slot_wait: Duration::from_millis(pxy.conn_wait_ms.max(0) as u64),
+                max_idle_age: resolve_idle_timeout(pxy.idle_conn_ms),
+            };
+            return parse_upstream_spec(upstream, doc_root, index, keep_conn, pxy.max_conns, to)
+                .map(Target::Fcgi)
+                .map_err(|e| format!("app {}: {e}", quote(app.app_id.as_bytes())));
+        }
+        let (scheme, host, unix) = match unix_socket_path_of_upstream(upstream) {
+            Some(sock) => ("http", "localhost".into(), Some(sock)),
+            None => {
+                let (scheme, host) = parse_http_upstream(&app.app_id, upstream)?;
+                (scheme, host, None)
+            }
         };
-        let pool = parse_upstream_spec(
+        Ok(Target::Http(Arc::new(HttpTarget {
+            scheme,
+            host,
+            unix,
+            slots: Arc::new(Semaphore::new(pxy.max_conns.clamp(1, 65535) as usize)),
+            dns: Mutex::new(None),
+        })))
+    };
+    let main = Backend {
+        upstream: upstream.to_string(),
+        target: target(
             upstream,
             &app.fcgi_doc_root,
             &app.fcgi_index,
             app.fcgi_keep_conn,
-            pxy.max_conns,
-            to,
-        )
-        .map_err(|e| format!("app {}: {e}", quote(app.app_id.as_bytes())))?;
-        Target::Fcgi(pool)
-    } else if let Some(sock) = unix_socket_path_of_upstream(upstream) {
-        Target::Http(HttpTarget {
-            scheme: "http",
-            host: "localhost".into(),
-            unix: Some(sock),
-            dns: Mutex::new(None),
-        })
-    } else {
-        let (scheme, host) = parse_http_upstream(&app.app_id, upstream)?;
-        Target::Http(HttpTarget {
-            scheme,
-            host,
-            unix: None,
-            dns: Mutex::new(None),
-        })
+        )?,
+        strip: pxy.strip_path_prefix.clone(),
     };
+    let mut paths = Vec::with_capacity(pxy.path_upstreams.len());
+    for p in &pxy.path_upstreams {
+        let target = target(
+            &p.upstream_url,
+            &p.fcgi_doc_root,
+            &p.fcgi_index,
+            p.fcgi_keep_conn,
+        )
+        .map_err(|e| format!("{e} (the backend of path {})", p.path))?;
+        let backend = Backend {
+            upstream: p.upstream_url.clone(),
+            target,
+            strip: if p.strip_path {
+                p.path.clone()
+            } else {
+                String::new()
+            },
+        };
+        paths.push((p.path.clone(), backend));
+    }
+    paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
     Ok(Route {
         app_id: app.app_id.clone(),
-        upstream: upstream.to_string(),
         mode: mode.to_string(),
-        connection_slots: Arc::new(Semaphore::new(pxy.max_conns.clamp(1, 65535) as usize)),
         connection_wait: Duration::from_millis(pxy.conn_wait_ms.max(0) as u64),
         idle_connection_timeout: resolve_idle_timeout(pxy.idle_conn_ms),
         connect_deadline: Duration::from_millis(if connect_ms > 0 {
@@ -414,7 +463,8 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
                 .iter()
                 .chain(app.cache.iter().flat_map(|c| &c.session_cookies)),
         ),
-        target,
+        main,
+        paths,
         upstream_timeout: upstream_to,
         upstream_unlimited,
     })
@@ -462,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             parse_http_upstream("a", "http://[::1]").unwrap(),
-            ("http", "[::1]".into())
+            ("http", "[::1]:80".into())
         );
         assert_eq!(
             parse_http_upstream("a", "ftp://h").unwrap_err(),

@@ -380,12 +380,60 @@ impl FastCgiConnectionPool {
         drop(idle);
     }
 
-    /// The CGI/1.1 environment of one request.
+    /// Whether `path` names a script: it ends with `.php`, or like the index file does
+    /// (`.pl` for `index.pl`).
+    pub fn names_script(&self, path: &[u8]) -> bool {
+        let index = self.index_file();
+        let ending = match index.iter().rposition(|&c| c == b'.') {
+            Some(dot) => &index[dot..],
+            None => &b".php"[..],
+        };
+        path.ends_with(b".php") || path.ends_with(ending)
+    }
+
+    /// The script that `path` names, when it names one: `/a.php` for `/a.php`, for `/a.php/` and
+    /// for `/a.php/b.php`. PHP-FPM goes back along a path that is no file and runs the first file
+    /// it finds, so the last one runs `a.php`.
+    pub fn script_on<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
+        if !self.names_script(path.strip_suffix(b"/").unwrap_or(path)) {
+            return None;
+        }
+        let slashes = (1..path.len()).filter(|&i| path[i] == b'/');
+        slashes
+            .chain([path.len()])
+            .map(|end| &path[..end])
+            .find(|start| self.names_script(start))
+    }
+
+    /// The file name of the index: `index.php` for `blog/index.php`.
+    pub fn index_file(&self) -> &[u8] {
+        match self.index.iter().rposition(|&c| c == b'/') {
+            Some(slash) => &self.index[slash + 1..],
+            None => &self.index,
+        }
+    }
+
+    /// Whether the folder `path` (decoded, below the site root) holds the index file, as far as
+    /// this process can see: a site root in a container or under a folder the service hides holds
+    /// nothing. Links are followed, as the FastCGI server does. Reads the disk.
+    pub fn has_folder_index(&self, path: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if self.site_root.is_empty() {
+            return false;
+        }
+        let file = join_paths(&[&self.site_root, &normalize_path(path), self.index_file()]);
+        std::fs::metadata(std::ffi::OsStr::from_bytes(&file)).is_ok_and(|m| m.is_file())
+    }
+
+    /// The CGI/1.1 environment of one request. `script` is the script to run when the path names
+    /// a folder (decoded, below the site root); `None` takes it from the path: the script it
+    /// names, else the index of the site root.
     #[allow(clippy::too_many_arguments)]
     pub fn build_cgi_variables(
         &self,
         method: &[u8],
         request_uri: &[u8],
+        script: Option<&[u8]>,
         host: &[u8],
         remote_addr: &[u8],
         headers: &HeaderLines,
@@ -403,12 +451,15 @@ impl FastCgiConnectionPool {
         };
         let script_filename;
         let script_name;
-        if !self.site_root.is_empty() {
+        if let Some(script) = script {
+            script_filename = join_paths(&[&self.site_root, &normalize_path(script)]);
+            script_name = script.to_vec();
+        } else if !self.site_root.is_empty() {
             let mut candidate = join_paths(&[
                 self.site_root.as_slice(),
                 normalize_path(path_part).as_slice(),
             ]);
-            if !candidate.ends_with(b".php") {
+            if !self.names_script(&candidate) {
                 candidate = join_paths(&[self.site_root.as_slice(), self.index.as_slice()]);
                 script_name = [b"/".as_slice(), self.index.as_slice()].concat();
             } else {
@@ -487,10 +538,12 @@ impl FastCgiConnectionPool {
     /// the whole body, so a retry could run a POST twice. Without `keep_conn` the connection is closed when
     /// this returns; with it, a connection that carried a good reply goes back to the idle stack and any other
     /// is closed.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_request(
         self: &Arc<Self>,
         method: &[u8],
         request_uri: &[u8],
+        script: Option<&[u8]>,
         host: &[u8],
         remote_addr: &[u8],
         headers: &HeaderLines,
@@ -509,6 +562,7 @@ impl FastCgiConnectionPool {
             req_id,
             method,
             request_uri,
+            script,
             host,
             remote_addr,
             headers,
@@ -535,6 +589,7 @@ impl FastCgiConnectionPool {
         req_id: u16,
         method: &[u8],
         request_uri: &[u8],
+        script: Option<&[u8]>,
         host: &[u8],
         remote_addr: &[u8],
         headers: &HeaderLines,
@@ -559,6 +614,7 @@ impl FastCgiConnectionPool {
         let params = self.build_cgi_variables(
             method,
             request_uri,
+            script,
             host,
             remote_addr,
             headers,
@@ -811,7 +867,7 @@ fn group_headers(lines: &HeaderLines) -> Vec<(&[u8], Vec<&[u8]>)> {
 }
 
 /// Parses `fcgi:unix:/path.sock` or `fcgi://host[:port]`
-/// (default port 9000). Explicit `doc_root` / `index` win over the legacy
+/// (default port 9000), also without the slashes, as the dashboard wrote it up to v2.3.0. Explicit `doc_root` / `index` win over the legacy
 /// `?root=` / `?index=` query; the index defaults to `index.php`. `keep_conn` keeps and pools the
 /// connections; off closes each one after its reply.
 pub fn parse_upstream_spec(
@@ -844,13 +900,14 @@ pub fn parse_upstream_spec(
         addr = sock_part.to_string();
         raw_query = q.as_bytes().to_vec();
     } else {
-        let u = crate::url_parse::parse(format!("fcgi:{rest}").as_bytes())
+        let slashes = if rest.starts_with('/') { "" } else { "//" };
+        let u = crate::url_parse::parse(format!("fcgi:{slashes}{rest}").as_bytes())
             .map_err(|e| format!("fcgi upstream parse: {e}"))?;
         if u.host.is_empty() {
             return Err("fcgi upstream: missing host".into());
         }
         let mut h = String::from_utf8_lossy(&u.host).into_owned();
-        if !h.contains(':') {
+        if !h.contains(':') || h.ends_with(']') {
             h.push_str(":9000");
         }
         network = "tcp";

@@ -259,7 +259,7 @@ impl RouteManager {
             .live
             .values()
             .flat_map(|l| l.served.routes())
-            .filter_map(|r| r.fcgi().cloned())
+            .flat_map(|r| r.fcgi_pools().cloned().collect::<Vec<_>>())
             .collect();
         // The book switches before the listeners do, so a host a listener starts to serve has its
         // certificate by then.
@@ -295,7 +295,7 @@ impl RouteManager {
             .live
             .values()
             .flat_map(|l| l.served.routes())
-            .filter_map(|r| r.fcgi().cloned())
+            .flat_map(|r| r.fcgi_pools().cloned().collect::<Vec<_>>())
             .collect();
         old_pools.retain(|p| !live_pools.iter().any(|l| Arc::ptr_eq(l, p)));
         old_pools.iter().for_each(|p| p.close());

@@ -530,10 +530,12 @@ fn inspect_request(req: &IncomingRequest, cfg: &AnalyzeConfig, d: &mut Defers) -
     // Per-path exceptions; flood/block/geo/bot below are never bypassed by them.
     let mut inspection_off_for_path = cfg.inspection_off;
     let mut path_exc: Option<&PathExceptionConfig> = None;
+    let mut script_exc: Option<&PathExceptionConfig> = None; // only its block and its IP rules hold
     let mut limits = PathLimits::default(); // indices into cfg.path_exceptions
     if !cfg.path_exceptions.is_empty() {
         let (exc, l) = find_path_rules_for_request(&rp, &cfg.path_exceptions);
         limits = l;
+        script_exc = limits.script.map(|i| &cfg.path_exceptions[i]);
         if let Some(exc) = exc.map(|i| &cfg.path_exceptions[i]) {
             path_exc = Some(exc);
             inspection_off_for_path |= exc.is_inspection_off();
@@ -549,8 +551,10 @@ fn inspect_request(req: &IncomingRequest, cfg: &AnalyzeConfig, d: &mut Defers) -
         );
     }
     // Per-path hard block.
-    if let Some(pe) = path_exc
-        && let Some(b) = &pe.block
+    if let Some((pe, b)) = path_exc
+        .into_iter()
+        .chain(script_exc)
+        .find_map(|pe| Some((pe, pe.block.as_ref()?)))
     {
         let status = if b.status == 0 { 403 } else { b.status };
         let msg = if b.message.is_empty() {
@@ -688,14 +692,14 @@ fn inspect_request(req: &IncomingRequest, cfg: &AnalyzeConfig, d: &mut Defers) -
     // Custom GUI rules: the rule context is built once when any custom-rule
     // flavour is configured and reused by tuning and script rules.
     let mut waf_ctx: Option<RequestRuleContext> = None;
-    let mut alt_ctx: Option<RequestRuleContext> = None; // the unresolved path reading
+    let mut alt_ctx: Option<RequestRuleContext> = None; // the unresolved path, or the script that runs
     if !cfg.custom_gui_rules.is_empty()
         || !cfg.custom_script_rules.is_empty()
         || !cfg.custom_tuning_rules.is_empty()
     {
         let ctx = rule_context_for_request(req, &fwd_path, cfg);
-        if !rp.unresolved.is_empty() {
-            alt_ctx = Some(ctx.with_alternate_path(&rp.unresolved));
+        if let Some(path) = rp.alternate() {
+            alt_ctx = Some(ctx.with_alternate_path(path));
         }
         waf_ctx = Some(ctx);
     }
@@ -743,9 +747,11 @@ fn inspect_request(req: &IncomingRequest, cfg: &AnalyzeConfig, d: &mut Defers) -
     }
 
     // Per-path IP rules.
-    if let Some(pe) = path_exc
-        && let Some(ipr) = &pe.ip_rules
-        && !ipr.ips.is_empty()
+    for ipr in path_exc
+        .into_iter()
+        .chain(script_exc)
+        .filter_map(|pe| pe.ip_rules.as_ref())
+        .filter(|ipr| !ipr.ips.is_empty())
     {
         let in_list = ip_in_list(&geo_client_ip(req), &ipr.ips);
         if ipr.mode == "allowlist" && !in_list {
@@ -1378,7 +1384,10 @@ const PARSED_BODY_BYTE_LIMIT: usize = 64 << 10;
 /// The proxy's forwarded path, or both readings of the raw URI.
 fn path_readings(req: &IncomingRequest) -> RequestPathReadings {
     if !req.forwarded_path.is_empty() {
-        return readings_for_proxy_request(&req.forwarded_path);
+        return RequestPathReadings {
+            script: req.script_path.clone(),
+            ..readings_for_proxy_request(&req.forwarded_path)
+        };
     }
     readings_for_raw_target(&req.uri)
 }
@@ -1397,13 +1406,12 @@ fn run_script_rules_on_paths(
         None => wafio_engine_rules::run_script_rules(&cfg.custom_script_rules, ctx, budget),
     };
     let sr = run(ctx);
-    if rp.unresolved.is_empty() && !rp.no_exemption {
+    if rp.alternate().is_none() && !rp.no_exemption {
         return sr;
     }
-    let alt = if rp.unresolved.is_empty() {
-        ScriptResult::default()
-    } else {
-        run(&ctx.with_alternate_path(&rp.unresolved))
+    let alt = match rp.alternate() {
+        Some(path) => run(&ctx.with_alternate_path(path)),
+        None => ScriptResult::default(),
     };
     merge_script_results(rp, &sr, &alt)
 }

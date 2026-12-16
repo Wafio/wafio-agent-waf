@@ -9,6 +9,7 @@ use std::sync::Arc;
 use wafio_domain::Headers;
 use wafio_engine_rules::decode_forwarded_path;
 
+use crate::fastcgi::FcgiScript;
 use crate::head_parser;
 
 /// What the agent learned from the TLS handshake of a connection it terminated itself.
@@ -66,6 +67,8 @@ pub struct InboundRequest {
     pub head_len: usize,
     /// Set when the agent terminated TLS for the connection; `None` on a plain one.
     pub tls: Option<Arc<TlsClient>>,
+    /// What the FastCGI backend runs when the path does not say it; the pipeline looks it up.
+    pub(crate) fcgi_script: Option<FcgiScript>,
 }
 
 /// RFC 9110 tchar.
@@ -243,6 +246,11 @@ pub(crate) fn split_path_query(uri: &[u8]) -> (&[u8], &[u8]) {
 }
 
 impl InboundRequest {
+    /// The script that runs, as a public path, when the path that was asked for does not say it.
+    pub(crate) fn script_path(&self) -> Option<&[u8]> {
+        self.fcgi_script.as_ref()?.path()
+    }
+
     /// Parses a complete raw head (request line + headers); a head that does not parse gives an
     /// empty request. The proxy itself calls [`InboundRequest::from_parsed`] with what it already
     /// parsed.

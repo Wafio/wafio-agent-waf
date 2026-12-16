@@ -57,6 +57,9 @@ const FEATURE_EDGE_STATIC_FILES: &str = "edge_static_files";
 /// what became of it. An agent whose cache directory cannot be used sends it too, and says so for
 /// each app: a missing feature would read as an agent too old for the cache.
 const FEATURE_EDGE_CACHE: &str = "edge_cache";
+/// The agent sends the paths in `proxy_config.path_upstreams` to their own backends. An older one
+/// would send them to the app's upstream.
+const FEATURE_PATH_UPSTREAMS: &str = "path_upstreams";
 
 struct Stats;
 
@@ -347,6 +350,7 @@ pub async fn run_waf_agent(
         FEATURE_EDGE_COMPRESSION.into(),
         FEATURE_EDGE_STATIC_FILES.into(),
         FEATURE_EDGE_CACHE.into(),
+        FEATURE_PATH_UPSTREAMS.into(),
     ];
     // Only an agent that could use its key directory at start takes certificates: without one the
     // `tls` objects of its bundles are ignored, and the control plane must not send a key.

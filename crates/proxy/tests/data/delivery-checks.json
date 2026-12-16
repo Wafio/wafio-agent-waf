@@ -2426,6 +2426,2271 @@
       "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
     }
   ],
+  "path_upstreams": [
+    {
+      "name": "no list",
+      "in": null
+    },
+    {
+      "name": "empty list",
+      "in": []
+    },
+    {
+      "name": "every key",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/api",
+          "upstream_url": "unix:/run/api.sock",
+          "strip_path": true
+        },
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php/blog.sock",
+          "fcgi_doc_root": "/srv/blog",
+          "fcgi_index": "index.php",
+          "fcgi_keep_conn": true
+        }
+      ]
+    },
+    {
+      "name": "an entry with no path",
+      "in": [
+        {
+          "path": "",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "an entry with no upstream_url",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": ""
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "the second entry is refused",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/api",
+          "upstream_url": "ftp://x"
+        }
+      ],
+      "field": "path_upstreams[1].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "path before upstream_url",
+      "in": [
+        {
+          "path": "app",
+          "upstream_url": "ftp://x"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /app",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path /app/v1",
+      "in": [
+        {
+          "path": "/app/v1",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path /a.b",
+      "in": [
+        {
+          "path": "/a.b",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path /~user",
+      "in": [
+        {
+          "path": "/~user",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path /app-2/x_y",
+      "in": [
+        {
+          "path": "/app-2/x_y",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path 56 bytes",
+      "in": [
+        {
+          "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path 256 bytes",
+      "in": [
+        {
+          "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "path (empty)",
+      "in": [
+        {
+          "path": "",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path app",
+      "in": [
+        {
+          "path": "app",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /",
+      "in": [
+        {
+          "path": "/",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /app/",
+      "in": [
+        {
+          "path": "/app/",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path //app",
+      "in": [
+        {
+          "path": "//app",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /app//x",
+      "in": [
+        {
+          "path": "/app//x",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /.",
+      "in": [
+        {
+          "path": "/.",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /..",
+      "in": [
+        {
+          "path": "/..",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /app/../x",
+      "in": [
+        {
+          "path": "/app/../x",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /app/./x",
+      "in": [
+        {
+          "path": "/app/./x",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a b",
+      "in": [
+        {
+          "path": "/a b",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a?b",
+      "in": [
+        {
+          "path": "/a?b",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a#b",
+      "in": [
+        {
+          "path": "/a#b",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a%2fb",
+      "in": [
+        {
+          "path": "/a%2fb",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a\\b",
+      "in": [
+        {
+          "path": "/a\\b",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /äpp",
+      "in": [
+        {
+          "path": "/äpp",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path /a\tb",
+      "in": [
+        {
+          "path": "/a\tb",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "path 257 bytes",
+      "in": [
+        {
+          "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].path",
+      "message": "Enter a path that starts with /, such as /shop, without spaces, ?, #, % or . and .. parts, up to 256 characters."
+    },
+    {
+      "name": "the same path twice",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/app",
+          "upstream_url": "unix:/run/x.sock"
+        }
+      ],
+      "field": "path_upstreams[1].path",
+      "message": "Each path can be used once."
+    },
+    {
+      "name": "a path twice with others between",
+      "in": [
+        {
+          "path": "/a",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/b",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/a",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[2].path",
+      "message": "Each path can be used once."
+    },
+    {
+      "name": "paths that differ in case or by a segment",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/App",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/app/x",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "32 entries",
+      "in": [
+        {
+          "path": "/p0",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p1",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p2",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p3",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p4",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p5",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p6",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p7",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p8",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p9",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p10",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p11",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p12",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p13",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p14",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p15",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p16",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p17",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p18",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p19",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p20",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p21",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p22",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p23",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p24",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p25",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p26",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p27",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p28",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p29",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p30",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p31",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "33 entries",
+      "in": [
+        {
+          "path": "/p0",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p1",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p2",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p3",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p4",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p5",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p6",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p7",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p8",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p9",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p10",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p11",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p12",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p13",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p14",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p15",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p16",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p17",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p18",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p19",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p20",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p21",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p22",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p23",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p24",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p25",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p26",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p27",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p28",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p29",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p30",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p31",
+          "upstream_url": "http://127.0.0.1:8080"
+        },
+        {
+          "path": "/p32",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams",
+      "message": "Up to 32 paths."
+    },
+    {
+      "name": "upstream_url http://127.0.0.1:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url https://backend.example.com",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://backend.example.com"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://localhost",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://localhost"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://localhost/",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://localhost/"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://127.0.0.1:1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:1"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://127.0.0.1:65535",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1:65535"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://Host.Example.COM:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://Host.Example.COM:80"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://[::1]",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://[::1]:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]:8080"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url https://[2001:db8::1]:443/",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://[2001:db8::1]:443/"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url unix:/run/api.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix:/run/api.sock"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://unix:/run/api.sock:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:/run/api.sock:"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url fcgi:unix:/run/php/blog.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:unix:/run/php/blog.sock"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url fcgi://127.0.0.1:9000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://127.0.0.1:9000"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url fcgi://php",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://php"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url fcgi://php/",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://php/"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url 512 bytes",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://[2001:db8::1]:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[2001:db8::1]:8080"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://[::ffff:127.0.0.1]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::ffff:127.0.0.1]:80"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url fcgi://[::1]:9000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://[::1]:9000"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://my_host-1.internal:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://my_host-1.internal:8080"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url https://_api-2",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://_api-2"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://127.0.0.1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://127.0.0.1"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url http://unix",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix"
+        }
+      ]
+    },
+    {
+      "name": "upstream_url (empty)",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": ""
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url 127.0.0.1:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url backend",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "backend"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url ftp://host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "ftp://host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url tcp://host:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "tcp://host:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi:host:9000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:host:9000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi:/run/php.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:/run/php.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url unix",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http:/host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http:/host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http:host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http:host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url HTTP://host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "HTTP://host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url Https://host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "Https://host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url FCGI://host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "FCGI://host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url UNIX:/run/api.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "UNIX:/run/api.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http:///",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http:///"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:0",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:0"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:65536",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:65536"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:99999999999",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:99999999999"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:abc",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:abc"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:-1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:-1"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:+80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:+80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://host:80:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:80:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://[::1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[]",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[]"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[::1]:0",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]:0"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://[::1]:70000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]:70000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter a port from 1 to 65535."
+    },
+    {
+      "name": "upstream_url http://[::1]x",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]x"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://::1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://::1"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://user@host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://user@host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://user:secret@host:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://user:secret@host:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url https://@host",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://@host"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi://user@host:9000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://user@host:9000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host/api",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host/api"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host//",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host//"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url https://host/x/",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://host/x/"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi://host/index.php",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://host/index.php"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host?x=1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host?x=1"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host/?x=1",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host/?x=1"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host#top",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host#top"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host/#top",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host/#top"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host name",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host name"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host\ttab",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host\ttab"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://hóst",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://hóst"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host:80é",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host:80é"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url unix:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url unix:run/api.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix:run/api.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url unix:./api.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix:./api.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url unix:/run/api.sock?x",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "unix:/run/api.sock?x"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi:unix:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:unix:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi:unix:run/php.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:unix:run/php.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi:unix:/run/a b.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi:unix:/run/a b.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:run/api.sock:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:run/api.sock:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:/run/api.sock",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:/run/api.sock"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url https://unix:/run/api.sock:",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://unix:/run/api.sock:"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[127.0.0.1]:3000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[127.0.0.1]:3000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[127.0.0.1]",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[127.0.0.1]"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://{backend}:3000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://{backend}:3000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://a|b",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://a|b"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://50%off",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://50%off"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://host%41:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://host%41:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://a+b",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://a+b"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://a,b:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://a,b:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://a;b",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://a;b"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[::1%25eth0]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1%25eth0]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[fe80::1%eth0]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[fe80::1%eth0]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[::1%25]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1%25]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[abc]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[abc]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[::g]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::g]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[1:2:3:4:5:6:7:8:9]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[1:2:3:4:5:6:7:8:9]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[::1]%25x",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[::1]%25x"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url https://unix:8080",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "https://unix:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url fcgi://unix:9000",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "fcgi://unix:9000"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:80/",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:80/"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://unix:0",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://unix:0"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url http://[unix]:80",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://[unix]:80"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url 513 bytes",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Enter http://host:port, https://host:port, unix:/path/to.sock, http://unix:/path/to.sock: or, for FastCGI, fcgi://host:port or fcgi:unix:/path/to.sock. No user name, path, ? or #, up to 512 characters."
+    },
+    {
+      "name": "upstream_url ws://",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "ws://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Write http:// or https:// for a WebSocket backend. The upgrade works on it."
+    },
+    {
+      "name": "upstream_url wss://",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "wss://backend.example.com/socket"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Write http:// or https:// for a WebSocket backend. The upgrade works on it."
+    },
+    {
+      "name": "upstream_url WS://",
+      "in": [
+        {
+          "path": "/app",
+          "upstream_url": "WS://127.0.0.1:8080"
+        }
+      ],
+      "field": "path_upstreams[0].upstream_url",
+      "message": "Write http:// or https:// for a WebSocket backend. The upgrade works on it."
+    },
+    {
+      "name": "fcgi_doc_root (empty)",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root /",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root /srv/blog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/blog"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root /srv/blög",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/blög"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root /srv/my site",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/my site"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root 512 bytes",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_doc_root srv/blog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "srv/blog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root ./blog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "./blog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root blog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "blog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root /srv/\nblog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/\nblog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root /srv/\tblog",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/\tblog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root /srv/\u0000",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/\u0000"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root /srv/",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/srv/"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root 513 bytes",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi:unix:/run/php.sock",
+          "fcgi_doc_root": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_doc_root on a backend that is not FastCGI",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "http://127.0.0.1:8080",
+          "fcgi_doc_root": "blog"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_doc_root",
+      "message": "Enter a full path that starts with /, such as /srv/blog, up to 512 characters, without control characters."
+    },
+    {
+      "name": "fcgi_index (empty)",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index index.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "index.php"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index app.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "app.php"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index public/index.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "public/index.php"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index i",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "i"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index a.b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a.b"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index 128 bytes",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "fcgi_index /index.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "/index.php"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index index.php/",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "index.php/"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index ../index.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "../index.php"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a/../b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a/../b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a/./b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a/./b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a//b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a//b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index .",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "."
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index ..",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": ".."
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a?b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a?b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a#b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a#b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a%20b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a%20b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a\\b",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a\\b"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index indéx.php",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "indéx.php"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index a\tb",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "a\tb"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index 129 bytes",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "fcgi_index": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "fcgi_index on a backend that is not FastCGI",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "http://127.0.0.1:8080",
+          "fcgi_index": "/x"
+        }
+      ],
+      "field": "path_upstreams[0].fcgi_index",
+      "message": "Enter a file name such as index.php, up to 128 characters, without a leading /, spaces, ?, #, % or . and .. parts."
+    },
+    {
+      "name": "strip_path and fcgi_keep_conn",
+      "in": [
+        {
+          "path": "/blog",
+          "upstream_url": "fcgi://127.0.0.1:9000",
+          "strip_path": true,
+          "fcgi_keep_conn": true
+        }
+      ]
+    }
+  ],
   "canonical_host": [
     {
       "name": "main host (empty)",

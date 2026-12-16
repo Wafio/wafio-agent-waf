@@ -9,8 +9,25 @@ pub struct RequestPathReadings {
     /// The decoded but unresolved path of a non-proxy request ("" when equal to Forwarded
     /// or for a proxy request).
     pub unresolved: Vec<u8>,
+    /// The script a FastCGI upstream runs for a proxy request whose path does not say it: the
+    /// index file of a folder (`/blog/index.php` for `/blog/`), or the script the path goes on
+    /// after (`/a.php` for `/a.php/b.php`); "" for any other request. A rule that limits access
+    /// applies when it matches this path too: what is closed under its own name must not open
+    /// under another. An exemption is for the path the client asked for and does not look at it.
+    pub script: Vec<u8>,
     /// The raw path had an invalid percent escape: no exemption applies.
     pub no_exemption: bool,
+}
+
+impl RequestPathReadings {
+    /// The second path that custom rules are evaluated on, if there is one: the unresolved path
+    /// of a non-proxy request or the script of a proxy request, which never come together.
+    pub fn alternate(&self) -> Option<&[u8]> {
+        [&self.unresolved, &self.script]
+            .into_iter()
+            .find(|p| !p.is_empty())
+            .map(Vec::as_slice)
+    }
 }
 
 /// Returns (path, ok); ok is false when the raw path holds an invalid escape.
@@ -446,7 +463,7 @@ fn is_valid_ipv4_literal(s: &[u8]) -> bool {
     false
 }
 
-/// Normalizes a path (unix rules).
+/// Normalizes a path (unix rules). A final `/.` is the folder: `/a/.` is `/a/`.
 pub fn resolve_dot_segments(src: &[u8]) -> Vec<u8> {
     let mut dst = Vec::with_capacity(src.len() + 1);
     if src.first() != Some(&b'/') {
@@ -481,6 +498,9 @@ pub fn resolve_dot_segments(src: &[u8]) -> Vec<u8> {
             None => return b"/".to_vec(),
             Some(nn) => b.truncate(nn + 1),
         }
+    }
+    if b.ends_with(b"/.") {
+        b.pop();
     }
     b
 }
@@ -527,6 +547,10 @@ mod tests {
             ("/a/./b/", "/a/b/"),
             ("/a/..", "/"),
             ("/a/b/..", "/a/"),
+            ("/a.php/.", "/a.php/"),
+            ("/a.php/%2e", "/a.php/"),
+            ("/a/.././.", "/"),
+            ("/a/..b/.c", "/a/..b/.c"),
             ("a%2", "/a%2"),
             ("/x/%2e%2e/y", "/y"),
         ] {
