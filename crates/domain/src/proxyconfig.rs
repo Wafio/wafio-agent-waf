@@ -277,6 +277,45 @@ impl ConfigDecoder {
             }
         }
     }
+
+    /// Decodes one top-level member into `pc`; a key the config does not know is ignored.
+    fn member(&mut self, pc: &mut ProxyConfig, k: &[u8], v: &Value) {
+        if key_matches(k, "timeouts") {
+            self.timeouts(v, &mut pc.timeouts);
+        } else if key_matches(k, "max_body_bytes") {
+            self.int(v, &mut pc.max_body_bytes, "max_body_bytes");
+        } else if key_matches(k, "read_buf") {
+            self.int(v, &mut pc.read_buffer_bytes, "read_buf");
+        } else if key_matches(k, "write_buf") {
+            self.int(v, &mut pc.write_buffer_bytes, "write_buf");
+        } else if key_matches(k, "max_conns") {
+            self.int(v, &mut pc.max_conns, "max_conns");
+        } else if key_matches(k, "conn_wait_ms") {
+            self.int(v, &mut pc.conn_wait_ms, "conn_wait_ms");
+        } else if key_matches(k, "idle_conn_ms") {
+            self.int(v, &mut pc.idle_conn_ms, "idle_conn_ms");
+        } else if key_matches(k, "host_header") {
+            self.host_header(v, &mut pc.host_header);
+        } else if key_matches(k, "req_headers") {
+            self.header_rules(v, &mut pc.request_headers, "req_headers");
+        } else if key_matches(k, "resp_headers") {
+            self.header_rules(v, &mut pc.response_headers, "resp_headers");
+        } else if key_matches(k, "trust_forwarded") {
+            self.boolean(v, &mut pc.trust_forwarded, "trust_forwarded");
+        } else if key_matches(k, "trusted_proxies") {
+            self.strings(v, &mut pc.trusted_proxies, "trusted_proxies");
+        } else if key_matches(k, "reject_invalid_path_encoding") {
+            self.boolean(
+                v,
+                &mut pc.reject_invalid_path_encoding,
+                "reject_invalid_path_encoding",
+            );
+        } else if key_matches(k, "strip_path_prefix") {
+            self.string(v, &mut pc.strip_path_prefix, "strip_path_prefix");
+        } else if key_matches(k, "path_upstreams") {
+            self.path_upstreams(v, &mut pc.path_upstreams);
+        }
+    }
 }
 
 /// Decodes raw jsonb into a ProxyConfig, filling defaults. Empty input
@@ -301,41 +340,7 @@ pub fn parse_proxy_config(raw: &[u8]) -> Result<ProxyConfig, ProxyError> {
     };
     let mut d = ConfigDecoder::default();
     for (k, v) in members {
-        if key_matches(k, "timeouts") {
-            d.timeouts(v, &mut pc.timeouts);
-        } else if key_matches(k, "max_body_bytes") {
-            d.int(v, &mut pc.max_body_bytes, "max_body_bytes");
-        } else if key_matches(k, "read_buf") {
-            d.int(v, &mut pc.read_buffer_bytes, "read_buf");
-        } else if key_matches(k, "write_buf") {
-            d.int(v, &mut pc.write_buffer_bytes, "write_buf");
-        } else if key_matches(k, "max_conns") {
-            d.int(v, &mut pc.max_conns, "max_conns");
-        } else if key_matches(k, "conn_wait_ms") {
-            d.int(v, &mut pc.conn_wait_ms, "conn_wait_ms");
-        } else if key_matches(k, "idle_conn_ms") {
-            d.int(v, &mut pc.idle_conn_ms, "idle_conn_ms");
-        } else if key_matches(k, "host_header") {
-            d.host_header(v, &mut pc.host_header);
-        } else if key_matches(k, "req_headers") {
-            d.header_rules(v, &mut pc.request_headers, "req_headers");
-        } else if key_matches(k, "resp_headers") {
-            d.header_rules(v, &mut pc.response_headers, "resp_headers");
-        } else if key_matches(k, "trust_forwarded") {
-            d.boolean(v, &mut pc.trust_forwarded, "trust_forwarded");
-        } else if key_matches(k, "trusted_proxies") {
-            d.strings(v, &mut pc.trusted_proxies, "trusted_proxies");
-        } else if key_matches(k, "reject_invalid_path_encoding") {
-            d.boolean(
-                v,
-                &mut pc.reject_invalid_path_encoding,
-                "reject_invalid_path_encoding",
-            );
-        } else if key_matches(k, "strip_path_prefix") {
-            d.string(v, &mut pc.strip_path_prefix, "strip_path_prefix");
-        } else if key_matches(k, "path_upstreams") {
-            d.path_upstreams(v, &mut pc.path_upstreams);
-        }
+        d.member(&mut pc, k, v);
     }
     if let Some(e) = d.error {
         return Err(ProxyError(format!("proxy_config: {e}")));
@@ -445,6 +450,24 @@ fn valid_header_name(s: &str) -> bool {
 impl ProxyConfig {
     /// Checks ranges and header safety. Call after parse_proxy_config.
     pub fn validate(&self) -> Result<(), ProxyError> {
+        self.check_ranges()?;
+        self.check_host_header()?;
+        for (label, rules) in [
+            ("req_headers", &self.request_headers),
+            ("resp_headers", &self.response_headers),
+        ] {
+            check_header_rules(label, rules)?;
+        }
+        if let Some(why) = strip_path_prefix_fault(&self.strip_path_prefix) {
+            return Err(ProxyError(format!("strip_path_prefix {why}")));
+        }
+        if let Some(why) = path_upstreams_fault(&self.path_upstreams) {
+            return Err(ProxyError(why));
+        }
+        check_trusted_proxies(&self.trusted_proxies)
+    }
+
+    fn check_ranges(&self) -> Result<(), ProxyError> {
         let in_range = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), ProxyError> {
             if v < lo || v > hi {
                 if lo == TIMEOUT_UNLIMITED {
@@ -490,8 +513,12 @@ impl ProxyConfig {
         ] {
             in_range(name, v, lo, hi)?;
         }
+        Ok(())
+    }
+
+    fn check_host_header(&self) -> Result<(), ProxyError> {
         match self.host_header.mode.as_str() {
-            "preserve" | "upstream" => {}
+            "preserve" | "upstream" => Ok(()),
             "custom" => {
                 if trim_whitespace(self.host_header.value.as_bytes()).is_empty() {
                     return Err(ProxyError(
@@ -503,68 +530,59 @@ impl ProxyConfig {
                         "host_header.value must not contain CR/LF".into(),
                     ));
                 }
+                Ok(())
             }
-            _ => {
-                return Err(ProxyError(
-                    "host_header.mode must be preserve, upstream, or custom".into(),
-                ));
-            }
+            _ => Err(ProxyError(
+                "host_header.mode must be preserve, upstream, or custom".into(),
+            )),
         }
-        for (label, rules) in [
-            ("req_headers", &self.request_headers),
-            ("resp_headers", &self.response_headers),
-        ] {
-            let empty = BTreeMap::new();
-            let add = rules.add.as_ref().unwrap_or(&empty);
-            if add.len() + rules.remove.len() > MAX_PROXY_HEADERS {
-                return Err(ProxyError(format!(
-                    "{label}: too many entries (max {MAX_PROXY_HEADERS})"
-                )));
-            }
-            let mut total = 0;
-            for (k, v) in add {
-                if !valid_header_name(k) {
-                    return Err(ProxyError(format!(
-                        "{label}: invalid header name {}",
-                        quote(k.as_bytes())
-                    )));
-                }
-                if has_crlf(v) {
-                    return Err(ProxyError(format!(
-                        "{label}: header {} value must not contain CR/LF",
-                        quote(k.as_bytes())
-                    )));
-                }
-                if eq_ignore_case(k.as_bytes(), b"Host") {
-                    return Err(ProxyError(format!(
-                        "{label}: set Host via host_header, not headers"
-                    )));
-                }
-                total += k.len() + v.len();
-            }
-            for k in &rules.remove {
-                if !valid_header_name(k) {
-                    return Err(ProxyError(format!(
-                        "{label}: invalid header name {}",
-                        quote(k.as_bytes())
-                    )));
-                }
-                total += k.len();
-            }
-            if total > MAX_PROXY_HEADER_BYTE {
-                return Err(ProxyError(format!(
-                    "{label}: header rules too large (max {MAX_PROXY_HEADER_BYTE} bytes)"
-                )));
-            }
-        }
-        if let Some(why) = strip_path_prefix_fault(&self.strip_path_prefix) {
-            return Err(ProxyError(format!("strip_path_prefix {why}")));
-        }
-        if let Some(why) = path_upstreams_fault(&self.path_upstreams) {
-            return Err(ProxyError(why));
-        }
-        check_trusted_proxies(&self.trusted_proxies)
     }
+}
+
+fn check_header_rules(label: &str, rules: &ProxyHeaderRules) -> Result<(), ProxyError> {
+    let empty = BTreeMap::new();
+    let add = rules.add.as_ref().unwrap_or(&empty);
+    if add.len() + rules.remove.len() > MAX_PROXY_HEADERS {
+        return Err(ProxyError(format!(
+            "{label}: too many entries (max {MAX_PROXY_HEADERS})"
+        )));
+    }
+    let mut total = 0;
+    for (k, v) in add {
+        if !valid_header_name(k) {
+            return Err(ProxyError(format!(
+                "{label}: invalid header name {}",
+                quote(k.as_bytes())
+            )));
+        }
+        if has_crlf(v) {
+            return Err(ProxyError(format!(
+                "{label}: header {} value must not contain CR/LF",
+                quote(k.as_bytes())
+            )));
+        }
+        if eq_ignore_case(k.as_bytes(), b"Host") {
+            return Err(ProxyError(format!(
+                "{label}: set Host via host_header, not headers"
+            )));
+        }
+        total += k.len() + v.len();
+    }
+    for k in &rules.remove {
+        if !valid_header_name(k) {
+            return Err(ProxyError(format!(
+                "{label}: invalid header name {}",
+                quote(k.as_bytes())
+            )));
+        }
+        total += k.len();
+    }
+    if total > MAX_PROXY_HEADER_BYTE {
+        return Err(ProxyError(format!(
+            "{label}: header rules too large (max {MAX_PROXY_HEADER_BYTE} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

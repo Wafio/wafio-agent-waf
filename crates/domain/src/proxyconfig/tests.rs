@@ -338,3 +338,214 @@ fn strip_path_prefix_is_read_checked_and_defaults_to_none() {
         "strip_path_prefix has a . or .. segment"
     );
 }
+
+#[test]
+fn parse_proxy_config_reads_every_key_into_its_own_field() {
+    let pc = parse_proxy_config(
+        br#"{"timeouts":{"connect_ms":11,"upstream_ms":12,"read_ms":13,"write_ms":14},
+            "max_body_bytes":2048,"read_buf":4096,"write_buf":8192,"max_conns":21,
+            "conn_wait_ms":22,"idle_conn_ms":23,
+            "host_header":{"mode":"custom","value":"api.example.com"},
+            "req_headers":{"add":{"X-A":"1"},"remove":["X-B"]},
+            "resp_headers":{"add":{"X-C":"2"},"remove":["X-D","X-E"]},
+            "trust_forwarded":true,"trusted_proxies":["10.0.0.0/8","192.0.2.1"],
+            "reject_invalid_path_encoding":false,"strip_path_prefix":"/shop",
+            "path_upstreams":[{"path":"/api","upstream_url":"http://127.0.0.1:1"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pc.timeouts,
+        ProxyTimeouts {
+            connect_ms: 11,
+            upstream_ms: 12,
+            read_ms: 13,
+            write_ms: 14
+        }
+    );
+    assert_eq!(
+        (
+            pc.max_body_bytes,
+            pc.read_buffer_bytes,
+            pc.write_buffer_bytes
+        ),
+        (2048, 4096, 8192)
+    );
+    assert_eq!(
+        (pc.max_conns, pc.conn_wait_ms, pc.idle_conn_ms),
+        (21, 22, 23)
+    );
+    assert_eq!(
+        pc.host_header,
+        ProxyHostHeader {
+            mode: "custom".into(),
+            value: "api.example.com".into()
+        }
+    );
+    assert_eq!(
+        pc.request_headers.add,
+        Some(BTreeMap::from([("X-A".to_string(), "1".to_string())]))
+    );
+    assert_eq!(pc.request_headers.remove, ["X-B"]);
+    assert_eq!(
+        pc.response_headers.add,
+        Some(BTreeMap::from([("X-C".to_string(), "2".to_string())]))
+    );
+    assert_eq!(pc.response_headers.remove, ["X-D", "X-E"]);
+    assert!(pc.trust_forwarded && !pc.reject_invalid_path_encoding);
+    assert_eq!(pc.trusted_proxies, ["10.0.0.0/8", "192.0.2.1"]);
+    assert_eq!(pc.trusted.as_ref().map(Vec::len), Some(2));
+    assert_eq!(pc.strip_path_prefix, "/shop");
+    assert_eq!(pc.path_upstreams.len(), 1);
+    pc.validate().unwrap();
+}
+
+#[test]
+fn parse_proxy_config_names_the_key_of_each_type_error() {
+    for (raw, want) in [
+        (
+            r#"{"max_body_bytes":"x"}"#,
+            "max_body_bytes: expected an integer, got a string",
+        ),
+        (
+            r#"{"read_buf":true}"#,
+            "read_buf: expected an integer, got a boolean",
+        ),
+        (
+            r#"{"write_buf":[]}"#,
+            "write_buf: expected an integer, got an array",
+        ),
+        (
+            r#"{"conn_wait_ms":"x"}"#,
+            "conn_wait_ms: expected an integer, got a string",
+        ),
+        (
+            r#"{"idle_conn_ms":"x"}"#,
+            "idle_conn_ms: expected an integer, got a string",
+        ),
+        (
+            r#"{"host_header":{"mode":1}}"#,
+            "host_header.mode: expected a string, got the number 1",
+        ),
+        (
+            r#"{"host_header":[]}"#,
+            "host_header: expected an object, got an array",
+        ),
+        (
+            r#"{"req_headers":{"remove":"x"}}"#,
+            "req_headers.remove: expected an array of strings, got a string",
+        ),
+        (
+            r#"{"resp_headers":{"add":[]}}"#,
+            "resp_headers.add: expected an object, got an array",
+        ),
+        (
+            r#"{"trust_forwarded":"x"}"#,
+            "trust_forwarded: expected true or false, got a string",
+        ),
+        (
+            r#"{"trusted_proxies":{}}"#,
+            "trusted_proxies: expected an array of strings, got an object",
+        ),
+        (
+            r#"{"strip_path_prefix":[]}"#,
+            "strip_path_prefix: expected a string, got an array",
+        ),
+        (
+            r#"{"max_conns":"x","read_buf":"y"}"#,
+            "max_conns: expected an integer, got a string",
+        ),
+    ] {
+        assert_eq!(
+            parse_proxy_config(raw.as_bytes()).unwrap_err().0,
+            format!("proxy_config: {want}"),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        parse_proxy_config(b"null ").unwrap(),
+        parse_proxy_config(b"").unwrap()
+    );
+    assert_eq!(
+        parse_proxy_config(b"7").unwrap_err().0,
+        "proxy_config: expected an object, got a number"
+    );
+    assert_eq!(
+        parse_proxy_config(b"{").unwrap_err().0,
+        "proxy_config: invalid JSON"
+    );
+}
+
+#[test]
+fn validate_names_the_first_failing_check() {
+    let check = |raw: &str| {
+        parse_proxy_config(raw.as_bytes())
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .0
+    };
+    assert_eq!(
+        check(r#"{"timeouts":{"read_ms":-2}}"#),
+        "timeouts.read_ms must be between 0 and 600000, or -1 for unlimited"
+    );
+    assert_eq!(
+        check(r#"{"read_buf":10,"max_conns":70000}"#),
+        "read_buf must be between 1024 and 1048576"
+    );
+    assert_eq!(
+        check(r#"{"max_conns":70000}"#),
+        "max_conns must be between 1 and 65535"
+    );
+    assert_eq!(
+        check(r#"{"host_header":{"mode":"custom","value":" "}}"#),
+        "host_header.value is required when mode is custom"
+    );
+    assert_eq!(
+        check(r#"{"host_header":{"mode":"custom","value":"a\nb"}}"#),
+        "host_header.value must not contain CR/LF"
+    );
+    assert_eq!(
+        check(r#"{"host_header":{"mode":"other"}}"#),
+        "host_header.mode must be preserve, upstream, or custom"
+    );
+    assert_eq!(
+        check(r#"{"req_headers":{"add":{"Bad Name":"x"}}}"#),
+        r#"req_headers: invalid header name "Bad Name""#
+    );
+    assert_eq!(
+        check(r#"{"resp_headers":{"add":{"X-A":"a\r\nb"}}}"#),
+        r#"resp_headers: header "X-A" value must not contain CR/LF"#
+    );
+    assert_eq!(
+        check(r#"{"req_headers":{"add":{"host":"x"}}}"#),
+        "req_headers: set Host via host_header, not headers"
+    );
+    assert_eq!(
+        check(r#"{"resp_headers":{"remove":["a b"]}}"#),
+        r#"resp_headers: invalid header name "a b""#
+    );
+    let many = (0..33)
+        .map(|i| format!(r#""X-{i}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        check(&format!(r#"{{"req_headers":{{"remove":[{many}]}}}}"#)),
+        "req_headers: too many entries (max 32)"
+    );
+    let big = "v".repeat(8200);
+    assert_eq!(
+        check(&format!(
+            r#"{{"resp_headers":{{"add":{{"X-A":"{big}"}}}}}}"#
+        )),
+        "resp_headers: header rules too large (max 8192 bytes)"
+    );
+    assert_eq!(
+        check(r#"{"strip_path_prefix":"shop"}"#),
+        "strip_path_prefix must start with /"
+    );
+    assert_eq!(
+        check(r#"{"path_upstreams":[{"path":""}]}"#),
+        "path_upstreams[0].path is empty"
+    );
+    assert!(check(r#"{"trusted_proxies":["nope"]}"#).contains("nope"));
+}
