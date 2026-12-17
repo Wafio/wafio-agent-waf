@@ -1,10 +1,12 @@
 //! The stages of one request's walk through the pipeline. Each stage either ends the walk with a verdict or
 //! leaves what it found for the stages after it; `inspect_request` is the order they run in.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use wafio_bytetext::strings::{eq_ignore_case, to_lowercase_cow, trim_whitespace};
+use wafio_bytetext::strings::{eq_ignore_case, to_lowercase_cow, to_uppercase, trim_whitespace};
 use wafio_domain::{
     ANALYZE_METHOD_BODY_LIMIT, ANALYZE_METHOD_BOT, ANALYZE_METHOD_CONTENT_SCAN,
     ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_GEO, ANALYZE_METHOD_POLICY, ANALYZE_METHOD_SEMANTIC,
@@ -14,11 +16,9 @@ use wafio_engine_api::{ScanOutcome, ScanRequest, engine};
 
 use super::{
     AnalyzeConfig, Defers, MALWARE_HASH_SCORE, block, block_response_for_semantic_reason, cat,
-    composite_block_key, decoded_request_uri, enabled_block_policy, enforce_country_rules,
-    exact_match_value, first_header_value, geo_client_ip, graphql_switches, keys_switched_off,
-    message_for_categories, path_readings, record_policy_block, regex_exhausted,
-    rule_context_for_request, run_script_rules_on_paths, script_verdict, semantic_block_result,
-    set_taxonomy, smuggling_indicator, strip_port, tune_semantic_config,
+    composite_block_key, decode_or_keep_url_escapes_cow, exact_match_value, first_header_value,
+    geo_client_ip, message_for_categories, path_readings, rule_context_for_request,
+    run_script_rules_on_paths, set_taxonomy, smuggling_indicator, strip_port,
 };
 use crate::coverage::{PARTIAL_COVERAGE_REQUESTS, coverage_marker};
 use crate::deps::engine::*;
@@ -1016,5 +1016,233 @@ fn finish_block(out: &mut AnalysisResult, cfg: &AnalyzeConfig, key: &[u8]) {
     }
     if out.message.is_empty() {
         out.message = message_for_categories(&out.categories).into_bytes();
+    }
+}
+
+/// The URL-decoded URI for the whole-request pass.
+fn decoded_request_uri(req: &IncomingRequest) -> Cow<'_, [u8]> {
+    decode_or_keep_url_escapes_cow(&req.uri)
+}
+
+/// Engine keys of `SemanticConfig.disabled_engines` that tuning can skip.
+const SEMANTIC_ENGINE_KEYS: &[&str] = &[
+    "sql",
+    "xss",
+    "cmd",
+    "php",
+    "python",
+    "lfi",
+    "ssrf",
+    "java",
+    "nosql",
+    "ssti",
+    "xxe",
+    "deser",
+    "ldap",
+    "proto_pollution",
+    "jwt",
+    "graphql",
+    "header_injection",
+    "open_redirect",
+    "prompt_injection",
+    "anomaly",
+];
+
+/// The detector keys this scope switches off (project, path override or tuning skip), in the order of
+/// [`SEMANTIC_ENGINE_KEYS`]. `sc` is the config with the path override and tuning plan applied.
+fn keys_switched_off(sc: &SemanticConfig) -> Vec<String> {
+    SEMANTIC_ENGINE_KEYS
+        .iter()
+        .filter(|key| sc.is_disabled(key))
+        .map(|key| (*key).to_string())
+        .collect()
+}
+
+/// The plan's per-engine semantic skips.
+fn tune_semantic_config(sc: &mut SemanticConfig, plan: Option<&TuningPlan>) {
+    let Some(plan) = plan else { return };
+    // A matched request is held like one under the log action of every engine.
+    if plan.log_only {
+        sc.log_only_engines = Some(SEMANTIC_ENGINE_KEYS.iter().map(|k| k.to_string()).collect());
+    }
+    if !plan.skips_any_semantic_engine() {
+        return;
+    }
+    let skip_all = plan.skip_semantic_all || plan.skip_semantic_engines.contains("*");
+    let skipped: Vec<&str> = SEMANTIC_ENGINE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| skip_all || plan.skips_semantic_engine(key))
+        .collect();
+    if skipped.is_empty() {
+        return;
+    }
+    let disabled = sc.disabled_engines.get_or_insert_with(HashMap::new);
+    for key in skipped {
+        disabled.insert(key.to_string(), true);
+    }
+}
+
+fn regex_exhausted(ctx: &RequestRuleContext) -> bool {
+    ctx.regex_budget
+        .as_ref()
+        .is_some_and(|b| b.lock().unwrap_or_else(|e| e.into_inner()).exhausted())
+}
+
+/// What the `graphql` key says for this request: whether it is off, and whether it only logs. Both are read from
+/// the project's rules, the path exception that matches (`semantic_override` names the key either way) and a
+/// tuning rule's `skip_semantic`. The batch check runs before the path and the tuning rules are read, so this
+/// reads them again; it is called only for a batch body over the limit.
+fn graphql_switches(req: &IncomingRequest, cfg: &AnalyzeConfig) -> (bool, bool) {
+    let rp = path_readings(req);
+    let exc = find_path_rules_for_request(&rp, &cfg.path_exceptions)
+        .0
+        .map(|i| &cfg.path_exceptions[i]);
+    let (mut off, mut log_only) = match cfg.base_semantic_config() {
+        Some(c) => (c.is_disabled("graphql"), c.is_log_only("graphql")),
+        None => cfg
+            .semantic_policies
+            .as_ref()
+            .and_then(|sp| sp.graphql.as_ref())
+            .map_or((false, false), |p| {
+                (p.disabled, p.action == ENGINE_ACTION_LOG)
+            }),
+    };
+    if let Some(exc) = exc
+        && !cfg.inspection_off
+        && !exc.is_inspection_off()
+        && let Some(p) = exc
+            .semantic_override
+            .as_ref()
+            .and_then(|o| o.graphql.as_ref())
+    {
+        off = p.disabled;
+        match p.action.as_str() {
+            ENGINE_ACTION_LOG => log_only = true,
+            ENGINE_ACTION_BLOCK => log_only = false,
+            _ => {}
+        }
+    }
+    let mut plan: Option<TuningPlan> = None;
+    if !cfg.custom_tuning_rules.is_empty() {
+        let ctx = rule_context_for_request(req, &rp.forwarded, cfg);
+        let alt = (!rp.unresolved.is_empty()).then(|| ctx.with_alternate_path(&rp.unresolved));
+        plan = compute_tuning_plan_on_paths(&cfg.custom_tuning_rules, &ctx, alt.as_ref(), &rp);
+    }
+    if let Some(t) = exc.and_then(|e| e.tuning.as_ref()) {
+        plan = Some(merge_effect_into_plan(plan, &t.effect));
+    }
+    let off = off
+        || plan
+            .as_ref()
+            .is_some_and(|p| p.skips_semantic_engine("graphql"));
+    (off, log_only)
+}
+
+fn enforce_country_rules(req: &IncomingRequest, cfg: &AnalyzeConfig) -> (bool, &'static str) {
+    let Some(g) = &cfg.geo else {
+        return (false, "");
+    };
+    let client_ip = geo_client_ip(req);
+    if client_ip.is_empty() {
+        return (false, "");
+    }
+    let parsed = ip_network::parse_ip(&String::from_utf8_lossy(&client_ip));
+    if let Some(ip) = &parsed
+        && !g.allow_ips.is_empty()
+        && g.allows_ip(ip)
+    {
+        return (false, "");
+    }
+    if let Some(ip) = &parsed
+        && !g.block_ips.is_empty()
+        && g.blocks_ip(ip)
+    {
+        return (
+            true,
+            "Request blocked: geoblocking (IP or range not allowed).",
+        );
+    }
+    let Some(lookup) = &cfg.geo_lookup else {
+        return (false, "");
+    };
+    let Ok(country) = lookup.country(&client_ip) else {
+        return (false, "");
+    };
+    let country = String::from_utf8_lossy(&to_uppercase(trim_whitespace(&country))).into_owned();
+    if country.is_empty() {
+        return (false, "");
+    }
+    if !g.allow_countries.is_empty() {
+        if g.allows_country(&country) {
+            return (false, "");
+        }
+        return (true, "Request blocked: geoblocking (country not allowed).");
+    }
+    if !g.block_countries.is_empty() && g.blocks_country(&country) {
+        return (true, "Request blocked: geoblocking (country not allowed).");
+    }
+    (false, "")
+}
+
+fn enabled_block_policy(cfg: &AnalyzeConfig) -> Option<&BlockPolicyConfig> {
+    cfg.block_policy.as_ref().filter(|bp| bp.enabled)
+}
+
+/// Records a block under the block policy; Some(until) when it opened a
+/// temporary block window.
+fn record_policy_block(
+    cfg: &AnalyzeConfig,
+    bp: &BlockPolicyConfig,
+    key: &[u8],
+) -> Option<SystemTime> {
+    // A missing block store panics here (fail open).
+    let store = cfg
+        .block_store
+        .as_ref()
+        .expect("block policy without a block store");
+    store.record_block(key);
+    let count = store.block_count(key);
+    if count >= bp.block_after_n_blocks {
+        let until = SystemTime::now() + Duration::from_secs(bp.block_duration_sec.max(0) as u64);
+        store.set_block_until(key, until);
+        return Some(until);
+    }
+    None
+}
+
+/// The semantic BLOCK verdict.
+fn semantic_block_result(
+    reason: &str,
+    detail: &[u8],
+    source: &[u8],
+    exact: bool,
+    value: &[u8],
+) -> AnalysisResult {
+    let (display_reason, md_norm) = siem_reason_and_detail(reason, detail);
+    let (categories, msg) = block_response_for_semantic_reason(reason);
+    let tax = classify_semantic_reason(&display_reason, &md_norm);
+    AnalysisResult {
+        action: "block".into(),
+        score: decision_score(reason, Tier::Strong),
+        categories,
+        message: msg.as_bytes().to_vec(),
+        analyze_method: ANALYZE_METHOD_SEMANTIC.into(),
+        match_detail: md_norm,
+        match_source: source.to_vec(),
+        match_source_exact: exact,
+        match_value: exact_match_value(exact, value.to_vec()),
+        cwe: tax.cwe.to_string(),
+        mitre_techniques: tax.mitre_techniques.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn script_verdict(sr: &ScriptResult) -> AnalysisResult {
+    AnalysisResult {
+        action: sr.action.clone(),
+        analyze_method: ANALYZE_METHOD_CUSTOM_RULE.into(),
+        message: cat(&[b"custom_script_rule:", sr.rule_id.as_bytes()]),
+        ..Default::default()
     }
 }
