@@ -303,3 +303,129 @@ fn redact_json_depth_cap() {
         bare.as_bytes()
     );
 }
+
+fn redact_json(body: &str, m: &MatchEvidence) -> String {
+    String::from_utf8(redact_stored_body_copy(body.as_bytes(), b"json", m, true)).unwrap()
+}
+
+#[test]
+fn json_redaction_covers_secret_names_in_every_shape() {
+    let none = MatchEvidence::default();
+    for (body, want) in [
+        (
+            r#"{"user":"bob","password":"hunter2","n":1,"ok":true,"nil":null}"#,
+            r#"{"user":"bob","password":"[redacted]","n":1,"ok":true,"nil":null}"#,
+        ),
+        (
+            r#"{"token":{"a":"x","b":["y",2,{"c":"z"}],"d":true},"keep":"v"}"#,
+            r#"{"token":{"a":"[redacted]","b":["[redacted]","[redacted]",{"c":"[redacted]"}],"d":true},"keep":"v"}"#,
+        ),
+        (
+            r#"["a",{"password":"x"},"b"]"#,
+            r#"["a",{"password":"[redacted]"},"b"]"#,
+        ),
+        (
+            r#"{"pa\u0073sword":"x","%70assword":"y","fine":"z"}"#,
+            r#"{"pa\u0073sword":"[redacted]","%70assword":"[redacted]","fine":"z"}"#,
+        ),
+        (
+            "{ \"password\" : \"x\" , \"k\" : \"v\" }",
+            "{ \"password\" : \"[redacted]\" , \"k\" : \"v\" }",
+        ),
+        (
+            r#"{"password":"[redacted]","pin":"[redacted:len=4]"}"#,
+            r#"{"password":"[redacted]","pin":"[redacted:len=4]"}"#,
+        ),
+        (
+            r#"{"a":"password","password":"x"}"#,
+            r#"{"a":"password","password":"[redacted]"}"#,
+        ),
+        (
+            r#"{"pin":1234,"cvv":false,"ssn":null,"x":[1]}"#,
+            r#"{"pin":"[redacted]","cvv":false,"ssn":null,"x":[1]}"#,
+        ),
+        (
+            r#"{"list":[{"secret":"a"},{"secret":"b","n":2}],"after":"c"}"#,
+            r#"{"list":[{"secret":"[redacted]"},{"secret":"[redacted]","n":2}],"after":"c"}"#,
+        ),
+        (r#"{"password":"abc"#, r#"{"password":"[redacted]""#),
+        (r#"{"password":12"#, r#"{"password":"[redacted]""#),
+        (
+            r#"{"password":"a"}garbage"#,
+            r#"{"password":"[redacted]"}garbage"#,
+        ),
+        (r#"}]{"password":"a"}"#, r#"}]{"password":"[redacted]"}"#),
+        (
+            r#"{"password":"a\"b","k":"v"}"#,
+            r#"{"password":"[redacted]","k":"v"}"#,
+        ),
+        ("plain", "plain"),
+    ] {
+        assert_eq!(redact_json(body, &none), want, "{body}");
+    }
+}
+
+#[test]
+fn json_redaction_of_the_value_an_engine_named() {
+    let named = |source: &[u8], exact: bool, cats: &[&str]| decision_evidence(source, exact, cats);
+    let source = b"body.json:password";
+    let only = r#"{"password":"' or 1=1","other":"x","token":"t"}"#;
+    // One named value, exact: kept as it is, every other secret redacted.
+    assert_eq!(
+        redact_json(only, &named(source, true, &["SQLi"])),
+        r#"{"password":"' or 1=1","other":"x","token":"[redacted]"}"#
+    );
+    // Not an exact match: the named value is redacted too.
+    assert_eq!(
+        redact_json(only, &named(source, false, &["SQLi"])),
+        r#"{"password":"[redacted]","other":"x","token":"[redacted]"}"#
+    );
+    // A credential check keeps a shortened value.
+    let jwt = r#"{"password":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.signature"}"#;
+    assert_eq!(
+        redact_json(jwt, &named(source, true, &["JWT"])),
+        r#"{"password":"eyJhbGciOiJIUzI1NiJ9.[redacted]"}"#
+    );
+    // Several values under the name: each is kept only when it looks like an attack payload.
+    let many = r#"{"a":{"password":"' or 1=1 --"},"password":"hunter2","b":[{"password":"x"}]}"#;
+    assert_eq!(
+        redact_json(many, &named(source, true, &["SQLi"])),
+        r#"{"a":{"password":"' or 1=1 --"},"password":"[redacted]","b":[{"password":"[redacted]"}]}"#
+    );
+    // A cut copy cannot count the values, so it is treated as several.
+    assert_eq!(
+        String::from_utf8(redact_stored_body_copy(
+            br#"{"password":"hunter2"}"#,
+            b"json",
+            &named(source, true, &["SQLi"]),
+            false
+        ))
+        .unwrap(),
+        r#"{"password":"[redacted]"}"#
+    );
+    // An object under the named key is redacted only when the value is known or a credential.
+    let nested = r#"{"password":{"x":"y","z":[1]},"k":"v"}"#;
+    assert_eq!(redact_json(nested, &named(source, true, &["SQLi"])), nested);
+    assert_eq!(
+        redact_json(nested, &named(source, true, &["Anomaly"])),
+        r#"{"password":{"x":"[redacted]","z":["[redacted]"]},"k":"v"}"#
+    );
+    // The flagged value is known: only that value is kept.
+    let mut known = named(source, true, &["SQLi"]);
+    known.flagged = Some(b"' or 1=1".to_vec());
+    assert_eq!(
+        redact_json(
+            r#"{"password":"' or 1=1","a":{"password":"other"}}"#,
+            &known
+        ),
+        r#"{"password":"' or 1=1","a":{"password":"[redacted]"}}"#
+    );
+    assert_eq!(
+        redact_json(r#"{"password":{"x":"y"},"n":3}"#, &known),
+        r#"{"password":{"x":"[redacted]"},"n":3}"#
+    );
+    assert_eq!(
+        redact_json(r#"{"password":5}"#, &known),
+        r#"{"password":"[redacted]"}"#
+    );
+}

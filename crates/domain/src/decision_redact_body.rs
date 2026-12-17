@@ -227,160 +227,208 @@ fn quoted(v: &[u8]) -> Vec<u8> {
     [b"\"", v, b"\""].concat()
 }
 
+/// One pass over a JSON text. Containers deeper than `MAX_REDACT_JSON_DEPTH` are only counted in
+/// `over`, and every value inside them is redacted. In `count` mode nothing is rewritten and `n` counts
+/// the values under the evidence's target.
+struct JsonWalk<'a> {
+    s: &'a [u8],
+    e: &'a Evidence,
+    count: bool,
+    w: BodyRewriter<'a>,
+    stack: [Frame; MAX_REDACT_JSON_DEPTH],
+    depth: usize,
+    over: usize,
+    expect_key: bool,
+    pending: Mode,
+    count_next: bool,
+    n: usize,
+}
+
 fn redact_json_walk(s: &[u8], e: &Evidence, count: bool) -> (Vec<u8>, usize) {
-    let mut w = BodyRewriter::new(s);
-    let mut stack = [Frame {
-        object: false,
-        mode: Mode::Keep,
-    }; MAX_REDACT_JSON_DEPTH];
-    let (mut depth, mut over) = (0usize, 0usize);
-    let mut expect_key = false;
-    let mut pending = Mode::Keep;
-    let mut count_next = false;
-    let mut n = 0usize;
-    let in_object = |depth: usize, over: usize, stack: &[Frame]| {
-        over == 0 && depth > 0 && stack[depth - 1].object
-    };
-    let value_mode = |depth: usize, over: usize, stack: &[Frame], pending: Mode| {
-        if over > 0 {
-            Mode::Redact
-        } else if depth == 0 {
-            Mode::Keep
-        } else if stack[depth - 1].object {
-            pending
-        } else {
-            stack[depth - 1].mode
+    JsonWalk {
+        s,
+        e,
+        count,
+        w: BodyRewriter::new(s),
+        stack: [Frame {
+            object: false,
+            mode: Mode::Keep,
+        }; MAX_REDACT_JSON_DEPTH],
+        depth: 0,
+        over: 0,
+        expect_key: false,
+        pending: Mode::Keep,
+        count_next: false,
+        n: 0,
+    }
+    .run()
+}
+
+impl<'a> JsonWalk<'a> {
+    fn run(mut self) -> (Vec<u8>, usize) {
+        let s = self.s;
+        let mut i = 0;
+        while i < s.len() {
+            let c = s[i];
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' | b':' => i += 1,
+                b',' => {
+                    if self.in_object() {
+                        self.expect_key = true;
+                    }
+                    i += 1;
+                }
+                b'{' | b'[' => {
+                    self.open(c);
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    self.close();
+                    i += 1;
+                }
+                b'"' => i = self.string(i),
+                _ => i = self.literal(i),
+            }
         }
-    };
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        match c {
-            b' ' | b'\t' | b'\r' | b'\n' | b':' => i += 1,
-            b',' => {
-                if in_object(depth, over, &stack) {
-                    expect_key = true;
-                }
-                i += 1;
-            }
-            b'{' | b'[' => {
-                if count_next {
-                    n += 1;
-                    count_next = false;
-                }
-                let mut mode = value_mode(depth, over, &stack, pending);
-                if mode == Mode::Named {
-                    mode = if e.cred || e.value_known {
-                        Mode::Redact
-                    } else {
-                        Mode::Keep
-                    };
-                }
-                if over > 0 || depth == stack.len() {
-                    over += 1;
-                } else {
-                    stack[depth] = Frame {
-                        object: c == b'{',
-                        mode,
-                    };
-                    depth += 1;
-                }
-                expect_key = c == b'{';
-                pending = Mode::Keep;
-                i += 1;
-            }
-            b'}' | b']' => {
-                if over > 0 {
-                    over -= 1;
-                } else {
-                    depth = depth.saturating_sub(1);
-                }
-                expect_key = false;
-                count_next = false;
-                i += 1;
-            }
-            b'"' => {
-                let (end, closed) = end_of_json_string(s, i);
-                let inner = &s[i + 1..end - usize::from(closed)];
-                if over > 0 {
-                    if !is_key_position(s, end) && !is_redaction_marker(inner) && !count {
-                        w.replace(i, end, &quoted(MARKER));
-                    }
-                    i = end;
-                    continue;
-                }
-                if in_object(depth, over, &stack) && expect_key {
-                    pending = key_mode_for_json_key(inner, stack[depth - 1].mode, e);
-                    count_next = count && pending >= Mode::Named;
-                    expect_key = false;
-                    i = end;
-                    continue;
-                }
-                if count_next {
-                    if !is_redaction_marker(inner) {
-                        n += 1;
-                    }
-                    count_next = false;
-                }
-                if !count {
-                    match value_mode(depth, over, &stack, pending) {
-                        Mode::Redact => {
-                            if !is_redaction_marker(inner) {
-                                w.replace(i, end, &quoted(MARKER));
-                            }
-                        }
-                        Mode::PerItem => {
-                            if !resembles_attack_payload(inner) && !is_redaction_marker(inner) {
-                                w.replace(i, end, &quoted(MARKER));
-                            }
-                        }
-                        Mode::Named => {
-                            let nv = e.named_value(inner);
-                            if nv != inner {
-                                w.replace(i, end, &quoted(&nv));
-                            }
-                        }
-                        Mode::Keep => {}
-                    }
-                }
-                i = end;
-            }
-            _ => {
-                let mut j = i;
-                while j < s.len() && !is_json_delimiter(s[j]) {
-                    j += 1;
-                }
-                if j == i {
-                    j += 1;
-                }
-                let lit = &s[i..j];
-                if (in_object(depth, over, &stack) && expect_key)
-                    || (over > 0 && is_key_position(s, j))
-                {
-                    i = j;
-                    continue;
-                }
-                if count_next {
-                    n += 1;
-                    count_next = false;
-                }
-                if lit != b"true" && lit != b"false" && lit != b"null" && !count {
-                    match value_mode(depth, over, &stack, pending) {
-                        Mode::Redact | Mode::PerItem => w.replace(i, j, &quoted(MARKER)),
-                        Mode::Named => {
-                            let nv = e.named_value(lit);
-                            if nv != lit {
-                                w.replace(i, j, &quoted(&nv));
-                            }
-                        }
-                        Mode::Keep => {}
-                    }
-                }
-                i = j;
-            }
+        (self.w.result(), self.n)
+    }
+
+    fn in_object(&self) -> bool {
+        self.over == 0 && self.depth > 0 && self.stack[self.depth - 1].object
+    }
+
+    /// How the next value is handled: by the key before it inside an object, by the container
+    /// inside an array.
+    fn value_mode(&self) -> Mode {
+        if self.over > 0 {
+            Mode::Redact
+        } else if self.depth == 0 {
+            Mode::Keep
+        } else if self.stack[self.depth - 1].object {
+            self.pending
+        } else {
+            self.stack[self.depth - 1].mode
         }
     }
-    (w.result(), n)
+
+    /// Counts a value of the target and clears the mark that asked for it.
+    fn count_value(&mut self) {
+        if self.count_next {
+            self.n += 1;
+            self.count_next = false;
+        }
+    }
+
+    fn open(&mut self, c: u8) {
+        self.count_value();
+        let mut mode = self.value_mode();
+        if mode == Mode::Named {
+            mode = if self.e.cred || self.e.value_known {
+                Mode::Redact
+            } else {
+                Mode::Keep
+            };
+        }
+        if self.over > 0 || self.depth == self.stack.len() {
+            self.over += 1;
+        } else {
+            self.stack[self.depth] = Frame {
+                object: c == b'{',
+                mode,
+            };
+            self.depth += 1;
+        }
+        self.expect_key = c == b'{';
+        self.pending = Mode::Keep;
+    }
+
+    fn close(&mut self) {
+        if self.over > 0 {
+            self.over -= 1;
+        } else {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.expect_key = false;
+        self.count_next = false;
+    }
+
+    /// Handles the string at `s[i]`, a key or a value; returns the index after it.
+    fn string(&mut self, i: usize) -> usize {
+        let s = self.s;
+        let (end, closed) = end_of_json_string(s, i);
+        let inner = &s[i + 1..end - usize::from(closed)];
+        if self.over > 0 {
+            if !is_key_position(s, end) && !is_redaction_marker(inner) && !self.count {
+                self.w.replace(i, end, &quoted(MARKER));
+            }
+            return end;
+        }
+        if self.in_object() && self.expect_key {
+            self.pending = key_mode_for_json_key(inner, self.stack[self.depth - 1].mode, self.e);
+            self.count_next = self.count && self.pending >= Mode::Named;
+            self.expect_key = false;
+            return end;
+        }
+        if self.count_next {
+            if !is_redaction_marker(inner) {
+                self.n += 1;
+            }
+            self.count_next = false;
+        }
+        if !self.count {
+            match self.value_mode() {
+                Mode::Redact => {
+                    if !is_redaction_marker(inner) {
+                        self.w.replace(i, end, &quoted(MARKER));
+                    }
+                }
+                Mode::PerItem => {
+                    if !resembles_attack_payload(inner) && !is_redaction_marker(inner) {
+                        self.w.replace(i, end, &quoted(MARKER));
+                    }
+                }
+                Mode::Named => {
+                    let nv = self.e.named_value(inner);
+                    if nv != inner {
+                        self.w.replace(i, end, &quoted(&nv));
+                    }
+                }
+                Mode::Keep => {}
+            }
+        }
+        end
+    }
+
+    /// Handles the bare number, `true`, `false`, `null` or stray text at `s[i]`; returns the index
+    /// after it.
+    fn literal(&mut self, i: usize) -> usize {
+        let s = self.s;
+        let mut j = i;
+        while j < s.len() && !is_json_delimiter(s[j]) {
+            j += 1;
+        }
+        if j == i {
+            j += 1;
+        }
+        let lit = &s[i..j];
+        if (self.in_object() && self.expect_key) || (self.over > 0 && is_key_position(s, j)) {
+            return j;
+        }
+        self.count_value();
+        if lit != b"true" && lit != b"false" && lit != b"null" && !self.count {
+            match self.value_mode() {
+                Mode::Redact | Mode::PerItem => self.w.replace(i, j, &quoted(MARKER)),
+                Mode::Named => {
+                    let nv = self.e.named_value(lit);
+                    if nv != lit {
+                        self.w.replace(i, j, &quoted(&nv));
+                    }
+                }
+                Mode::Keep => {}
+            }
+        }
+        j
+    }
 }
 
 fn key_mode_for_json_key(raw_key: &[u8], inherited: Mode, e: &Evidence) -> Mode {
