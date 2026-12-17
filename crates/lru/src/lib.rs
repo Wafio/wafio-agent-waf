@@ -7,8 +7,8 @@
 //! Each shard keeps two recency lists: entries the pin hook protects (an
 //! active lockout or block) and all others. A full shard evicts the least
 //! recently used unprotected entry; a protected one goes only when the shard
-//! holds nothing else, so a spray of fresh keys — or of decoy lockouts next to
-//! plain keys — cannot push an active lockout out.
+//! holds nothing else, so a spray of fresh keys (or of decoy lockouts next to
+//! plain keys) cannot push an active lockout out.
 
 #![forbid(unsafe_code)]
 
