@@ -3,25 +3,35 @@
 
 use std::ops::ControlFlow;
 
+use wafio_agent_io::client_ip::outgoing_forwarded_for;
+use wafio_agent_io::fastcgi_client::cgi_header_param;
 use wafio_agent_pages::field_paths::{self as fp, RequestFieldRule};
 use wafio_domain::AnalysisResult;
+use wafio_domain::ip_address::IpAddress;
 
-use super::{Call, Decision, Done, UPSTREAM_UNAVAILABLE, answer, from_copy, send_upstream};
+use super::{Call, Decision, Done, answer};
 use crate::cache::{self, Label, Plan};
 use crate::compress;
+use crate::config::{Route, Target};
 use crate::decision::emit_upstream_error_event;
+use crate::fastcgi::{FcgiScript, forward_fcgi};
+use crate::proxy::Shared;
+use crate::redirect::{upstream_target, without_prefix};
+use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
 use crate::upstream::{Forwarded, Streamed};
 use crate::websocket::Hook;
+
+const UPSTREAM_UNAVAILABLE: &str = r#"{"error":"upstream unavailable"}"#;
 
 /// A WebSocket handshake the route takes over: the hook decides, with the merged verdict.
 pub(super) fn websocket(c: &Call, dec: &Decision, verdict: &AnalysisResult) -> Done {
     let mut wsv = verdict.clone();
     (wsv.score, wsv.categories, wsv.cwe, wsv.match_detail) = (
-        dec.v.score,
-        dec.v.categories.clone(),
-        dec.v.cwe.clone(),
-        dec.v.match_detail.clone(),
+        dec.verdict.score,
+        dec.verdict.categories.clone(),
+        dec.verdict.cwe.clone(),
+        dec.verdict.match_detail.clone(),
     );
     match crate::websocket::hook(
         c.shared,
@@ -29,7 +39,7 @@ pub(super) fn websocket(c: &Call, dec: &Decision, verdict: &AnalysisResult) -> D
         c.req,
         c.peer,
         c.remote,
-        &dec.v.action,
+        &dec.verdict.action,
         &wsv,
     ) {
         Hook::Respond(r) => Done::Respond(r),
@@ -40,7 +50,7 @@ pub(super) fn websocket(c: &Call, dec: &Decision, verdict: &AnalysisResult) -> D
 /// Another host name of the app is sent to its main host, after the verdict and the WebSocket
 /// takeover: a block is never redirected, and an upgrade request goes upstream untouched.
 pub(super) fn main_host_redirect(c: &Call, dec: &Decision) -> Option<OutboundResponse> {
-    if dec.v.action == "block" || c.req.has_upgrade() {
+    if dec.verdict.action == "block" || c.req.has_upgrade() {
         return None;
     }
     let r = c.route.main_host.as_ref().and_then(|m| m.answer(c.req))?;
@@ -58,7 +68,7 @@ pub(super) async fn enter_cache(
     let Plan::Lookup(ask) = plan else {
         return ControlFlow::Continue(cache::Pending::default());
     };
-    match cache::enter(&c.cache_ctx(), ask).await {
+    match cache::enter(&c.cache_context(), ask).await {
         cache::Entered::Answer(copy, label) => {
             let hit = from_copy(c.route, *copy, label);
             c.record(dec, hit.status);
@@ -68,9 +78,11 @@ pub(super) async fn enter_cache(
     }
 }
 
-/// The app's folder of files answers `GET` and `HEAD` for a file it holds, after the verdict. A request that
-/// asks for an upgrade is the application's, and so is a path with a backend of its own. The response header
-/// rules apply as they do to every answer, the folder's stored copies included: they are made without them.
+/// The app's folder of files answers `GET` and `HEAD` for a file it holds, after the verdict. A
+/// request that asks for an upgrade is the application's, and so is a path with a backend of its
+/// own. What the folder sends is not from the cache, and no cache counter has it (`tag_static`).
+/// The response header rules apply as they do to every answer, the folder's stored copies
+/// included: they are made without them.
 pub(super) async fn static_files(c: &Call<'_>, dec: &Decision, plan: &Plan) -> Option<Done> {
     let folder = c.route.static_files.as_ref()?;
     if c.req.has_upgrade() || c.route.path_backend(&c.req.forward_path).is_some() {
@@ -110,7 +122,7 @@ pub(super) async fn take_turn(
     let Plan::Lookup(ask) = plan else {
         return None;
     };
-    let (copy, label) = cache::take_turn(&c.cache_ctx(), ask, pending).await?;
+    let (copy, label) = cache::take_turn(&c.cache_context(), ask, pending).await?;
     let hit = from_copy(c.route, *copy, label);
     c.record(dec, hit.status);
     Some(hit)
@@ -156,8 +168,8 @@ pub(super) async fn forward(
         body,
         ct_override,
         pending.validator(),
-        // An answer that may be kept gets the header rules after its copy is made, so a change to the rules
-        // reaches the copy at once. A path that rewrites the body is never kept.
+        // An answer that may be kept gets the header rules after its copy is made, so a change to
+        // the rules reaches the copy at once. A path that rewrites the body is never kept.
         plan.fills(),
     )
     .await;
@@ -188,7 +200,7 @@ fn stale_for_failure(
     if !cache::is_failure(status) {
         return None;
     }
-    let copy = cache::on_error(&c.cache_ctx(), pending)?;
+    let copy = cache::on_error(&c.cache_context(), pending)?;
     tracing::warn!(
         "[inline-proxy] app={} {} answered {status}: a stored copy is sent",
         c.route.app_id,
@@ -209,9 +221,13 @@ async fn whole_answer(
     // The application confirmed the copy it was asked about.
     if resp.status == 304
         && let Plan::Lookup(ask) = plan
-        && let Some(copy) = cache::revalidated(&c.cache_ctx(), ask, pending, &resp)
+        && let Some(copy) = cache::revalidated(&c.cache_context(), ask, pending, &resp)
     {
-        let kept = from_copy(c.route, cache::answer_of(&c.cache_ctx(), copy), Label::Miss);
+        let kept = from_copy(
+            c.route,
+            cache::answer_of(&c.cache_context(), copy),
+            Label::Miss,
+        );
         c.record(dec, kept.status);
         return kept;
     }
@@ -270,7 +286,7 @@ fn failed_answer(
         c.route.app_id,
         c.route.backend(&c.req.forward_path).upstream
     );
-    if let Some(copy) = cache::on_error(&c.cache_ctx(), pending) {
+    if let Some(copy) = cache::on_error(&c.cache_context(), pending) {
         let stale = from_copy(c.route, copy, Label::Stale);
         c.record(dec, stale.status);
         return stale;
@@ -279,7 +295,7 @@ fn failed_answer(
         &c.shared.decisions,
         &c.route.app_id,
         c.mode,
-        &dec.areq,
+        &dec.request,
         dec.latency,
     );
     let mut resp = OutboundResponse::with(502, "application/json", UPSTREAM_UNAVAILABLE);
@@ -287,4 +303,165 @@ fn failed_answer(
         cache::tag(c.route, &mut resp, label);
     }
     resp
+}
+
+/// An answer made from a stored copy: the response header rules of the app apply as they do to
+/// every answer, then `X-Cache` says what the cache did.
+fn from_copy(route: &Route, mut resp: OutboundResponse, label: Label) -> OutboundResponse {
+    crate::upstream::apply_response_header_rules(route, &mut resp);
+    cache::tag(route, &mut resp, label);
+    resp
+}
+
+/// Sends the request to the application of the route and returns what it answered. `validator`
+/// makes it the question of the response cache (the stored copy's validators in place of the
+/// visitor's conditions). `keep_copy` says the answer may be kept: it is asked with no condition
+/// of the visitor's, whose `304` or `412` would be no answer to keep, and with the one coding the
+/// copy is made in (`Accept-Encoding`), so that an application that compresses by itself answers
+/// in it. It is left without the response header rules, which run after the copy is made. The
+/// error is what the log says: how the request failed, and why.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_upstream(
+    shared: &Shared,
+    route: &Route,
+    req: &InboundRequest,
+    peer: &IpAddress,
+    remote: &str,
+    fbody: &[u8],
+    ct_override: Option<&[u8]>,
+    validator: Option<&cache::Validator>,
+    keep_copy: bool,
+) -> Result<Forwarded, (&'static str, String)> {
+    let validator = validator.or_else(|| keep_copy.then_some(&cache::NO_CONDITIONS));
+    let target = upstream_target(route, req);
+    let backend = route.backend(&req.forward_path);
+    match &backend.target {
+        Target::Fcgi(pool) => {
+            let mut hm = req.headers.clone();
+            if let Some(ct) = ct_override {
+                hm.insert(b"Content-Type".to_vec(), vec![ct.to_vec()]);
+            }
+            // PHP sees the client headers an HTTP upstream does. Every spelling of a CGI param the
+            // agent writes (`X_Forwarded_For`, `X-Real_IP`) goes too: PHP-FPM keeps the last of a
+            // repeated param. With the cache on, an untrusted peer's headers outside the key are
+            // not sent on. `X-Forwarded-Proto` is a trusted proxy's own word, or from any other
+            // peer the scheme the key reads: no third kind of answer.
+            let drop_unkeyed = cache::drops_unkeyed_inputs(route, peer);
+            // The host is the agent's word too, from every peer: a trusted proxy that passes the
+            // client's `X-Forwarded-Host` on would make the application write it into its links,
+            // and the key does not hold it.
+            let cache_on = route.cache_active().is_some();
+            hm.retain(|k, _| {
+                if crate::cache::forwarded_proto(k)
+                    || (drop_unkeyed && crate::cache::unkeyed_input(k))
+                {
+                    return false;
+                }
+                if cache_on && crate::cache::forwarded_host(k) {
+                    return false;
+                }
+                !matches!(
+                    cgi_header_param(k).as_slice(),
+                    b"HTTP_X_REAL_IP" | b"HTTP_X_FORWARDED_FOR" | b"HTTP_X_FORWARDED_PROTO"
+                )
+            });
+            if let Some(scheme) = cache::forwarded_scheme(req, cache::trusts(route, peer)) {
+                hm.insert(b"X-Forwarded-Proto".to_vec(), vec![scheme.to_vec()]);
+            }
+            if cache_on {
+                hm.insert(b"X-Forwarded-Host".to_vec(), vec![req.host.clone()]);
+            }
+            hm.insert(b"X-Real-IP".to_vec(), vec![remote.as_bytes().to_vec()]);
+            hm.insert(
+                b"X-Forwarded-For".to_vec(),
+                vec![outgoing_forwarded_for(
+                    peer,
+                    &req.lines,
+                    &route.proxy_config,
+                )],
+            );
+            if keep_copy {
+                hm.retain(|k, _| cgi_header_param(k) != b"HTTP_ACCEPT_ENCODING");
+                hm.insert(
+                    b"Accept-Encoding".to_vec(),
+                    vec![cache::upstream_encoding(route, req).to_vec()],
+                );
+            }
+            if let Some(v) = validator {
+                v.apply_map(&mut hm);
+            }
+            let script = match &req.fcgi_script {
+                Some(FcgiScript::Index(script)) => Some(without_prefix(&backend.strip, script)),
+                _ => None,
+            };
+            let answered = if req.fcgi_script == Some(FcgiScript::AddSlash) {
+                Ok(crate::static_files::add_slash(req))
+            } else {
+                forward_fcgi(
+                    pool,
+                    &req.method,
+                    &target,
+                    script,
+                    &req.host,
+                    remote,
+                    &hm,
+                    fbody,
+                )
+                .await
+            };
+            answered
+                .map(|mut r| {
+                    if !keep_copy {
+                        crate::upstream::apply_response_rules(
+                            route,
+                            &req.forward_path,
+                            &req.request_target,
+                            &mut r,
+                        );
+                    }
+                    Forwarded::Whole(r)
+                })
+                .map_err(|e| ("fastcgi ", e))
+        }
+        Target::Http(t) => {
+            let mut head = crate::upstream::upstream_request(
+                route,
+                t,
+                req,
+                &target,
+                peer,
+                remote,
+                fbody,
+                ct_override,
+            )
+            .map_err(|e| ("", e.to_string()))?;
+            if keep_copy {
+                // The value is one of three fixed tokens, which http never refuses.
+                let _ = head.insert_header("Accept-Encoding", cache::upstream_encoding(route, req));
+            }
+            if let Some(v) = validator {
+                v.apply_http(&mut head);
+            }
+            let rewrites = crate::upstream::rewrites_response_body(route, &req.forward_path);
+            crate::upstream::forward_http(shared, route, t, head, fbody, !rewrites)
+                .await
+                .map(|f| match f {
+                    Forwarded::Whole(r) if keep_copy => Forwarded::Whole(r),
+                    Forwarded::Whole(mut r) => {
+                        crate::upstream::apply_response_rules(
+                            route,
+                            &req.forward_path,
+                            &req.request_target,
+                            &mut r,
+                        );
+                        Forwarded::Whole(r)
+                    }
+                    Forwarded::Stream(mut s) => {
+                        crate::upstream::apply_response_header_rules(route, &mut s.head);
+                        Forwarded::Stream(s)
+                    }
+                })
+                .map_err(|e| ("", e))
+        }
+    }
 }

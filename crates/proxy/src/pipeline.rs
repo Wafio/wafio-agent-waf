@@ -11,38 +11,31 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wafio_agent_io::client_ip::{
-    effective_client_ip, is_direct_local_client, outgoing_forwarded_for, tcp_peer_address,
-};
-use wafio_agent_io::fastcgi_client::cgi_header_param;
+use wafio_agent_io::client_ip::{effective_client_ip, is_direct_local_client, tcp_peer_address};
 use wafio_agent_pages::challenge::ChallengeSettings;
-use wafio_agent_pages::challenge_handler::{
-    CaptchaVerifier, ChallengeRequest, PageResponse, process_verify_request,
-};
 use wafio_agent_pages::field_paths::{self as fp, RequestFieldRule, ResponseFieldTransformRule};
-use wafio_bodyinspect::{
-    BODY_KIND_MULTIPART, BODY_KIND_TEXT, Options, decoded_size_cap, inspect, join_note,
-};
+use wafio_bodyinspect::{BODY_KIND_MULTIPART, BODY_KIND_TEXT, Options, decoded_size_cap, inspect};
 use wafio_bytetext::strings::trim_whitespace;
 use wafio_domain::ip_address::IpAddress;
 use wafio_domain::{AnalysisResult, IncomingRequest};
 
-use crate::cache::{self, Label};
-use crate::config::{AppAnalysisSetup, Route, Target};
+use crate::cache;
+use crate::config::{AppAnalysisSetup, Route};
 use crate::decision::{
     AnalysisRequest, DecisionEvent, REQUEST_BODY_CAPTURE_LIMIT, Verdict, canonical_content_type,
     emit_decision_event, first_header_value, now_unix,
 };
-use crate::fastcgi::{FcgiScript, fcgi_script, forward_fcgi};
+use crate::fastcgi::fcgi_script;
 use crate::proxy::Shared;
-use crate::redirect::{outside_prefix, upstream_target, without_prefix};
+use crate::redirect::outside_prefix;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
-use crate::upstream::Forwarded;
 use crate::websocket::{WsPlan, route_accepts_websocket};
 
 mod gate;
 mod serve;
+
+pub(crate) use serve::send_upstream;
 
 /// How a request ended.
 pub(crate) enum Done {
@@ -55,13 +48,6 @@ pub(crate) enum Done {
     /// WebSocket takeover: the session becomes the relay's client stream.
     Upgrade(Box<WsPlan>),
 }
-
-/// Reason and category of the verdict for an invalid path encoding.
-const BAD_PATH_ENCODING_REASON: &str = "invalid_path_encoding";
-const BAD_PATH_ENCODING_CATEGORY: &str = "ProtocolAttack";
-/// The verdict `analyze_method` for policy pages.
-const POLICY: &str = wafio_domain::ANALYZE_METHOD_POLICY;
-const UPSTREAM_UNAVAILABLE: &str = r#"{"error":"upstream unavailable"}"#;
 
 fn request_field_rule_from_engine(r: &wafio_engine_rules::PathFieldRule) -> RequestFieldRule {
     RequestFieldRule {
@@ -134,82 +120,6 @@ fn read_client_fingerprints(
         first(&["CF-JA4-Hash", "CF-JA4", "X-JA4", "X-JA4-Fingerprint", "JA4"]),
         first(&["CF-JA3-Hash", "X-JA3", "X-JA3-Fingerprint", "JA3"]),
     )
-}
-
-/// `scope` is the route's app ID, passed to both the challenge gate and the verify endpoint:
-/// every challenge token and cookie is bound to it.
-fn challenge_request<'a>(
-    req: &'a InboundRequest,
-    scope: &'a str,
-    local: bool,
-    post_body: &'a [u8],
-) -> ChallengeRequest<'a> {
-    ChallengeRequest {
-        scope: scope.as_bytes(),
-        path: &req.forward_path,
-        request_target: &req.request_target,
-        user_agent: &req.user_agent,
-        accept: req.peek("Accept"),
-        x_requested_with: req.peek("X-Requested-With"),
-        sec_ch_ua: req.peek("Sec-CH-UA"),
-        accept_language: req.peek("Accept-Language"),
-        sec_fetch_mode: req.peek("Sec-Fetch-Mode"),
-        sec_fetch_site: req.peek("Sec-Fetch-Site"),
-        x_forwarded_proto: req.peek("X-Forwarded-Proto"),
-        challenge_cookie: req.cookie(wafio_agent_pages::challenge::CHALLENGE_COOKIE.as_bytes()),
-        over_tls: req.tls.is_some(),
-        local_socket_client: local,
-        submitted_body: post_body,
-    }
-}
-
-struct NoCaptcha;
-
-impl CaptchaVerifier for NoCaptcha {
-    fn submit_form(&self, _url: &str, _body: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-}
-
-/// `POST /_wafio/challenge/verify`, on a blocking thread (the CAPTCHA siteverify call
-/// blocks).
-async fn challenge_verify(
-    shared: &Shared,
-    exec: Arc<AppAnalysisSetup>,
-    app_id: &str,
-    req: &InboundRequest,
-    body: Vec<u8>,
-    peer: &IpAddress,
-    remote: &str,
-) -> PageResponse {
-    let local = is_direct_local_client(peer, remote);
-    let (captcha, req, remote, app_id) = (
-        shared.captcha.clone(),
-        req.clone(),
-        remote.to_string(),
-        app_id.to_string(),
-    );
-    tokio::task::spawn_blocking(move || {
-        let cap: &dyn CaptchaVerifier = match captcha.as_deref() {
-            Some(c) => c,
-            None => &NoCaptcha,
-        };
-        process_verify_request(
-            &challenge_request(&req, &app_id, local, &body),
-            exec.challenge.as_ref(),
-            remote.as_bytes(),
-            cap,
-            now_unix(),
-        )
-    })
-    .await
-    .unwrap_or_else(|_| {
-        crate::metrics::count_agent_panic();
-        PageResponse {
-            status: 500,
-            ..Default::default()
-        }
-    })
 }
 
 /// What detection produced: the body variables and the verdict.
@@ -351,11 +261,6 @@ fn detect(
     }
 }
 
-/// Appends note `n` to the match `detail`.
-fn note(detail: &[u8], n: &[u8]) -> Vec<u8> {
-    join_note(detail, n)
-}
-
 /// The response, after recording (the route writes it after the handler returns).
 fn answer(r: OutboundResponse) -> pingora::Result<Done> {
     Ok(Done::Respond(r))
@@ -418,7 +323,7 @@ impl<'a> Call<'a> {
         if self.ws { b"ws:handshake" } else { b"" }
     }
 
-    fn cache_ctx(&self) -> cache::Ctx<'a> {
+    fn cache_context(&self) -> cache::Ctx<'a> {
         cache::Ctx {
             shared: self.shared,
             route: self.route,
@@ -462,8 +367,8 @@ impl<'a> Call<'a> {
             &self.shared.decisions,
             &self.route.app_id,
             self.mode,
-            &dec.areq,
-            &dec.v,
+            &dec.request,
+            &dec.verdict,
             dec.latency,
             status,
         );
@@ -472,8 +377,8 @@ impl<'a> Call<'a> {
 
 /// What the decision event of a request holds, and the status a block page carries.
 struct Decision {
-    areq: AnalysisRequest,
-    v: Verdict,
+    request: AnalysisRequest,
+    verdict: Verdict,
     latency: Duration,
     block_status: i64,
 }
@@ -520,21 +425,22 @@ pub(crate) async fn handle(
     .await;
     let verdict = &det.verdict;
     let mut dec = gate::decide(&c, &det, bad_path, &notes);
-    if dec.v.action == "block" && c.mode == "block" {
+    if dec.verdict.action == "block" && c.mode == "block" {
         return answer(gate::block_response(&c, &mut dec, verdict));
     }
-    if dec.v.action == "challenge" {
+    if dec.verdict.action == "challenge" {
         if let Some(r) = gate::rule_challenge(&c, &dec) {
             return answer(r);
         }
         gate::challenge_fallback(&mut dec, verdict, &notes.unchallenged);
     }
-    if dec.v.action == "block" && c.mode == "monitor" {
-        dec.v.action = "monitor".into();
+    if dec.verdict.action == "block" && c.mode == "monitor" {
+        dec.verdict.action = "monitor".into();
     }
 
-    // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a WebSocket
-    // handshake too. Forwarded as it came it would miss every rule written for the public path (`/shop/admin`).
+    // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a
+    // WebSocket handshake too. Forwarded as it came it would reach the app as `/admin`, which no
+    // rule written for the public `/shop/admin` covers.
     if outside_prefix(route, &req) {
         c.record(&dec, 404);
         return answer(OutboundResponse::error(404, "Not Found"));
@@ -546,7 +452,7 @@ pub(crate) async fn handle(
         return answer(r);
     }
 
-    let plan = cache::plan(route, &req, &dec.v.action, body_read, &peer);
+    let plan = cache::plan(route, &req, &dec.verdict.action, body_read, &peer);
     let mut pending = match serve::enter_cache(&c, &dec, &plan).await {
         ControlFlow::Break(hit) => return answer(hit),
         ControlFlow::Continue(pending) => pending,
@@ -562,170 +468,12 @@ pub(crate) async fn handle(
     serve::forward(&c, &dec, &plan, pending, &body, ct_override.as_deref()).await
 }
 
-/// An answer made from a stored copy: the response header rules of the app apply as they do to
-/// every answer, then `X-Cache` says what the cache did.
-fn from_copy(route: &Route, mut resp: OutboundResponse, label: Label) -> OutboundResponse {
-    crate::upstream::apply_response_header_rules(route, &mut resp);
-    cache::tag(route, &mut resp, label);
-    resp
-}
-
-/// Sends the request to the application of the route and returns what it answered. `validator`
-/// makes it the question of the response cache (the stored copy's validators in place of the
-/// visitor's conditions). `keep_copy` says the answer may be kept: it is asked with no condition
-/// of the visitor's, whose `304` or `412` would be no answer to keep, and with the one coding the
-/// copy is made in (`Accept-Encoding`), so that an application that compresses by itself answers
-/// in it. It is left without the response header rules, which run after the copy is made. The
-/// error is what the log says: how the request failed, and why.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_upstream(
-    shared: &Shared,
-    route: &Route,
-    req: &InboundRequest,
-    peer: &IpAddress,
-    remote: &str,
-    fbody: &[u8],
-    ct_override: Option<&[u8]>,
-    validator: Option<&cache::Validator>,
-    keep_copy: bool,
-) -> Result<Forwarded, (&'static str, String)> {
-    let validator = validator.or_else(|| keep_copy.then_some(&cache::NO_CONDITIONS));
-    let target = upstream_target(route, req);
-    let backend = route.backend(&req.forward_path);
-    match &backend.target {
-        Target::Fcgi(pool) => {
-            let mut hm = req.headers.clone();
-            if let Some(ct) = ct_override {
-                hm.insert(b"Content-Type".to_vec(), vec![ct.to_vec()]);
-            }
-            // PHP sees the client headers an HTTP upstream does. Every spelling of a CGI param the agent writes
-            // (`X_Forwarded_For`, `X-Real_IP`) goes too: PHP-FPM keeps the last of a repeated param.
-            // With the cache on, an untrusted peer's headers outside the key are not sent on. `X-Forwarded-Proto` is
-            // a trusted proxy's own word, or from any other peer the scheme the key reads: no third kind of answer.
-            let drop_unkeyed = cache::drops_unkeyed_inputs(route, peer);
-            // The host is the agent's word too, from every peer: a trusted proxy that passes the client's
-            // `X-Forwarded-Host` on would make the application write it into its links, and the key does not hold it.
-            let cache_on = route.cache_active().is_some();
-            hm.retain(|k, _| {
-                if crate::cache::forwarded_proto(k)
-                    || (drop_unkeyed && crate::cache::unkeyed_input(k))
-                {
-                    return false;
-                }
-                if cache_on && crate::cache::forwarded_host(k) {
-                    return false;
-                }
-                !matches!(
-                    cgi_header_param(k).as_slice(),
-                    b"HTTP_X_REAL_IP" | b"HTTP_X_FORWARDED_FOR" | b"HTTP_X_FORWARDED_PROTO"
-                )
-            });
-            if let Some(scheme) = cache::forwarded_scheme(req, cache::trusts(route, peer)) {
-                hm.insert(b"X-Forwarded-Proto".to_vec(), vec![scheme.to_vec()]);
-            }
-            if cache_on {
-                hm.insert(b"X-Forwarded-Host".to_vec(), vec![req.host.clone()]);
-            }
-            hm.insert(b"X-Real-IP".to_vec(), vec![remote.as_bytes().to_vec()]);
-            hm.insert(
-                b"X-Forwarded-For".to_vec(),
-                vec![outgoing_forwarded_for(
-                    peer,
-                    &req.lines,
-                    &route.proxy_config,
-                )],
-            );
-            if keep_copy {
-                hm.retain(|k, _| cgi_header_param(k) != b"HTTP_ACCEPT_ENCODING");
-                hm.insert(
-                    b"Accept-Encoding".to_vec(),
-                    vec![cache::upstream_encoding(route, req).to_vec()],
-                );
-            }
-            if let Some(v) = validator {
-                v.apply_map(&mut hm);
-            }
-            let script = match &req.fcgi_script {
-                Some(FcgiScript::Index(script)) => Some(without_prefix(&backend.strip, script)),
-                _ => None,
-            };
-            let answered = if req.fcgi_script == Some(FcgiScript::AddSlash) {
-                Ok(crate::static_files::add_slash(req))
-            } else {
-                forward_fcgi(
-                    pool,
-                    &req.method,
-                    &target,
-                    script,
-                    &req.host,
-                    remote,
-                    &hm,
-                    fbody,
-                )
-                .await
-            };
-            answered
-                .map(|mut r| {
-                    if !keep_copy {
-                        crate::upstream::apply_response_rules(
-                            route,
-                            &req.forward_path,
-                            &req.request_target,
-                            &mut r,
-                        );
-                    }
-                    Forwarded::Whole(r)
-                })
-                .map_err(|e| ("fastcgi ", e))
-        }
-        Target::Http(t) => {
-            let mut head = crate::upstream::upstream_request(
-                route,
-                t,
-                req,
-                &target,
-                peer,
-                remote,
-                fbody,
-                ct_override,
-            )
-            .map_err(|e| ("", e.to_string()))?;
-            if keep_copy {
-                // The value is one of three fixed tokens, which http never refuses.
-                let _ = head.insert_header("Accept-Encoding", cache::upstream_encoding(route, req));
-            }
-            if let Some(v) = validator {
-                v.apply_http(&mut head);
-            }
-            let rewrites = crate::upstream::rewrites_response_body(route, &req.forward_path);
-            crate::upstream::forward_http(shared, route, t, head, fbody, !rewrites)
-                .await
-                .map(|f| match f {
-                    Forwarded::Whole(r) if keep_copy => Forwarded::Whole(r),
-                    Forwarded::Whole(mut r) => {
-                        crate::upstream::apply_response_rules(
-                            route,
-                            &req.forward_path,
-                            &req.request_target,
-                            &mut r,
-                        );
-                        Forwarded::Whole(r)
-                    }
-                    Forwarded::Stream(mut s) => {
-                        crate::upstream::apply_response_header_rules(route, &mut s.head);
-                        Forwarded::Stream(s)
-                    }
-                })
-                .map_err(|e| ("", e))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cert_store::BookChange;
     use crate::config::{AppSpec, TlsSite, build_route};
+    use crate::fastcgi::FcgiScript;
     use crate::request::TlsClient;
     use wafio_domain::ip_address::parse_ip_address;
 

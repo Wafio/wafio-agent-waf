@@ -1,29 +1,36 @@
 //! What can answer a request before the application sees it: the challenge verify endpoint, an
-//! invalid path escape, the IP reputation lists and the bot challenge. Then the decision the engine's
-//! verdict and those gates make together, the block page and the challenge of a custom rule.
+//! invalid path escape, the IP reputation lists and the bot challenge. Then the decision the
+//! engine's verdict and those gates make together, the block page and the challenge of a custom
+//! rule.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use wafio_agent_io::client_ip::is_direct_local_client;
 use wafio_agent_pages::block_response::{render_block_response, status_for_block};
 use wafio_agent_pages::challenge::VERIFY_ENDPOINT_PATH;
 use wafio_agent_pages::challenge_handler::{
-    ChallengeReason, challenge_if_required, respond_ip_reputation_block,
+    CaptchaVerifier, ChallengeReason, ChallengeRequest, PageResponse, challenge_if_required,
+    process_verify_request, respond_ip_reputation_block,
 };
 use wafio_agent_pages::challenge_verify_limit::{verify_limited_response, verify_post_allowed};
 use wafio_agent_pages::iprep::ReputationLevel;
-use wafio_bodyinspect::should_attach_notes;
+use wafio_bodyinspect::{join_note, should_attach_notes};
 use wafio_domain::AnalysisResult;
 use wafio_domain::ip_address::IpAddress;
 
-use super::{
-    BAD_PATH_ENCODING_CATEGORY, BAD_PATH_ENCODING_REASON, Call, Decision, Detection, POLICY,
-    challenge_request, challenge_verify, note,
-};
-use crate::config::Route;
+use super::{Call, Decision, Detection};
+use crate::config::{AppAnalysisSetup, Route};
 use crate::decision::{AnalysisRequest, Verdict, emit_decision_event, now_unix};
 use crate::proxy::Shared;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+
+/// Reason and category of the verdict for an invalid path encoding.
+const BAD_PATH_ENCODING_REASON: &str = "invalid_path_encoding";
+const BAD_PATH_ENCODING_CATEGORY: &str = "ProtocolAttack";
+/// The verdict `analyze_method` for policy pages.
+const POLICY: &str = wafio_domain::ANALYZE_METHOD_POLICY;
 
 /// What the IP reputation gate leaves for the rest of the request.
 #[derive(Default)]
@@ -58,6 +65,82 @@ pub(super) async fn verify_post(
     }
     let page = challenge_verify(shared, exec.clone(), &route.app_id, req, body, peer, remote).await;
     OutboundResponse::from_page(page)
+}
+
+/// `scope` is the route's app ID, passed to both the challenge gate and the verify endpoint:
+/// every challenge token and cookie is bound to it.
+fn challenge_request<'a>(
+    req: &'a InboundRequest,
+    scope: &'a str,
+    local: bool,
+    post_body: &'a [u8],
+) -> ChallengeRequest<'a> {
+    ChallengeRequest {
+        scope: scope.as_bytes(),
+        path: &req.forward_path,
+        request_target: &req.request_target,
+        user_agent: &req.user_agent,
+        accept: req.peek("Accept"),
+        x_requested_with: req.peek("X-Requested-With"),
+        sec_ch_ua: req.peek("Sec-CH-UA"),
+        accept_language: req.peek("Accept-Language"),
+        sec_fetch_mode: req.peek("Sec-Fetch-Mode"),
+        sec_fetch_site: req.peek("Sec-Fetch-Site"),
+        x_forwarded_proto: req.peek("X-Forwarded-Proto"),
+        challenge_cookie: req.cookie(wafio_agent_pages::challenge::CHALLENGE_COOKIE.as_bytes()),
+        over_tls: req.tls.is_some(),
+        local_socket_client: local,
+        submitted_body: post_body,
+    }
+}
+
+struct NoCaptcha;
+
+impl CaptchaVerifier for NoCaptcha {
+    fn submit_form(&self, _url: &str, _body: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// `POST /_wafio/challenge/verify`, on a blocking thread (the CAPTCHA siteverify call
+/// blocks).
+async fn challenge_verify(
+    shared: &Shared,
+    exec: Arc<AppAnalysisSetup>,
+    app_id: &str,
+    req: &InboundRequest,
+    body: Vec<u8>,
+    peer: &IpAddress,
+    remote: &str,
+) -> PageResponse {
+    let local = is_direct_local_client(peer, remote);
+    let (captcha, req, remote, app_id) = (
+        shared.captcha.clone(),
+        req.clone(),
+        remote.to_string(),
+        app_id.to_string(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let cap: &dyn CaptchaVerifier = match captcha.as_deref() {
+            Some(c) => c,
+            None => &NoCaptcha,
+        };
+        process_verify_request(
+            &challenge_request(&req, &app_id, local, &body),
+            exec.challenge.as_ref(),
+            remote.as_bytes(),
+            cap,
+            now_unix(),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::metrics::count_agent_panic();
+        PageResponse {
+            status: 500,
+            ..Default::default()
+        }
+    })
 }
 
 /// A '%' without two hex digits in the raw path is rejected (block mode).
@@ -236,11 +319,16 @@ pub(super) fn decide(c: &Call, det: &Detection, bad_path: bool, notes: &IpRepNot
         merge_unchallenged(&mut v, &notes.unchallenged, c.blocked_source());
     }
     Decision {
-        areq,
-        v,
+        request: areq,
+        verdict: v,
         latency,
         block_status,
     }
+}
+
+/// Appends note `n` to the match `detail`.
+fn note(detail: &[u8], n: &[u8]) -> Vec<u8> {
+    join_note(detail, n)
 }
 
 fn add_ip_reputation_category(v: &mut Verdict) {
@@ -303,10 +391,10 @@ pub(super) fn block_response(
     );
     if !c.blocked_source().is_empty() {
         // A WebSocket upgrade denied before the relay: identify it as the handshake.
-        dec.areq.method = c.blocked_method().to_vec();
-        dec.v.match_source = c.blocked_source().to_vec();
-        dec.v.match_exact = false;
-        dec.v.match_value = None;
+        dec.request.method = c.blocked_method().to_vec();
+        dec.verdict.match_source = c.blocked_source().to_vec();
+        dec.verdict.match_exact = false;
+        dec.verdict.match_value = None;
     }
     let status = status_for_block(dec.block_status);
     c.record(dec, status);
@@ -337,12 +425,12 @@ pub(super) fn challenge_fallback(
     verdict: &AnalysisResult,
     unchallenged: &[u8],
 ) {
-    dec.v.action = if verdict.challenge_fallback == "log" {
+    dec.verdict.action = if verdict.challenge_fallback == "log" {
         "log".into()
     } else {
         "allow".into()
     };
-    if !unchallenged.is_empty() && dec.v.action == "allow" {
-        dec.v.action = "log".into();
+    if !unchallenged.is_empty() && dec.verdict.action == "allow" {
+        dec.verdict.action = "log".into();
     }
 }
