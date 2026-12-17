@@ -32,7 +32,7 @@ use wafio_domain::AnalysisResult;
 use wafio_domain::ip_address::IpAddress;
 use wafio_engine_api::{SemanticConfig, Tier, decision_score, disabled_key_from_reason, engine};
 
-use crate::config::{Route, Target};
+use crate::config::{HttpTarget, Route, Target};
 use crate::decision::{DecisionEvent, DecisionSink, now_unix};
 use crate::maintenance::Watch;
 use crate::proxy::Shared;
@@ -83,9 +83,11 @@ pub fn is_websocket_upgrade_request(req: &InboundRequest) -> bool {
         .is_ok_and(|k| k.len() == 16)
 }
 
-/// WebSocket enabled, not FastCGI, a valid GET handshake.
+/// WebSocket enabled, the backend of the path not FastCGI, a valid GET handshake.
 pub fn route_accepts_websocket(route: &Route, req: &InboundRequest) -> bool {
-    route.fcgi().is_none() && route.ws.enabled && is_websocket_upgrade_request(req)
+    route.ws.enabled
+        && matches!(route.backend(&req.forward_path).target, Target::Http(_))
+        && is_websocket_upgrade_request(req)
 }
 
 /// The engine calls of the scanner, bound to one semantic config.
@@ -162,7 +164,7 @@ pub(crate) struct WsPlan {
     limits: WsScanBudget,
     idle: Duration,
     sink: DecisionSink,
-    resolve: Arc<Route>,
+    target: Arc<HttpTarget>,
 }
 
 static SCAN_BINARY_NO_ENGINE: Once = Once::new();
@@ -248,11 +250,11 @@ pub(crate) fn hook(
             ..base.clone()
         });
     }
-    let Target::Http(t) = &route.target else {
-        unreachable!("ws_handshake_for_route excludes FastCGI")
+    let Target::Http(t) = &route.backend(&req.forward_path).target else {
+        unreachable!("route_accepts_websocket excludes FastCGI")
     };
-    // The dial target: the path the application sees (the route's path prefix taken off, as for
-    // any forwarded request) and the raw query.
+    // The dial target: the path the backend sees (its prefix taken off, as for any forwarded
+    // request) and the raw query.
     let mut request_uri = Vec::new();
     crate::request::push_escaped_path(&mut request_uri, crate::redirect::app_path(route, req));
     if !req.query.is_empty() {
@@ -287,7 +289,7 @@ pub(crate) fn hook(
         tls: t.scheme == "https",
         ws_host: t.host.clone(),
         request_target: lossy(&request_uri),
-        header: build_upstream_handshake_headers(route, req, peer, remote),
+        header: build_upstream_handshake_headers(route, t, req, peer, remote),
         head: WsRequestHead {
             method: lossy(&req.method),
             request_target: lossy(&req.request_target),
@@ -300,13 +302,14 @@ pub(crate) fn hook(
         limits,
         idle: WS_FALLBACK_IDLE_TIMEOUT,
         sink: shared.decisions.clone(),
-        resolve: route.clone(),
+        target: t.clone(),
     }))
 }
 
 /// The headers of the upstream handshake (canonical names, a set replaces every value).
 fn build_upstream_handshake_headers(
     route: &Route,
+    t: &HttpTarget,
     req: &InboundRequest,
     peer: &IpAddress,
     remote: &str,
@@ -339,11 +342,7 @@ fn build_upstream_handshake_headers(
         )),
     );
     match route.proxy_config.host_header.mode.as_str() {
-        "upstream" => {
-            if let Target::Http(t) = &route.target {
-                set(&mut h, "Host", t.host.clone())
-            }
-        }
+        "upstream" => set(&mut h, "Host", t.host.clone()),
         "custom" if !route.proxy_config.host_header.value.is_empty() => {
             set(&mut h, "Host", route.proxy_config.host_header.value.clone())
         }
@@ -573,7 +572,7 @@ pub(crate) async fn serve(
     };
     let peer = match &plan.unix {
         Some(p) => HttpPeer::new_uds(p, false, String::new()).ok(),
-        None => match plan.resolve.target_address().await {
+        None => match plan.target.resolve().await {
             Ok(a) => Some(HttpPeer::new(
                 a,
                 plan.tls,

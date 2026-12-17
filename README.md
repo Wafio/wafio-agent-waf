@@ -198,7 +198,8 @@ serves the maintenance page, see below), `edge_redirects`, `edge_compression`, `
 main host name and the path prefix of an app, compresses its answers, serves files from a folder and keeps copies of answers, and
 reports them in `EdgeStatus`, see "Main host name and path prefix", "Compression", "Static files" and "Response cache"; a build
 sends `edge_cache` even when its cache directory cannot be used, because the control plane reads a missing feature as an agent that
-is too old and the refusal reaches it through `EdgeStatus`), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
+is too old and the refusal reaches it through `EdgeStatus`), `path_upstreams` (it sends some paths of an app to a backend of their
+own, see "Backends by path"), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
 "HTTPS from the agent") and, only when no engine is installed, `no_semantic_engine`. The official agent never sends the last
 one. `tls_certificates` goes in every Hello of an agent that could use its key directory at start; without one the start logs a
 warning that names the directory and the cause, the feature is left out, and the `tls` objects of the bundles are ignored. The
@@ -288,8 +289,39 @@ under it; a larger one would end the stream and the agent would keep its last bu
 
 ## FastCGI upstreams
 
-An app whose upstream starts with `fcgi:` talks FastCGI to PHP-FPM, over a Unix socket (`fcgi:unix:/run/php/php-fpm.sock`) or
-TCP (`fcgi://127.0.0.1:9000`). The bundle keys `fcgi_doc_root` and `fcgi_index` say where the scripts are.
+An app whose upstream starts with `fcgi:` talks FastCGI to PHP-FPM or another FastCGI server, over a Unix socket
+(`fcgi:unix:/run/php/php-fpm.sock`) or TCP (`fcgi://127.0.0.1:9000`). The bundle keys `fcgi_doc_root` and `fcgi_index` (`index.php` when
+empty) say where the scripts are.
+
+**Which script runs.** A path that ends with `.php`, or with the ending of the index file (`.pl` for `index.pl`), runs the script it
+names. For any other path the agent looks in the doc root, once for each request:
+
+- `/blog/` runs `/blog/index.php` when that file exists, and `/blog` is answered `308` to `/blog/`, with the query. The file name is the
+  last part of `fcgi_index`. This is what WordPress needs for `/wp-admin/`.
+- Every other path runs `fcgi_index` in the doc root, the front controller of the application.
+- The agent must be able to see the folder. A doc root inside a container, under `/home`, `/root` or `/run/user` (the unit hides them), or
+  one the agent's user cannot read looks empty. Every path that names no script then runs
+  `fcgi_index`, as it did before the agent looked. The same happens to one request when the disk does not answer in time or no thread is
+  free to look: it is counted in `wafio_waf_static_unavailable`, and the response cache neither answers it nor keeps the answer. The
+  threads that look are not the ones that serve static folders and the cache, so a site root on a dead mount does not stop those. To run the index of one folder of such a site, give the path a backend of its own (see
+  "Backends by path") with the same address and doc root and `wp-admin/index.php` as its index.
+- `/a.php/` and `/a.php/b.php` run `/a.php`: PHP-FPM goes back along the path to the first file it finds (`cgi.fix_pathinfo`, on by
+  default). `/a.php/b` names no script and runs `fcgi_index`.
+
+**Rules and the script that runs.** When the path does not name the script (a folder, or more path after a script), the rules see both:
+
+- What limits access is tested on the path that was asked for and on the script: the block, the IP list, the rate limit, the body size and the
+  login protection of a path, and custom rules that block, log or challenge. A rule that closes `.php` files under `/uploads` also closes
+  `/uploads/x/` when that folder holds an `index.php`. The path that was asked for keeps every rule it has; the script adds its own.
+- A condition of a custom rule that says what the path is not (`not_equals`, `not_in`, `not_contains`, or a negated one) must hold for both
+  paths. A rule that blocks every path but `/admin/` leaves `/admin/` open, whatever its script is called.
+- A script rule runs once for each path, and a block, a challenge or a log from either run counts. A script that blocks every path but a list
+  it holds must have the script in that list too (`/admin/index.php` next to `/admin/`).
+- Exemptions, allow rules and tuning look at the path that was asked for only.
+- Field rules of the script apply when the path has none; next to field rules of the path, only its `mask` rules do. A cache rule that never keeps
+  the script covers the folder.
+- `fcgi_index` in the doc root answers every path that names nothing, the front page included. Rules on `/index.php` are not tested on those
+  paths. The backend of a path is different in one case: a rule on `/blog/index.php` covers `/blog` and `/blog/` at the backend of `/blog`.
 
 The option `fcgi_keep_conn` is off by default, as nginx without `fastcgi_keep_conn`. The agent then opens one connection for each
 request, sends FCGI_BEGIN_REQUEST without FCGI_KEEP_CONN and closes the connection after the reply. The open connections are still
@@ -736,7 +768,8 @@ other `tls` check; an empty one means no redirect.
 **Path prefix.** `proxy_config.strip_path_prefix` is the path the application lives under, such as `/shop`. A path that equals the
 prefix, or continues after it with `/`, reaches the application without it (`/shop/cart` is `/cart`, `/shop` and `/shop/` are `/`;
 the query is kept as sent). Any other path is not the application's: the agent answers it `404`, a WebSocket handshake included,
-and the request never reaches the application (`/shopping` and `/admin` are `404` under `/shop`). A prefix is `/` and one or more
+and the request never reaches the application (`/shopping` and `/admin` are `404` under `/shop`), unless the path has a backend of its
+own (see "Backends by path"). A prefix is `/` and one or more
 segments, with no empty segment, no `.` or `..` segment and no trailing `/`, in printable ASCII without a space, `?`, `#`, `%` or
 `\`, at most 256 bytes. An invalid one refuses the bundle (`invalid app route in WAF bundle`), and an empty one means none.
 
@@ -751,6 +784,33 @@ segments, with no empty segment, no `.` or `..` segment and no trailing `/`, in 
   under `/shop` dials `/ws` for `/shop/ws`, and a request with `Upgrade: h2c` is sent as any other. The client never decides which
   path the application sees.
 - `Location` headers and links that the application writes are not rewritten. They must include the prefix.
+
+## Backends by path
+
+`proxy_config.path_upstreams` sends some paths of an app to another backend than the app's own upstream: a WebSocket server beside a PHP
+site, an API in another language, a second FastCGI pool.
+
+```json
+"path_upstreams": [
+  {"path": "/app", "upstream_url": "http://127.0.0.1:8080"},
+  {"path": "/api", "upstream_url": "unix:/run/api.sock", "strip_path": true},
+  {"path": "/blog", "upstream_url": "fcgi:unix:/run/php/blog.sock", "fcgi_doc_root": "/srv/blog", "fcgi_index": "index.php", "fcgi_keep_conn": false}
+]
+```
+
+- `/app` covers `/app` and everything below it, not `/apple`. The longest path that matches decides, whatever the order of the list. The path
+  is compared after the agent has decoded it and resolved its dot segments. A path follows the rules of `strip_path_prefix` and is not empty;
+  the list has at most 32.
+- `upstream_url` takes every form the app's own upstream takes: `http://`, `https://`, `unix:`, `fcgi://` and `fcgi:unix:`. The `fcgi_` keys are read only for
+  a FastCGI backend. An entry that is not valid refuses the bundle.
+- The request is inspected first, under its public path, with the rules of the app. A blocked request reaches no backend.
+- The backend gets the public path. With `strip_path` it gets the path without the entry's own: `/users` for `/api/users`. `strip_path_prefix` is for
+  the app's own upstream only, and a path of the list may lie outside it.
+- A WebSocket handshake works on a path whose backend is HTTP, also in an app whose own upstream is FastCGI. Write the address with `http://` or
+  `https://`.
+- The static folder does not answer for a path of the list. Cache, compression, header rules, timeouts and `host_header` are those of the app.
+  `max_conns` counts for each backend by itself, so one that hangs does not take the connections of another.
+- Copies in the cache stay until they expire or are purged. After a path moves to another backend, purge it.
 
 ## Compression
 
@@ -854,7 +914,8 @@ rest of the bundle applies without it.
   per-path rule blocks, is never answered from the folder.
 - Metrics: `wafio_waf_static_responses{status}` (`200`, `206`, `304`, `308`, `404`, `405`, `416`, `503`; a `404`, `405` or `503` is
   counted when the folder answers it, not when the request goes on to the application), `wafio_waf_static_bytes` and
-  `wafio_waf_static_unavailable` (looks and reads that got no slot or no answer from the disk).
+  `wafio_waf_static_unavailable` (looks and reads that got no slot or no answer from the disk, those for the index files of FastCGI
+  folders included).
 
 ## Response cache
 
@@ -1177,8 +1238,9 @@ conformance profile, `nm wafio-waf-agent-open | grep zng_` prints nothing. `carg
 `scripts/sync-proto.sh <tag>` here. `scripts/sync-proto.sh --check` is part of the gate.
 
 `crates/proxy/tests/data/` holds copies of the files of wafio-cp-backend `test/frontend-fixtures` that the tests read, and
-`proto/SOURCE` records the sha256 of each. `delivery-checks.json` is the table of the checks of the main host name, the path prefix
-and the compression size: `crates/waf-agent/src/agent/tests/edge.rs` runs every case of it, because the agent is never stricter
+`proto/SOURCE` records the sha256 of each. `delivery-checks.json` is the table of the checks of the main host name, the path prefix,
+the backends by path and the compression size: `crates/waf-agent/src/agent/tests/edge.rs` and, for the backends,
+`crates/proxy/tests/path_upstreams.rs` run every case of it, because the agent is never stricter
 than the control plane (a case that passes there must pass here, or a bundle it sends would be refused whole). `--check` compares the sha256 values always, and the files with those of the checkout
 when one sits next to this repository (`WAFIO_CP_BACKEND` names another place); the gate host has no checkout, so run it once in a
 shell next to the checkouts too. `scripts/sync-proto.sh <tag>` copies them again. `scripts/test-sync-proto.sh` tests the script.

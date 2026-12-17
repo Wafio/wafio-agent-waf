@@ -269,6 +269,61 @@ fn strip_path_prefix_table() {
 }
 
 #[test]
+fn path_upstreams_are_read_and_their_paths_checked() {
+    assert!(parse_proxy_config(b"{}").unwrap().path_upstreams.is_empty());
+    let pc = parse_proxy_config(
+        br#"{"path_upstreams":[
+            {"path":"/app","upstream_url":"http://127.0.0.1:8080"},
+            {"Path":"/blog","upstream_url":"fcgi:unix:/run/b.sock","strip_path":true,
+             "fcgi_doc_root":"/srv/blog","fcgi_index":"index.pl","fcgi_keep_conn":true,"later":1}]}"#,
+    )
+    .unwrap();
+    pc.validate().unwrap();
+    assert_eq!(
+        pc.path_upstreams,
+        [
+            PathUpstream {
+                path: "/app".into(),
+                upstream_url: "http://127.0.0.1:8080".into(),
+                ..Default::default()
+            },
+            PathUpstream {
+                path: "/blog".into(),
+                upstream_url: "fcgi:unix:/run/b.sock".into(),
+                strip_path: true,
+                fcgi_doc_root: "/srv/blog".into(),
+                fcgi_index: "index.pl".into(),
+                fcgi_keep_conn: true,
+            },
+        ]
+    );
+    for none in [
+        &br#"{"path_upstreams":null}"#[..],
+        br#"{"path_upstreams":[]}"#,
+    ] {
+        assert!(parse_proxy_config(none).unwrap().path_upstreams.is_empty());
+    }
+    for bad in [
+        &br#"{"path_upstreams":{}}"#[..],
+        br#"{"path_upstreams":["/app"]}"#,
+        br#"{"path_upstreams":[{"path":1}]}"#,
+        br#"{"path_upstreams":[{"strip_path":"yes"}]}"#,
+    ] {
+        assert!(parse_proxy_config(bad).is_err());
+    }
+    for (path, why) in [
+        ("", "path_upstreams[1].path is empty"),
+        ("/", "path_upstreams[1].path must not end with /"),
+        ("app", "path_upstreams[1].path must start with /"),
+        ("/a/../b", "path_upstreams[1].path has a . or .. segment"),
+    ] {
+        let raw = format!(r#"{{"path_upstreams":[{{"path":"/ok"}},{{"path":"{path}"}}]}}"#);
+        let pc = parse_proxy_config(raw.as_bytes()).unwrap();
+        assert_eq!(pc.validate().unwrap_err().0, why);
+    }
+}
+
+#[test]
 fn strip_path_prefix_is_read_checked_and_defaults_to_none() {
     assert_eq!(parse_proxy_config(b"{}").unwrap().strip_path_prefix, "");
     let pc = parse_proxy_config(br#"{"Strip_Path_Prefix":"/shop"}"#).unwrap();

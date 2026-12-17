@@ -280,6 +280,97 @@ async fn php_fpm_end_to_end() {
 }
 
 #[tokio::test]
+async fn php_fpm_runs_the_index_file_of_a_folder() {
+    let Some(bin) = php_fpm() else {
+        return eprintln!("skipped: no php-fpm");
+    };
+    let fpm = start_fpm(&bin, 2);
+    std::fs::create_dir(fpm.root.join("wp-admin")).unwrap();
+    std::fs::write(
+        fpm.root.join("wp-admin/index.php"),
+        "<?php echo 'admin ', $_SERVER['PHP_SELF'], ' ', $_SERVER['REQUEST_URI'], ' ', $_GET['a'];",
+    )
+    .unwrap();
+    let (_h, proxy) = Harness::serve(vec![fcgi_app(
+        free_port(),
+        format!("fcgi://{}", fpm.addr),
+        &fpm.root.display().to_string(),
+        "",
+    )]);
+    let mut c = Client::connect(proxy).await.unwrap();
+    let r = c.send(&get("/wp-admin/?a=1")).await.unwrap();
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (200, "admin /wp-admin/index.php /wp-admin/?a=1 1")
+    );
+    let r = c.send(&get("/wp-admin?a=1")).await.unwrap();
+    assert_eq!(
+        (r.status, r.header("location")),
+        (308, Some("/wp-admin/?a=1"))
+    );
+    let r = c.send(&get("/about/")).await.unwrap();
+    assert_eq!(
+        r.text(),
+        format!("GET {}/index.php ", fpm.root.display()),
+        "a path with no folder is the front controller's"
+    );
+}
+
+/// The server itself says what a path runs: each of these runs `closed.php` when it runs anything,
+/// and a rule on that name must see every one that does.
+#[tokio::test]
+async fn php_fpm_runs_no_script_that_the_rules_did_not_see() {
+    let Some(bin) = php_fpm() else {
+        return eprintln!("skipped: no php-fpm");
+    };
+    let fpm = start_fpm(&bin, 2);
+    std::fs::write(fpm.root.join("closed.php"), "<?php echo 'it ran';").unwrap();
+    let serve = |closed: &[&str]| {
+        let mut a = fcgi_app(
+            free_port(),
+            format!("fcgi://{}", fpm.addr),
+            &fpm.root.display().to_string(),
+            "",
+        );
+        let mut setup = wafio_proxy::testing::analysis_setup(b"{}");
+        setup.analyze.custom_gui_rules = closed_scripts(closed);
+        a.analysis = std::sync::Arc::new(setup);
+        Harness::serve(vec![a])
+    };
+    let (_open, open) = serve(&[]);
+    let (_closed, closed) = serve(&["/closed.php"]);
+    let mut ran = Vec::new();
+    for path in [
+        "/closed.php",
+        "/closed.php/",
+        "/closed.php/.",
+        "/closed.php/x.php",
+        "/closed.php/x/y.php/",
+        "/closed.php/x",
+        "/closed.php%00.php",
+        "/closed.php%00.php/",
+        "/closed.php%00/x.php",
+        "/closed.php%2Fx.php",
+        "/%63losed.php",
+        "/closed.php;x.php",
+        "/./closed.php",
+        "//closed.php",
+        "/a/../closed.php",
+    ] {
+        let answer = one(open, &get(path)).await.text();
+        let refused = one(closed, &get(path)).await.status == 403;
+        if answer.contains("it ran") {
+            assert!(refused, "{path} ran past the rule");
+            ran.push(path);
+        }
+    }
+    assert!(
+        ran.contains(&"/closed.php/x.php") && ran.contains(&"/closed.php/."),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test]
 async fn php_fpm_with_keep_conn_serves_every_request_from_one_worker() {
     let Some(bin) = php_fpm() else {
         return eprintln!("skipped: no php-fpm");

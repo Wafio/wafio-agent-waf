@@ -2440,15 +2440,20 @@ pub struct PathReading {
     pub folded: Vec<u8>,
 }
 
+impl PathReading {
+    fn new(path: Vec<u8>) -> PathReading {
+        let folded = wafio_bytetext::strings::to_lowercase(&path);
+        PathReading { path, folded }
+    }
+}
+
 pub fn request_path_readings(rp: &RequestPathReadings) -> Vec<PathReading> {
     let (servlet, literal) = forwarded_path_readings(&rp.forwarded);
     let mut readings: Vec<PathReading> = Vec::with_capacity(3);
     let mut add = |p: Vec<u8>| {
-        if readings.iter().any(|r| r.path == p) {
-            return;
+        if !readings.iter().any(|r| r.path == p) {
+            readings.push(PathReading::new(p));
         }
-        let folded = wafio_bytetext::strings::to_lowercase(&p);
-        readings.push(PathReading { path: p, folded });
     };
     add(servlet);
     add(literal);
@@ -2456,6 +2461,11 @@ pub fn request_path_readings(rp: &RequestPathReadings) -> Vec<PathReading> {
         add(unresolved_path_reading(&rp.unresolved));
     }
     readings
+}
+
+/// The reading of the script that runs, which only rules that limit access look at.
+pub(crate) fn script_path_reading(rp: &RequestPathReadings) -> Option<PathReading> {
+    (!rp.script.is_empty()).then(|| PathReading::new(rp.script.clone()))
 }
 
 fn unresolved_path_reading(p: &[u8]) -> Vec<u8> {

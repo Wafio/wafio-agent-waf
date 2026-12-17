@@ -21,6 +21,10 @@ pub struct IncomingRequest {
     /// Decoded, normalized path the proxy forwards upstream; empty when the
     /// caller has no live proxy request (the analyzer derives it from `uri`).
     pub forwarded_path: Vec<u8>,
+    /// The public path of the script a FastCGI upstream runs when `forwarded_path` does not say
+    /// it (a folder, or a script with more path after it); empty otherwise. Rules that limit
+    /// access apply to it too.
+    pub script_path: Vec<u8>,
     pub headers: Headers,
     pub remote_address: Vec<u8>,
     /// `remote_address` came from X-Forwarded-For / X-Real-IP of a trusted proxy;

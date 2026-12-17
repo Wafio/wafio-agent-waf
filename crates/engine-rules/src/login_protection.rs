@@ -2,7 +2,7 @@
 
 use crate::config::{
     PathExceptionConfig, PathReading, exception_matches_path_folded, first_exception_on_reading,
-    request_path_readings,
+    request_path_readings, script_path_reading,
 };
 use crate::forwarded_path::RequestPathReadings;
 
@@ -16,6 +16,9 @@ pub struct PathLimits {
     pub body_size: Option<usize>,
     pub rate_limit: Vec<usize>,
     pub login: Vec<usize>,
+    /// The exception that governs a request for the script itself, when the path runs a script it
+    /// does not name (`RequestPathReadings::script`). Its block and its IP rules hold here too.
+    pub script: Option<usize>,
 }
 
 /// Returns (governing exception, per-path limits), as indices.
@@ -26,9 +29,14 @@ pub fn find_path_rules_for_request(
     if exceptions.is_empty() {
         return (None, PathLimits::default());
     }
-    let readings = request_path_readings(rp);
+    let mut readings = request_path_readings(rp);
     let matched = first_exception_on_reading(rp, &readings, exceptions, false);
     let mut limits = PathLimits::default();
+    if let Some(script) = script_path_reading(rp) {
+        let script = [script];
+        limits.script = first_exception_on_reading(rp, &script, exceptions, false);
+        readings.extend(script);
+    }
     for r in &readings {
         let (mut rl, mut bs): (Option<usize>, Option<usize>) = (None, None);
         for (i, exc) in exceptions.iter().enumerate() {

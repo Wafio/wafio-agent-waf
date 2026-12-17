@@ -205,12 +205,37 @@ pub fn evaluate_gui_rules(rules: &[CustomGuiRule], ctx: &RequestRuleContext) -> 
 }
 
 pub fn gui_rule_matches(r: &CustomGuiRule, ctx: &RequestRuleContext) -> bool {
+    conditions_hold(r, |c| evaluate_condition(c, ctx))
+}
+
+/// Whether `r` matches for the script that runs. A condition that says what a value is not must
+/// hold for the path that was asked for too: a rule for "every path but /admin/" leaves `/admin/`
+/// open whatever its script is called.
+pub(crate) fn gui_rule_matches_script(
+    r: &CustomGuiRule,
+    asked: &RequestRuleContext,
+    script: &RequestRuleContext,
+) -> bool {
+    conditions_hold(r, |c| {
+        evaluate_condition(c, script) && (!says_not(c) || evaluate_condition(c, asked))
+    })
+}
+
+fn says_not(c: &RuleCondition) -> bool {
+    let not = matches!(
+        c.operator.as_str(),
+        "not_equals" | "not_contains" | "not_in" | "not_cidr"
+    );
+    not != c.negate
+}
+
+fn conditions_hold(r: &CustomGuiRule, holds: impl Fn(&RuleCondition) -> bool) -> bool {
     if r.conditions.is_empty() {
         return false;
     }
     let or = strings::to_lowercase(r.logic.as_bytes()) == b"or";
     for c in &r.conditions {
-        let m = evaluate_condition(c, ctx);
+        let m = holds(c);
         if or && m {
             return true;
         }

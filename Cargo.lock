@@ -3523,6 +3523,7 @@ dependencies = [
  "pingora",
  "rustls-pki-types",
  "sd-notify",
+ "serde_json",
  "sha2",
  "tokio",
  "tracing",

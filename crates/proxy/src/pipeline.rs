@@ -38,8 +38,9 @@ use crate::decision::{
     AnalysisRequest, DecisionEvent, REQUEST_BODY_CAPTURE_LIMIT, Verdict, canonical_content_type,
     emit_decision_event, emit_upstream_error_event, first_header_value, now_unix,
 };
+use crate::fastcgi::{FcgiScript, fcgi_script, forward_fcgi};
 use crate::proxy::Shared;
-use crate::redirect::{outside_prefix, upstream_target};
+use crate::redirect::{outside_prefix, upstream_target, without_prefix};
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
 use crate::upstream::Forwarded;
@@ -86,23 +87,26 @@ pub(crate) fn response_field_rule_from_engine(
 
 /// The field rules of the first path exception with field rules that matches the forwarded
 /// path, for this method.
-fn rules_for_request_path(
-    exec: &AppAnalysisSetup,
-    fwd_path: &[u8],
-    method: &[u8],
-) -> Vec<RequestFieldRule> {
+fn rules_for_request_path(exec: &AppAnalysisSetup, req: &InboundRequest) -> Vec<RequestFieldRule> {
     let excs = &exec.analyze.path_exceptions;
     if excs.is_empty() {
         return Vec::new();
     }
-    let Some(exc) =
-        wafio_engine_rules::find_exception_for_forwarded_path_with_field_rules(fwd_path, excs)
-    else {
-        return Vec::new();
+    let rules = |path: &[u8]| {
+        wafio_engine_rules::find_exception_for_forwarded_path_with_field_rules(path, excs)
+            .map_or(&[][..], |exc| &exc.field_rules)
     };
-    exc.field_rules
+    let asked = rules(&req.forward_path);
+    let script = req.script_path().map_or(&[][..], rules);
+    asked
         .iter()
-        .filter(|r| fp::allows_method(&r.methods, method))
+        // A field is not decrypted or encrypted twice.
+        .chain(
+            script
+                .iter()
+                .filter(|r| asked.is_empty() || r.action == "mask"),
+        )
+        .filter(|r| fp::allows_method(&r.methods, &req.method))
         .map(request_field_rule_from_engine)
         .collect()
 }
@@ -287,6 +291,7 @@ fn detect(
         method: req.method.clone(),
         uri: req.request_target.clone(),
         forwarded_path: req.forward_path.clone(),
+        script_path: req.script_path().unwrap_or_default().to_vec(),
         headers: req.headers.clone(),
         remote_address: remote.as_bytes().to_vec(),
         client_forwarded: remote != peer.to_string(),
@@ -362,7 +367,7 @@ fn answer(r: OutboundResponse) -> pingora::Result<Done> {
 pub(crate) async fn handle(
     shared: &Arc<Shared>,
     route: &Arc<Route>,
-    req: InboundRequest,
+    mut req: InboundRequest,
     body: Vec<u8>,
     peer_ip: Option<IpAddr>,
 ) -> pingora::Result<Done> {
@@ -533,7 +538,8 @@ pub(crate) async fn handle(
         return answer(OutboundResponse::from_page(page));
     }
 
-    let field_rules = rules_for_request_path(&exec, &req.forward_path, &req.method);
+    req.fcgi_script = fcgi_script(shared, route, &req).await;
+    let field_rules = rules_for_request_path(&exec, &req);
     let weight = body.len();
     let body_read = weight > 0;
     let det = crate::run_detection_async(weight, || {
@@ -672,9 +678,10 @@ pub(crate) async fn handle(
         v.action = "monitor".into();
     }
 
-    // A path outside the app's path prefix is not the application's: `404`, for a WebSocket
-    // handshake too. Forwarded as it came it would reach the application under a path that no rule
-    // written for the public one covers (`/admin` for the page that is public at `/shop/admin`).
+    // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a
+    // WebSocket handshake too. Forwarded as it came it would reach the application under a path that
+    // no rule written for the public one covers (`/admin` for the page that is public at
+    // `/shop/admin`).
     if outside_prefix(route, &req) {
         emit_decision_event(sink, &route.app_id, mode, &areq, &v, latency, 404);
         return answer(OutboundResponse::error(404, "Not Found"));
@@ -728,11 +735,13 @@ pub(crate) async fn handle(
 
     // The app's folder of files answers `GET` and `HEAD` for a file it holds, after the verdict
     // like everything that reaches the application. A request that asks for an upgrade is the
-    // application's. What the folder sends is not from the cache, and no cache counter has it.
-    // The response header rules of the app apply as they do to every answer, the stored copies of
-    // the folder's files included: they are made without them.
+    // application's, and a path with a backend of its own is that backend's. What the folder sends
+    // is not from the cache, and no cache counter has it. The response header rules of the app apply
+    // as they do to every answer, the stored copies of the folder's files included: they are made
+    // without them.
     if let Some(folder) = &route.static_files
         && !req.has_upgrade()
+        && route.path_backend(&req.forward_path).is_none()
         && let Some(mut done) = crate::static_files::serve(shared, route, folder, &req).await
     {
         let status = match &mut done {
@@ -807,7 +816,7 @@ pub(crate) async fn handle(
             tracing::warn!(
                 "[inline-proxy] app={} {} answered {status}: a stored copy is sent",
                 route.app_id,
-                route.upstream
+                route.backend(&req.forward_path).upstream
             );
             let stale = from_copy(route, copy, Label::Stale);
             emit_decision_event(sink, &route.app_id, mode, &areq, &v, latency, stale.status);
@@ -870,7 +879,7 @@ pub(crate) async fn handle(
             tracing::warn!(
                 "[inline-proxy] app={} {kind}{} error: {e}",
                 route.app_id,
-                route.upstream
+                route.backend(&req.forward_path).upstream
             );
             if let Some(copy) = cache::on_error(&cx, &pending) {
                 let stale = from_copy(route, copy, Label::Stale);
@@ -916,7 +925,8 @@ pub(crate) async fn send_upstream(
 ) -> Result<Forwarded, (&'static str, String)> {
     let validator = validator.or_else(|| keep_copy.then_some(&cache::NO_CONDITIONS));
     let target = upstream_target(route, req);
-    match &route.target {
+    let backend = route.backend(&req.forward_path);
+    match &backend.target {
         Target::Fcgi(pool) => {
             let mut hm = req.headers.clone();
             if let Some(ct) = ct_override {
@@ -975,8 +985,26 @@ pub(crate) async fn send_upstream(
             if let Some(v) = validator {
                 v.apply_map(&mut hm);
             }
-            crate::fastcgi::forward_fcgi(pool, &req.method, &target, &req.host, remote, &hm, fbody)
+            let script = match &req.fcgi_script {
+                Some(FcgiScript::Index(script)) => Some(without_prefix(&backend.strip, script)),
+                _ => None,
+            };
+            let answered = if req.fcgi_script == Some(FcgiScript::AddSlash) {
+                Ok(crate::static_files::add_slash(req))
+            } else {
+                forward_fcgi(
+                    pool,
+                    &req.method,
+                    &target,
+                    script,
+                    &req.host,
+                    remote,
+                    &hm,
+                    fbody,
+                )
                 .await
+            };
+            answered
                 .map(|mut r| {
                     if !keep_copy {
                         crate::upstream::apply_response_rules(
@@ -1090,6 +1118,44 @@ mod tests {
 
     fn peer(ip: &str) -> IpAddress {
         parse_ip_address(ip.as_bytes()).unwrap()
+    }
+
+    /// The field rules of the script that runs count when the path has none. Next to rules of the
+    /// path only its `mask` rules do: nothing is encrypted twice.
+    #[test]
+    fn field_rules_of_the_script_count_for_the_folder() {
+        let (index, named) = (b"/login/index.php".to_vec(), b"/pay/a.php".to_vec());
+        let setup = crate::testing::analysis_setup(
+            br#"{"path_exceptions":[
+                {"path":"/login/index.php","match":"exact","field_rules":[
+                    {"field":"pin","action":"mask"},{"field":"pan","action":"decrypt_aes","aes_key":"0000000000000000000000000000000000000000000000000000000000000000"}]},
+                {"path":"/pay/a.php","match":"exact","field_rules":[
+                    {"field":"pin","action":"mask"},{"field":"pan","action":"decrypt_aes","aes_key":"0000000000000000000000000000000000000000000000000000000000000000"}]},
+                {"path":"/pay","match":"prefix","field_rules":[{"field":"cvv","action":"mask"}]}]}"#,
+        );
+        for (path, script, want) in [
+            ("/login/", None, vec![]),
+            (
+                "/login/",
+                Some(FcgiScript::Index(index)),
+                vec!["pin", "pan"],
+            ),
+            (
+                "/pay/a.php/x",
+                Some(FcgiScript::Named(named)),
+                vec!["cvv", "pin"],
+            ),
+        ] {
+            let req = InboundRequest {
+                method: b"POST".to_vec(),
+                forward_path: path.into(),
+                fcgi_script: script,
+                ..InboundRequest::default()
+            };
+            let rules = rules_for_request_path(&setup, &req);
+            let fields: Vec<&str> = rules.iter().map(|r| r.field.as_str()).collect();
+            assert_eq!(fields, want, "{path}");
+        }
     }
 
     /// A client of an app the agent serves over HTTPS writes the fingerprint headers itself, so

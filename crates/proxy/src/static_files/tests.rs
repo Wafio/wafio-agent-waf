@@ -791,9 +791,7 @@ fn a_part_a_head_a_big_file_and_the_statuses_without_a_body_announce_what_they_n
 fn a_directory_asked_for_without_its_slash_is_sent_to_the_path_with_one() {
     let go = |head: &str| {
         let req = InboundRequest::from_head(head.as_bytes());
-        let Done::Respond(r) = add_slash(&req) else {
-            panic!("a plain answer")
-        };
+        let r = add_slash(&req);
         assert_eq!(r.status, 308);
         String::from_utf8(r.peek(b"Location").unwrap().to_vec()).unwrap()
     };

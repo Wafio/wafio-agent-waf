@@ -1,7 +1,8 @@
 //! Custom rules evaluated on both path readings.
 
 use crate::custom_rules::{
-    CustomGuiRule, RequestRuleContext, gui_rule_matches, sorted_by_priority,
+    CustomGuiRule, RequestRuleContext, gui_rule_matches, gui_rule_matches_script,
+    sorted_by_priority,
 };
 use crate::custom_rules_v2::{TuningPlan, TuningRule};
 use crate::forwarded_path::RequestPathReadings;
@@ -69,7 +70,7 @@ pub fn evaluate_gui_rules_on_paths(
             "allow" => {
                 if rp.no_exemption
                     || !gui_rule_matches(&r, ctx)
-                    || alt.is_some_and(|a| !gui_rule_matches(&r, a))
+                    || (rp.script.is_empty() && alt.is_some_and(|a| !gui_rule_matches(&r, a)))
                 {
                     continue;
                 }
@@ -78,7 +79,14 @@ pub fn evaluate_gui_rules_on_paths(
                 return out;
             }
             "block" | "log" | "challenge" => {
-                if !gui_rule_matches(&r, ctx) && alt.is_none_or(|a| !gui_rule_matches(&r, a)) {
+                let on_alternate = |a| {
+                    if rp.script.is_empty() {
+                        gui_rule_matches(&r, a)
+                    } else {
+                        gui_rule_matches_script(&r, ctx, a)
+                    }
+                };
+                if !gui_rule_matches(&r, ctx) && !alt.is_some_and(on_alternate) {
                     continue;
                 }
             }
@@ -107,7 +115,7 @@ pub fn compute_tuning_plan_on_paths(
     if rp.no_exemption {
         return None;
     }
-    let Some(alt) = alt else {
+    let Some(alt) = alt.filter(|_| rp.script.is_empty()) else {
         return compute_tuning_plan(rules, ctx);
     };
     let both: Vec<TuningRule> = rules
@@ -125,7 +133,7 @@ pub fn merge_script_actions(
     alternate: &str,
     alternate_id: &str,
 ) -> (String, String) {
-    let (alternate, alternate_id) = if rp.unresolved.is_empty() {
+    let (alternate, alternate_id) = if rp.alternate().is_none() {
         (primary, primary_id)
     } else {
         (alternate, alternate_id)
@@ -136,7 +144,10 @@ pub fn merge_script_actions(
     if is_restrictive_action(alternate) {
         return (alternate.into(), alternate_id.into());
     }
-    if rp.no_exemption || primary != alternate {
+    if !rp.script.is_empty() && primary.is_empty() && alternate == "log" {
+        return (alternate.into(), alternate_id.into());
+    }
+    if rp.no_exemption || (rp.script.is_empty() && primary != alternate) {
         return (String::new(), String::new());
     }
     (primary.into(), primary_id.into())

@@ -18,7 +18,7 @@ fn decode_forwarded_path_table() {
         ("/a?x=%zz", "/a", true),
         ("/static/%2E%2E/api", "/api", true),
         ("/./admin", "/admin", true),
-        ("/a/./b/.", "/a/b/.", true),
+        ("/a/./b/.", "/a/b/", true),
         ("/a/b/..", "/a/", true),
         ("/../../x", "/x", true),
         ("//admin//panel", "/admin/panel", true),
@@ -153,4 +153,135 @@ fn exception_limits_apply_on_either_reading() {
         r#"[{"path":"/api","disable_semantic":true,"rate_limit":{"max_requests":5,"window_sec":60}}]"#,
     );
     assert_eq!(matched("/x/%2e%2e/api/v1", &mixed), "");
+}
+
+/// The readings of `/up/x/`, which runs `/up/x/index.php`.
+fn folder_readings() -> RequestPathReadings {
+    RequestPathReadings {
+        script: b"/up/x/index.php".to_vec(),
+        ..readings_for_proxy_request(b"/up/x/")
+    }
+}
+
+/// A rule that limits access covers the script a folder runs. An exemption covers the path that was
+/// asked for, whatever the script is called.
+#[test]
+fn exceptions_on_the_script_of_a_folder() {
+    let rp = folder_readings();
+    let closed = r#"{"path":"^/up/.*\\.php$","match":"regex","block":{}}"#;
+    let limited = r#"{"path":"/up/x/index.php","match":"exact","rate_limit":{"max_requests":1,"window_sec":60}}"#;
+    let (exc, limits) = find_path_rules_for_request(&rp, &load(&format!("[{closed}]")));
+    assert_eq!((exc, limits.script), (None, Some(0)));
+    let (_, limits) = find_path_rules_for_request(&rp, &load(&format!("[{limited}]")));
+    assert_eq!(limits.rate_limit, [0]);
+    // The same path without a script is under neither.
+    let plain = readings_for_proxy_request(b"/up/x/");
+    let (exc, limits) =
+        find_path_rules_for_request(&plain, &load(&format!("[{closed},{limited}]")));
+    assert_eq!(
+        (exc, limits.script, limits.rate_limit.len()),
+        (None, None, 0)
+    );
+
+    // What governs the path that was asked for stays in force next to what governs the script, in
+    // either order.
+    let office = r#"{"path":"/up/x","ip_rules":{"mode":"allowlist","ips":["203.0.113.7"]}}"#;
+    for list in [
+        format!("[{closed},{office}]"),
+        format!("[{office},{closed}]"),
+    ] {
+        let excs = load(&list);
+        let (exc, limits) = find_path_rules_for_request(&rp, &excs);
+        let path = |i: Option<usize>| i.map(|i| excs[i].path.as_str());
+        assert_eq!(
+            (path(exc), path(limits.script)),
+            (Some("/up/x"), Some("^/up/.*\\.php$")),
+            "{list}"
+        );
+    }
+
+    let exempt = load(r#"[{"path":"^/up/x$","match":"regex","inspection_off":true}]"#);
+    assert_eq!(find_path_rules_for_request(&rp, &exempt).0, Some(0));
+    let exempt = load(r#"[{"path":"/up/x/index.php","match":"exact","inspection_off":true}]"#);
+    assert_eq!(find_path_rules_for_request(&rp, &exempt).0, None);
+}
+
+#[test]
+fn custom_rules_on_the_script_of_a_folder() {
+    let rp = folder_readings();
+    let ctx = RequestRuleContext {
+        path: b"/up/x/".to_vec(),
+        ..Default::default()
+    };
+    let alt = rp.alternate().map(|p| ctx.with_alternate_path(p));
+    let rule = |action: &str, path: &str| CustomGuiRule {
+        id: "r".into(),
+        enabled: true,
+        action: action.into(),
+        conditions: vec![RuleCondition {
+            field: "path".into(),
+            operator: "equals".into(),
+            value: path.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (action, path, want) in [
+        ("block", "/up/x/index.php", "block"),
+        ("block", "/up/x/", "block"),
+        ("block", "/up/y/", ""),
+        ("allow", "/up/x/", "allow"),
+        ("allow", "/up/x/index.php", ""),
+    ] {
+        let out = evaluate_gui_rules_on_paths(&[rule(action, path)], &ctx, alt.as_ref(), &rp);
+        assert_eq!(out.action, want, "{action} {path}");
+    }
+    // "Every path but these": the folder is one of them under its own name.
+    let not = |operator: &str, negate: bool, value: &str| RuleCondition {
+        field: "path".into(),
+        operator: operator.into(),
+        negate,
+        value: value.into(),
+        ..Default::default()
+    };
+    let php = RuleCondition {
+        field: "path_ext".into(),
+        ..not("equals", false, "php")
+    };
+    for (conditions, want) in [
+        (vec![not("not_equals", false, "/up/x/")], ""),
+        (vec![not("equals", true, "/up/x/")], ""),
+        (vec![not("not_in", false, "/up/x/,/up/y/")], ""),
+        (vec![not("regex", true, "^/up/x/$")], ""),
+        (vec![not("not_equals", false, "/up/y/")], "block"),
+        // Only these scripts may run: the folder runs another.
+        (
+            vec![php.clone(), not("not_in", false, "/a.php,/b.php")],
+            "block",
+        ),
+        (
+            vec![php, not("not_in", false, "/a.php,/up/x/index.php")],
+            "",
+        ),
+    ] {
+        let said = format!("{conditions:?}");
+        let rule = CustomGuiRule {
+            conditions,
+            ..rule("block", "")
+        };
+        let out = evaluate_gui_rules_on_paths(&[rule], &ctx, alt.as_ref(), &rp);
+        assert_eq!(out.action, want, "{said}");
+    }
+    for (asked, script, want) in [
+        ("allow", "", "allow"),
+        ("", "allow", ""),
+        ("", "log", "log"),
+        ("log", "", "log"),
+        ("allow", "block", "block"),
+        ("", "challenge", "challenge"),
+        ("block", "allow", "block"),
+    ] {
+        let (action, _) = merge_script_actions(&rp, asked, "a", script, "b");
+        assert_eq!(action, want, "{asked:?} {script:?}");
+    }
 }

@@ -1,6 +1,7 @@
 //! Black-box test with the real binary: an in-test fake control plane (tonic, mTLS with the
 //! control crate's fixture CA) checks what `wafio-waf-agent` sends — Hello (kind, version,
-//! the features `script_rules`, `maintenance_mode`, `edge_redirects`, `edge_compression`, `edge_static_files`, `edge_cache`, `tls_certificates` and
+//! the features `script_rules`, `maintenance_mode`, `edge_redirects`, `edge_compression`, `edge_static_files`, `edge_cache`, `path_upstreams`,
+//! `tls_certificates` and
 //! `no_semantic_engine`), the first heartbeat with host info and counters, the edge status of an app after its bundle, the
 //! answer to a cache purge, the malware sync
 //! into the security-data dir given by `--security-data-dir`, the bundle ack, READY after the
@@ -284,10 +285,11 @@ async fn agent_talks_to_the_control_plane() {
             "edge_compression",
             "edge_static_files",
             "edge_cache",
+            "path_upstreams",
             "tls_certificates",
             "no_semantic_engine"
         ],
-        "the agent runs script rules, serves the maintenance page itself, applies the main host, the path prefix, compression, static files and the response cache, has a key directory it can use, and this binary has no engine"
+        "the agent runs script rules, serves the maintenance page itself, applies the main host, the path prefix, compression, static files, the response cache and the backends of paths, has a key directory it can use, and this binary has no engine"
     );
 
     // The stream: Hello, then the first heartbeat with host info and the agent's counters.

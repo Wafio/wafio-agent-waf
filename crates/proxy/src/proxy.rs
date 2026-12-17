@@ -43,6 +43,7 @@ pub struct ProxyOptions {
     pub connection_limit: usize,
     /// Blocking threads that the folders of static files may use at once (twice the workers, at
     /// least 8, unless set). A request that finds none free for 100 ms goes to the application.
+    /// As many again look for the index files of FastCGI sites.
     pub disk_slots: usize,
     /// The cache directory the apps with a response cache keep their copies in; `None` = no app
     /// has a cache, whatever its bundle says.
@@ -80,6 +81,10 @@ pub(crate) struct Shared {
     pub edge: EdgeStats,
     /// The blocking threads the folders of static files and the cache share.
     pub disk: DiskGate,
+    /// The blocking threads that look for the index files of FastCGI sites. They have a gate of
+    /// their own: a site root on a disk that has stopped answering takes nothing from the folders
+    /// and the cache of other apps.
+    pub site_roots: DiskGate,
     /// The directory of the response caches.
     pub cache: Option<Arc<CacheHost>>,
 }
@@ -109,6 +114,7 @@ impl Proxy {
             book: Arc::default(),
             edge: EdgeStats::default(),
             disk: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
+            site_roots: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
             cache: opts.cache,
         });
         Proxy {

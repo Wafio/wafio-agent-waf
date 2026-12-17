@@ -34,6 +34,7 @@ use wafio_domain::ip_address::IpAddress;
 
 use crate::compress::media_type;
 use crate::config::Route;
+use crate::fastcgi::FcgiScript;
 use crate::proxy::Shared;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
@@ -407,6 +408,7 @@ pub(crate) fn plan(
         || has_body(req, body_read)
         || has_override(req)
         || crate::upstream::rewrites_response_body(route, &req.forward_path)
+        || req.fcgi_script == Some(FcgiScript::Unknown)
     {
         return Plan::Bypass;
     }
@@ -414,6 +416,13 @@ pub(crate) fn plan(
     // is `..` to Tomcat), so what a rule matches there may be another path: never read or stored.
     let rule = settings.rule_for(&req.forward_path);
     if rule.is_some_and(|r| r.bypass || req.forward_path.contains(&b';')) {
+        return Plan::Bypass;
+    }
+    // A script that is never kept is not kept under the name of its folder either.
+    let script_rule = req
+        .script_path()
+        .and_then(|script| settings.rule_for(script));
+    if script_rule.is_some_and(|r| r.bypass) {
         return Plan::Bypass;
     }
     // A visitor who is signed in is the application's alone, as with `proxy_cache_bypass`: no copy

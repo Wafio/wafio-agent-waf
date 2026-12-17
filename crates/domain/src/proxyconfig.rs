@@ -49,6 +49,23 @@ pub struct ProxyConfig {
     /// The path the application lives under (`/shop`): the upstream sees a request to `/shop/cart`
     /// as `/cart`. Empty = none. `strip_path_prefix_fault` says what a valid one is.
     pub strip_path_prefix: String,
+    /// Paths of the app that another backend answers.
+    pub path_upstreams: Vec<PathUpstream>,
+}
+
+/// One backend for a path of the app and everything below it; the app's own upstream answers the
+/// rest. Of several that match, the longest path wins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathUpstream {
+    /// What `strip_path_prefix_fault` accepts, and not empty.
+    pub path: String,
+    /// As the app's `upstream_url`.
+    pub upstream_url: String,
+    /// The backend is sent `/users` for `/api/users`.
+    pub strip_path: bool,
+    pub fcgi_doc_root: String,
+    pub fcgi_index: String,
+    pub fcgi_keep_conn: bool,
 }
 
 /// Per-app deadlines in milliseconds: 0 unset (default), -1 unlimited, > 0 ms.
@@ -194,6 +211,35 @@ impl ConfigDecoder {
         }
     }
 
+    fn path_upstreams(&mut self, v: &Value, dst: &mut Vec<PathUpstream>) {
+        let items = match v {
+            Value::Null => &[][..],
+            Value::Array(items) => items,
+            _ => return self.type_error(v, "path_upstreams", "[]domain.PathUpstream"),
+        };
+        dst.clear();
+        for item in items {
+            let mut p = PathUpstream::default();
+            let members = self.object(item, "path_upstreams", "domain.PathUpstream");
+            for (k, val) in members.unwrap_or_default() {
+                if key_matches(k, "path") {
+                    self.string(val, &mut p.path, "path_upstreams.path");
+                } else if key_matches(k, "upstream_url") {
+                    self.string(val, &mut p.upstream_url, "path_upstreams.upstream_url");
+                } else if key_matches(k, "strip_path") {
+                    self.boolean(val, &mut p.strip_path, "path_upstreams.strip_path");
+                } else if key_matches(k, "fcgi_doc_root") {
+                    self.string(val, &mut p.fcgi_doc_root, "path_upstreams.fcgi_doc_root");
+                } else if key_matches(k, "fcgi_index") {
+                    self.string(val, &mut p.fcgi_index, "path_upstreams.fcgi_index");
+                } else if key_matches(k, "fcgi_keep_conn") {
+                    self.boolean(val, &mut p.fcgi_keep_conn, "path_upstreams.fcgi_keep_conn");
+                }
+            }
+            dst.push(p);
+        }
+    }
+
     fn host_header(&mut self, v: &Value, h: &mut ProxyHostHeader) {
         let Some(m) = self.object(v, "host_header", "domain.ProxyHostHeader") else {
             return;
@@ -287,6 +333,8 @@ pub fn parse_proxy_config(raw: &[u8]) -> Result<ProxyConfig, ProxyError> {
             );
         } else if key_matches(k, "strip_path_prefix") {
             d.string(v, &mut pc.strip_path_prefix, "strip_path_prefix");
+        } else if key_matches(k, "path_upstreams") {
+            d.path_upstreams(v, &mut pc.path_upstreams);
         }
     }
     if let Some(e) = d.error {
@@ -371,6 +419,19 @@ pub fn strip_path_prefix_fault(prefix: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Why a path of `path_upstreams` is not valid, or `None`. The rest of an entry is checked when its
+/// backend is built.
+pub fn path_upstreams_fault(entries: &[PathUpstream]) -> Option<String> {
+    entries.iter().enumerate().find_map(|(i, entry)| {
+        let why = if entry.path.is_empty() {
+            Some("is empty")
+        } else {
+            strip_path_prefix_fault(&entry.path)
+        };
+        why.map(|why| format!("path_upstreams[{i}].path {why}"))
+    })
 }
 
 fn has_crlf(s: &str) -> bool {
@@ -498,6 +559,9 @@ impl ProxyConfig {
         }
         if let Some(why) = strip_path_prefix_fault(&self.strip_path_prefix) {
             return Err(ProxyError(format!("strip_path_prefix {why}")));
+        }
+        if let Some(why) = path_upstreams_fault(&self.path_upstreams) {
+            return Err(ProxyError(why));
         }
         check_trusted_proxies(&self.trusted_proxies)
     }

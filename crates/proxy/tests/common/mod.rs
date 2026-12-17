@@ -312,6 +312,23 @@ pub fn analysis_setup(rules: &str) -> Arc<AppAnalysisSetup> {
     Arc::new(wafio_proxy::testing::analysis_setup(rules.as_bytes()))
 }
 
+/// Custom rules that block the paths with exactly these names.
+pub fn closed_scripts(paths: &[&str]) -> Vec<wafio_engine_rules::CustomGuiRule> {
+    let rule = |path: &&str| wafio_engine_rules::CustomGuiRule {
+        id: format!("closed {path}"),
+        enabled: true,
+        action: "block".into(),
+        conditions: vec![wafio_engine_rules::RuleCondition {
+            field: "path".into(),
+            operator: "equals".into(),
+            value: path.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    paths.iter().map(rule).collect()
+}
+
 /// The sockets that keep the ports of [`free_port`] taken until the test process ends.
 static RESERVED_PORTS: Mutex<Vec<tokio::net::TcpSocket>> = Mutex::new(Vec::new());
 
