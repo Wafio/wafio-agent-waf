@@ -123,8 +123,9 @@ impl MaintenanceRoute {
                 r
             }
         };
-        // The body is not read, and draining an unknown one to keep the connection would buy nothing during maintenance:
-        // the answer ends the connection (the lingering close that follows drains a bounded amount, so the client can read it).
+        // The body is not read, and draining an unknown one to keep the connection would buy
+        // nothing during maintenance: the answer ends the connection (the lingering close that
+        // follows drains a bounded amount, so the client can read it).
         r.close |= head.content_length > 0 || head.content_length == -1 || head.expect_continue;
         r
     }

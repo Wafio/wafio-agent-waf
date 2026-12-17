@@ -208,8 +208,9 @@ pub(crate) fn upstream_request(
         }
         _ => {}
     }
-    // X-Real-IP is the resolved client; X-Forwarded-For the trusted chain plus the peer, or the peer. The client's lines
-    // of both and of `Proxy` (httpoxy) are deleted first, by name (a delete swaps in the last line); `request_headers` follow.
+    // X-Real-IP is the resolved client; X-Forwarded-For the trusted chain plus the peer, or the
+    // peer. The client's lines of both and of `Proxy` (httpoxy) are deleted first, by name (a
+    // delete swaps in the last line); `request_headers` follow.
     let forwarded_for = outgoing_forwarded_for(peer, &req.lines, &route.proxy_config);
     let drop: Vec<Vec<u8>> = u
         .header_lines
@@ -294,8 +295,9 @@ pub(crate) fn upstream_request(
             .as_bytes(),
         );
     }
-    // The upstream client refuses a request without a Host: an HTTP/1.0 one that sent none (host mode `preserve`) gets
-    // 502 (`rl-http10-nohost`). With a `Host` header but no URI host (`GET ftp:////y`) it goes out with no `Host` line.
+    // The upstream client refuses a request without a Host: an HTTP/1.0 one that sent none (host
+    // mode `preserve`) gets 502 (`rl-http10-nohost`). With a `Host` header but no URI host
+    // (`GET ftp:////y`) it goes out with no `Host` line.
     if u.host.is_empty() && u.host_header_value.is_empty() {
         return Err(Error::explain(
             ErrorType::InvalidHTTPHeader,

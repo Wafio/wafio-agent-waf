@@ -368,8 +368,9 @@ fn check_exception_fields(i: usize, exc: &PathExceptionConfig) -> Result<(), Jso
 
 /// An absolute URL whose scheme is http or https in any case (the forms a webhook URL takes).
 fn valid_webhook_url(u: &str) -> bool {
-    // shortcut: the full URL grammar is not implemented; an absolute http/https URI (any case) with no space or control
-    // byte passes, which holds for every practical webhook URL. Upgrade when the regression replay shows a difference.
+    // shortcut: the full URL grammar is not implemented; an absolute http/https URI (any case)
+    // with no space or control byte passes, which holds for every practical webhook URL. Upgrade
+    // when the regression replay shows a difference.
     let Some((scheme, rest)) = u.split_once(':') else {
         return false;
     };

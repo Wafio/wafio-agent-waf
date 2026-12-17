@@ -524,8 +524,9 @@ impl ControlLink {
                     tasks.spawn(self.clone().on_welcome(client.clone(), send.clone()));
                 }
                 Some(In::Bundle(bu)) => {
-                    // The retry outlives this stream: a reconnect does not wait for an address to come free, and its ack on the
-                    // closed stream is dropped (the next hello carries the generation).
+                    // The retry outlives this stream: a reconnect does not wait for an address to
+                    // come free, and its ack on the closed stream is dropped (the next hello
+                    // carries the generation).
                     retry
                         .handle(bu, self.bundle_attempt(), send.clone(), retries)
                         .await

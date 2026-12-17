@@ -230,8 +230,9 @@ impl ChallengeSettings {
 
     /// The defaults filled after decoding the `challenge` block.
     pub fn apply_defaults(&mut self) {
-        // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the default branches; make
-        // that explicit so the stage-2 puzzle check (== js_challenge) agrees with them.
+        // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the
+        // default branches; make that explicit so the stage-2 puzzle check (== js_challenge)
+        // agrees with them.
         if !matches!(
             self.type_.as_str(),
             CHALLENGE_TYPE_TURNSTILE

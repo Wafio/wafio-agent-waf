@@ -520,8 +520,9 @@ impl FastCgiConnectionPool {
         }
         for (k, vs) in &grouped {
             let upper = cgi_header_param(k);
-            // Skip headers already mapped to CGI vars. `HTTP_PROXY` is httpoxy (CVE-2016-5385: a `Proxy:` header becomes the
-            // client library's proxy setting); nginx's fastcgi_params clears it too.
+            // Skip headers already mapped to CGI vars. `HTTP_PROXY` is httpoxy (CVE-2016-5385: a
+            // `Proxy:` header becomes the client library's proxy setting); nginx's fastcgi_params
+            // clears it too.
             if matches!(
                 upper.as_slice(),
                 b"HTTP_CONTENT_TYPE" | b"HTTP_CONTENT_LENGTH" | b"HTTP_HOST" | b"HTTP_PROXY"

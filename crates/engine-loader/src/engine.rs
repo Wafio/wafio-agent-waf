@@ -600,7 +600,8 @@ pub(crate) fn load(
     let _kept_open = std::os::fd::IntoRawFd::into_raw_fd(verified.file);
 
     // The first call; nothing else is looked up before the version is known.
-    // SAFETY: `VersionFn` is the signature of this symbol in the interface; the library is never unloaded, so the pointer stays valid.
+    // SAFETY: `VersionFn` is the signature of this symbol in the interface; the library is never
+    // unloaded, so the pointer stays valid.
     let version: VersionFn = unsafe {
         *library
             .get::<VersionFn>(symbols::VERSION)

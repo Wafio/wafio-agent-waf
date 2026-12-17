@@ -584,8 +584,9 @@ pub fn process_verify_request(
     let redirect_to = sanitize_redirect_target(get(b"redirect"));
     let mut verified = false;
 
-    // Adaptive 2-stage challenge: ct=adaptive in the POST body marks the stage-2 puzzle, honoured only for adaptive and
-    // js_challenge (which escalates bots to it); it must not let a turnstile/hcaptcha/click_puzzle site pass on another type's proof.
+    // Adaptive 2-stage challenge: ct=adaptive in the POST body marks the stage-2 puzzle, honoured
+    // only for adaptive and js_challenge (which escalates bots to it); it must not let a
+    // turnstile/hcaptcha/click_puzzle site pass on another type's proof.
     if cfg.type_ == CHALLENGE_TYPE_ADAPTIVE
         || (cfg.type_ == CHALLENGE_TYPE_JS && get(b"ct") == b"adaptive")
     {
@@ -604,8 +605,9 @@ pub fn process_verify_request(
             }
             return resp;
         }
-        // Stage 1: verify JS PoW and telemetry (a POST with neither does no work and fails), spend the PoW token, then serve
-        // the click puzzle (stage 2) whatever the headless flag says: adaptive always requires the puzzle.
+        // Stage 1: verify JS PoW and telemetry (a POST with neither does no work and fails),
+        // spend the PoW token, then serve the click puzzle (stage 2) whatever the headless flag
+        // says: adaptive always requires the puzzle.
         let mut js_ok = false;
         if !solution.is_empty() || !telemetry.is_empty() {
             js_ok = verify_challenge_submission(

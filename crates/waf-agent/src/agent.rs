@@ -329,8 +329,9 @@ impl Agent {
                     && !had
                     && let Some(out) = &self.statuses
                 {
-                    // What the process that let go ordered may change what an ordered app reports, and a certificate it installed what
-                    // an uploaded app is served. Any other uploaded status stays out: an offer would replace one that waits out its gap.
+                    // What the process that let go ordered may change what an ordered app reports,
+                    // and a certificate it installed what an uploaded app is served. Any other
+                    // uploaded status stays out: an offer would replace one that waits out its gap.
                     let after = keys.served_leaves();
                     let mut all = keys.ordered_statuses();
                     all.extend(keys.statuses(None).into_iter().filter(|s| {
@@ -729,8 +730,9 @@ impl Agent {
         let Some(keys) = &st.tls else { return };
         match st.refusal.take() {
             Some(refusal) => {
-                // An ordered app gets no `failed` from the refusal, but a live bundle is answered for it too, with the state of its
-                // order now, while the refused bundle orders it as the bundle in force does.
+                // An ordered app gets no `failed` from the refusal, but a live bundle is answered
+                // for it too, with the state of its order now, while the refused bundle orders it
+                // as the bundle in force does.
                 let mut failed = refusal.failed;
                 failed.extend(
                     keys.ordered_statuses()
