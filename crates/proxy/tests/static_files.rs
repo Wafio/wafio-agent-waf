@@ -1455,7 +1455,9 @@ async fn with_one_disk_slot_a_burst_for_a_file_over_64_kib_is_served_from_the_fo
     let up = upstream().await;
     let a = folder_app(free_port(), &up, &dir.path("public"), "", 0);
     let (_h, addr) = limited(1, a);
-    let tasks: Vec<_> = (0..40)
+    // An unoptimized build reads 200 KiB too slowly for 40 turns to fit in the 100 ms lookup wait.
+    let burst = if cfg!(debug_assertions) { 8 } else { 40 };
+    let tasks: Vec<_> = (0..burst)
         .map(|_| {
             tokio::spawn(async move {
                 let r = one(addr, &get("/mid.bin")).await;

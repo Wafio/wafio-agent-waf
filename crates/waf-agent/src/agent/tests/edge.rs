@@ -891,6 +891,8 @@ fn agent_with_cache(dir: &Folder) -> (Arc<Agent>, Arc<FakeProxy>) {
     let base = startup_executor(&stores, "", None).unwrap();
     let proxy = Arc::new(FakeProxy::default());
     let host = CacheHost::open(&dir.0, my_uid()).unwrap();
+    // 64 GiB free of 100 GiB, so an apply does not depend on how full the test host's disk is.
+    host.pretend_free_space(Some((64 << 30, 100 << 30)));
     let agent = Agent::new(
         base,
         stores,

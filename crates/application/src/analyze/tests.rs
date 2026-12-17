@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ratelimit::MemoryStore as RateStore;
+use wafio_domain::ANALYZE_METHOD_SEMANTIC;
 
 fn request(method: &str, uri: &str, headers: &[(&str, &[&str])]) -> IncomingRequest {
     let mut h = Headers::new();

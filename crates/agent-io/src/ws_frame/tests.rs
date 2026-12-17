@@ -507,3 +507,206 @@ fn close_codes_and_format() {
             && !is_acceptable_close_code(2999)
     );
 }
+
+/// A masked client frame with an explicit length header (126 or 127 take the extended forms).
+fn client_frame_long(op: u8, payload: &[u8], wide: bool) -> Vec<u8> {
+    let key = [9u8, 8, 7, 6];
+    let mut f = vec![0x80 | op];
+    if wide {
+        f.push(0x80 | 127);
+        f.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    } else {
+        f.push(0x80 | 126);
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    f.extend_from_slice(&key);
+    f.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i & 3]));
+    f
+}
+
+#[tokio::test]
+async fn extended_length_headers_carry_the_payload() {
+    use tokio::io::AsyncWriteExt;
+    let (mut nc, server) = raw_server().await;
+    let medium = vec![b'm'; 300];
+    let large: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+    nc.write_all(&client_frame_long(OP_TEXT, &medium, false))
+        .await
+        .unwrap();
+    nc.write_all(&client_frame_long(OP_BINARY, &large, true))
+        .await
+        .unwrap();
+    assert_eq!(server.next_data_message().await.unwrap(), (OP_TEXT, medium));
+    assert_eq!(
+        server.next_data_message().await.unwrap(),
+        (OP_BINARY, large)
+    );
+}
+
+#[tokio::test]
+async fn a_length_past_i64_is_a_read_limit_error_without_a_close_frame() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut nc, server) = raw_server().await;
+    let mut raw = vec![0x80 | OP_BINARY, 0x80 | 127];
+    raw.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    raw.extend_from_slice(&[1, 2, 3, 4]);
+    nc.write_all(&raw).await.unwrap();
+    assert_eq!(
+        server.next_data_message().await.unwrap_err(),
+        WsError::ReadLimit
+    );
+    drop(server);
+    let mut rest = Vec::new();
+    nc.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
+#[tokio::test]
+async fn a_read_limit_counts_every_fragment_of_one_message() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut nc, server) = raw_server().await;
+    server.set_max_message_bytes(8);
+    let mut raw = client_frame(false, OP_TEXT, b"12345");
+    raw.extend(client_frame(true, OP_CONTINUATION, b"6789"));
+    nc.write_all(&raw).await.unwrap();
+    assert_eq!(
+        server.next_data_message().await.unwrap_err(),
+        WsError::ReadLimit
+    );
+    let mut close = [0u8; 4];
+    nc.read_exact(&mut close).await.unwrap();
+    assert_eq!(close, [0x80 | OP_CLOSE, 2, 0x03, 0xf1]);
+    // The same two fragments pass under a limit that fits them.
+    let (mut nc, server) = raw_server().await;
+    server.set_max_message_bytes(9);
+    nc.write_all(&raw).await.unwrap();
+    assert_eq!(
+        server.next_data_message().await.unwrap(),
+        (OP_TEXT, b"123456789".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn header_faults_are_joined_in_one_close_reason() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut nc, server) = raw_server().await;
+    // RSV2 set, opcode 3, not masked.
+    nc.write_all(&[0x80 | 0x20 | 3, 0]).await.unwrap();
+    let want = "RSV2 set, bad opcode 3, bad MASK";
+    assert_eq!(
+        server.next_data_message().await.unwrap_err(),
+        WsError::Protocol(want.into())
+    );
+    let mut head = vec![0u8; 4 + want.len()];
+    nc.read_exact(&mut head).await.unwrap();
+    assert_eq!(
+        &head[..4],
+        &[0x80 | OP_CLOSE, (2 + want.len()) as u8, 0x03, 0xea]
+    );
+    assert_eq!(&head[4..], want.as_bytes());
+}
+
+#[tokio::test]
+async fn frame_header_rules_by_opcode() {
+    use tokio::io::AsyncWriteExt;
+    let mut long_ping = vec![0x80 | OP_PING, 0x80 | 126, 0, 126, 1, 2, 3, 4];
+    long_ping.extend(vec![0u8; 126]);
+    let two_texts = {
+        let mut raw = client_frame(false, OP_TEXT, b"a");
+        raw.extend(client_frame(true, OP_TEXT, b"b"));
+        raw
+    };
+    for (raw, msg) in [
+        (long_ping, "len > 125 for control"),
+        (two_texts, "data before FIN"),
+        (
+            {
+                let mut f = client_frame(true, OP_BINARY, b"");
+                f[0] |= 0x30;
+                f
+            },
+            "RSV2 set, RSV3 set",
+        ),
+        (
+            {
+                let mut f = client_frame(false, OP_CLOSE, &[0u8; 1]);
+                f[1] = 0x80 | 126;
+                f.splice(2..2, [0, 126]);
+                f.extend(vec![0u8; 125]);
+                f
+            },
+            "len > 125 for control, FIN not set on control",
+        ),
+    ] {
+        let (mut nc, server) = raw_server().await;
+        nc.write_all(&raw).await.unwrap();
+        assert_eq!(
+            server.next_data_message().await.unwrap_err(),
+            WsError::Protocol(msg.into()),
+            "{msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_frame_payloads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (payload, want) in [
+        (
+            &b""[..],
+            WsError::Close {
+                code: 1005,
+                text: String::new(),
+            },
+        ),
+        (
+            &b"\x03\xe9going"[..],
+            WsError::Close {
+                code: 1001,
+                text: "going".into(),
+            },
+        ),
+        (
+            &b"\x03"[..],
+            WsError::Close {
+                code: 1005,
+                text: String::new(),
+            },
+        ),
+        (
+            &b"\x03\xe8\xff"[..],
+            WsError::Protocol("invalid utf8 payload in close frame".into()),
+        ),
+        (
+            &b"\x03\xed"[..],
+            WsError::Protocol("bad close code 1005".into()),
+        ),
+    ] {
+        let (mut nc, server) = raw_server().await;
+        nc.write_all(&client_frame(true, OP_CLOSE, payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.next_data_message().await.unwrap_err(),
+            want,
+            "{payload:?}"
+        );
+        // Every close is answered: a close frame echoing the code, or code 1002 for a protocol error.
+        let mut first = [0u8; 2];
+        nc.read_exact(&mut first).await.unwrap();
+        assert_eq!(first[0], 0x80 | OP_CLOSE, "{payload:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_pong_frame_is_read_and_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let (mut nc, server) = raw_server().await;
+    let mut raw = client_frame(true, OP_PONG, b"late");
+    raw.extend(client_frame(true, OP_TEXT, b"after"));
+    nc.write_all(&raw).await.unwrap();
+    assert_eq!(
+        server.next_data_message().await.unwrap(),
+        (OP_TEXT, b"after".to_vec())
+    );
+}

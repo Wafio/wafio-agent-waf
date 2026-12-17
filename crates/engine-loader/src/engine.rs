@@ -595,14 +595,13 @@ pub(crate) fn load(
         path: shown.clone(),
         reason: e.to_string(),
     })?;
-    // The descriptor stays open for the life of the process. The dynamic loader takes two loads of one name for one library,
-    // and the name here is /proc/self/fd/N: a closed descriptor would hand its number, and so a second library, the first
-    // library's handle.
+    // The descriptor stays open for the life of the process: the loader takes two loads of one name (here
+    // /proc/self/fd/N) for one library, so a closed descriptor's reused number would hand back the first handle.
     let _kept_open = std::os::fd::IntoRawFd::into_raw_fd(verified.file);
 
-    // The first call. Nothing else is looked up before the version is known.
-    // SAFETY: `VersionFn` is the signature of this symbol in the interface; the copy of the pointer is used while the
-    // library, which is never unloaded, is mapped.
+    // The first call; nothing else is looked up before the version is known.
+    // SAFETY: `VersionFn` is the signature of this symbol in the interface; the library is never
+    // unloaded, so the pointer stays valid.
     let version: VersionFn = unsafe {
         *library
             .get::<VersionFn>(symbols::VERSION)

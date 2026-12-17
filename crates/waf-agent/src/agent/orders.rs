@@ -179,7 +179,7 @@ impl Agent {
         let Some(keys) = st.tls.as_mut() else { return };
         // A process that has closed still takes in an order that ends while it holds the lock:
         // the one that takes over finds the certificate and does not order again. Once the lock is
-        // handed over it writes nothing, and the one that takes over orders.
+        // handed over it writes nothing, and the new one orders.
         if st.closed && !keys.holds_lock() {
             keys.abandon_order(&job.app_id);
             return;

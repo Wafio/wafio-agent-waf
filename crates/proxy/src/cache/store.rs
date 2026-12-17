@@ -827,9 +827,14 @@ impl CacheHost {
         )
     }
 
-    /// What the host has for the cache directory.
+    /// What the host has for the cache directory, with the free space a test set in its place.
     pub fn host_facts(&self) -> io::Result<HostFacts> {
-        HostFacts::read(&self.dir)
+        let mut facts = HostFacts::read(&self.dir)?;
+        if let Some((free, size)) = *lock(&self.state.pretend_free) {
+            facts.free_bytes = free;
+            facts.fs_bytes = size;
+        }
+        Ok(facts)
     }
 
     /// Removes the copies `scope` names from `app_id`, in both tiers, and ends the fetches that
@@ -945,8 +950,8 @@ impl CacheHost {
         }
     }
 
-    /// Tests: what the free space check sees (free bytes, size of the file system) in place of
-    /// the file system, or `None` for the file system again.
+    /// Tests: what the free space checks of the minute tick and of an apply see (free bytes, size
+    /// of the file system) in place of the file system, or `None` for the file system again.
     #[doc(hidden)]
     pub fn pretend_free_space(&self, pair: Option<(u64, u64)>) {
         *lock(&self.state.pretend_free) = pair;

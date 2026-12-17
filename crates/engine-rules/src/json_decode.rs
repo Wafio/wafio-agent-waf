@@ -138,8 +138,6 @@ pub fn parse(data: &[u8]) -> Result<Value, JsonDecodeError> {
     wafio_domain::json_text::parse(data).map_err(|_| JsonDecodeError::Syntax("invalid JSON".into()))
 }
 
-// ---- syntax check and its error messages -----------------------------------------------
-
 const NESTING_DEPTH_LIMIT: usize = 10000;
 
 fn quote_byte_for_message(c: u8) -> String {
@@ -388,8 +386,6 @@ pub fn find_syntax_error(data: &[u8]) -> Option<String> {
     c.peek()
         .map(|ch| SyntaxChecker::bad(ch, "after top-level value"))
 }
-
-// ---- value decoders ---------------------------------------------------------------------
 
 fn key_str(k: &[u8]) -> String {
     String::from_utf8_lossy(k).into_owned()

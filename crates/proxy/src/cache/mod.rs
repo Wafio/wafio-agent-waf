@@ -559,9 +559,8 @@ pub(crate) fn decide(
     if left == 0 {
         return Err(NotKept::NoLifetime);
     }
-    // A cookie that is not on the session list may still be a login the agent cannot see: only an
-    // answer that says it is for everyone, a file while the default lifetime is on, or a rule that
-    // took that risk keeps it.
+    // A cookie that is not on the session list may still be a login the agent cannot see: only an answer that says it
+    // is for everyone, a file while the default lifetime is on, or a rule that took that risk keeps it.
     let default_file = settings.default_ttl_s > 0 && file_type(&media);
     if ask.cookie && !(cc.public || cc.s_maxage.is_some() || default_file || ask.rule_signed_in) {
         return Err(NotKept::Cookie);

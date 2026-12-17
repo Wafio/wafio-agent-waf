@@ -48,124 +48,122 @@ struct WebSocketRules {
     limits: Option<Limits>,
 }
 
+const FLAG_FIELDS: [&str; 3] = ["enabled", "scan_binary_hashes", "scan_server_frames"];
+
 /// Decodes the config members: the first type error, or the decoded pointers.
 fn decode_rules(members: &[(Vec<u8>, Value)]) -> Result<WebSocketRules, String> {
     let mut cfg = WebSocketRules::default();
-    let mut first: Option<String> = None;
-    let mut type_err = |v: &Value, field: &str, ty: &str| {
-        if first.is_none() {
-            first = Some(type_mismatch_text(field, &v.kind_text(), ty));
-        }
-    };
-    let int =
-        |v: &Value, dst: &mut i64, field: &str, te: &mut dyn FnMut(&Value, &str, &str)| match v {
-            Value::Null => {}
-            Value::Number(n) => match std::str::from_utf8(n)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                Some(x) => *dst = x,
-                None => te(v, field, "int"),
-            },
-            _ => te(v, field, "int"),
-        };
+    let mut first = None;
     for (k, v) in members {
-        if key_matches(k, "enabled")
-            || key_matches(k, "scan_binary_hashes")
-            || key_matches(k, "scan_server_frames")
-        {
+        if let Some(name) = FLAG_FIELDS.iter().find(|name| key_matches(k, name)) {
             if !matches!(v, Value::Null | Value::Bool(_)) {
-                let name = if key_matches(k, "enabled") {
-                    "enabled"
-                } else if key_matches(k, "scan_binary_hashes") {
-                    "scan_binary_hashes"
-                } else {
-                    "scan_server_frames"
-                };
-                type_err(v, name, "bool");
+                note_type_error(&mut first, v, name, "bool");
             }
         } else if key_matches(k, "origin_check") {
-            match v {
-                Value::Null => cfg.origin_check = None,
-                Value::Object(m) => {
-                    let oc = cfg.origin_check.get_or_insert_with(OriginCheck::default);
-                    for (ok, ov) in m {
-                        if key_matches(ok, "enabled") {
-                            match ov {
-                                Value::Null => {}
-                                Value::Bool(b) => oc.enabled = *b,
-                                _ => type_err(ov, "origin_check.enabled", "bool"),
-                            }
-                        } else if key_matches(ok, "allowed_origins") {
-                            match ov {
-                                Value::Null => oc.allowed_origins.clear(),
-                                Value::Array(items) => {
-                                    let mut out = Vec::with_capacity(items.len());
-                                    for (i, it) in items.iter().enumerate() {
-                                        match it {
-                                            Value::String(s) => out.push(s.clone()),
-                                            Value::Null => out.push(
-                                                oc.allowed_origins
-                                                    .get(i)
-                                                    .cloned()
-                                                    .unwrap_or_default(),
-                                            ),
-                                            _ => {
-                                                type_err(
-                                                    it,
-                                                    "origin_check.allowed_origins",
-                                                    "string",
-                                                );
-                                                out.push(Vec::new());
-                                            }
-                                        }
-                                    }
-                                    oc.allowed_origins = out;
-                                }
-                                _ => type_err(ov, "origin_check.allowed_origins", "[]string"),
-                            }
-                        }
-                    }
-                }
-                _ => type_err(v, "origin_check", "struct"),
-            }
+            decode_origin_check(v, &mut cfg.origin_check, &mut first);
         } else if key_matches(k, "limits") {
-            match v {
-                Value::Null => cfg.limits = None,
-                Value::Object(m) => {
-                    let lim = cfg.limits.get_or_insert_with(Limits::default);
-                    for (lk, lv) in m {
-                        if key_matches(lk, "max_text_bytes") {
-                            int(
-                                lv,
-                                &mut lim.max_text_bytes,
-                                "limits.max_text_bytes",
-                                &mut type_err,
-                            );
-                        } else if key_matches(lk, "max_binary_bytes") {
-                            int(
-                                lv,
-                                &mut lim.max_binary_bytes,
-                                "limits.max_binary_bytes",
-                                &mut type_err,
-                            );
-                        } else if key_matches(lk, "max_messages_per_min") {
-                            int(
-                                lv,
-                                &mut lim.max_msgs_per_min,
-                                "limits.max_messages_per_min",
-                                &mut type_err,
-                            );
-                        }
-                    }
-                }
-                _ => type_err(v, "limits", "struct"),
-            }
+            decode_limits(v, &mut cfg.limits, &mut first);
         }
     }
     match first {
         Some(e) => Err(e),
         None => Ok(cfg),
+    }
+}
+
+fn note_type_error(first: &mut Option<String>, v: &Value, field: &str, ty: &str) {
+    if first.is_none() {
+        *first = Some(type_mismatch_text(field, &v.kind_text(), ty));
+    }
+}
+
+fn decode_origin_check(v: &Value, slot: &mut Option<OriginCheck>, first: &mut Option<String>) {
+    let m = match v {
+        Value::Null => {
+            *slot = None;
+            return;
+        }
+        Value::Object(m) => m,
+        _ => return note_type_error(first, v, "origin_check", "struct"),
+    };
+    let oc = slot.get_or_insert_with(OriginCheck::default);
+    for (k, v) in m {
+        if key_matches(k, "enabled") {
+            match v {
+                Value::Null => {}
+                Value::Bool(b) => oc.enabled = *b,
+                _ => note_type_error(first, v, "origin_check.enabled", "bool"),
+            }
+        } else if key_matches(k, "allowed_origins") {
+            decode_allowed_origins(v, &mut oc.allowed_origins, first);
+        }
+    }
+}
+
+/// A null entry keeps the origin at the same index from an earlier member; an entry that is not a
+/// string is a type error and leaves an empty origin.
+fn decode_allowed_origins(v: &Value, dst: &mut Vec<Vec<u8>>, first: &mut Option<String>) {
+    let items = match v {
+        Value::Null => return dst.clear(),
+        Value::Array(items) => items,
+        _ => return note_type_error(first, v, "origin_check.allowed_origins", "[]string"),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Value::String(s) => out.push(s.clone()),
+            Value::Null => out.push(dst.get(i).cloned().unwrap_or_default()),
+            _ => {
+                note_type_error(first, item, "origin_check.allowed_origins", "string");
+                out.push(Vec::new());
+            }
+        }
+    }
+    *dst = out;
+}
+
+fn decode_limits(v: &Value, slot: &mut Option<Limits>, first: &mut Option<String>) {
+    let m = match v {
+        Value::Null => {
+            *slot = None;
+            return;
+        }
+        Value::Object(m) => m,
+        _ => return note_type_error(first, v, "limits", "struct"),
+    };
+    let lim = slot.get_or_insert_with(Limits::default);
+    for (k, v) in m {
+        if key_matches(k, "max_text_bytes") {
+            decode_int(v, &mut lim.max_text_bytes, "limits.max_text_bytes", first);
+        } else if key_matches(k, "max_binary_bytes") {
+            decode_int(
+                v,
+                &mut lim.max_binary_bytes,
+                "limits.max_binary_bytes",
+                first,
+            );
+        } else if key_matches(k, "max_messages_per_min") {
+            decode_int(
+                v,
+                &mut lim.max_msgs_per_min,
+                "limits.max_messages_per_min",
+                first,
+            );
+        }
+    }
+}
+
+fn decode_int(v: &Value, dst: &mut i64, field: &str, first: &mut Option<String>) {
+    match v {
+        Value::Null => {}
+        Value::Number(n) => match std::str::from_utf8(n)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(x) => *dst = x,
+            None => note_type_error(first, v, field, "int"),
+        },
+        _ => note_type_error(first, v, field, "int"),
     }
 }
 
@@ -646,6 +644,122 @@ mod tests {
         ] {
             assert!(check_websocket_rules(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    fn decode(doc: &str) -> Result<WebSocketRules, String> {
+        let Ok(Value::Object(members)) = json_text::parse(doc.as_bytes()) else {
+            panic!("not an object: {doc}");
+        };
+        decode_rules(&members)
+    }
+
+    fn origins(oc: &OriginCheck) -> Vec<String> {
+        oc.allowed_origins
+            .iter()
+            .map(|o| String::from_utf8_lossy(o).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn decode_rules_keeps_the_first_type_error_and_nothing_after_it() {
+        let err = |doc: &str| decode(doc).err().expect(doc);
+        assert_eq!(
+            err(
+                r#"{"enabled":"x","scan_server_frames":1,"origin_check":5,"limits":{"max_text_bytes":"y"}}"#
+            ),
+            "enabled: expected true or false, got a string"
+        );
+        assert_eq!(
+            err(r#"{"scan_binary_hashes":[],"enabled":"x"}"#),
+            "scan_binary_hashes: expected true or false, got an array"
+        );
+        assert_eq!(
+            err(r#"{"SCAN_SERVER_FRAMES":0}"#),
+            "scan_server_frames: expected true or false, got the number 0"
+        );
+        assert_eq!(
+            err(r#"{"origin_check":5,"limits":3}"#),
+            "origin_check: expected an object, got the number 5"
+        );
+        assert_eq!(
+            err(r#"{"origin_check":{"enabled":"x"}}"#),
+            "origin_check.enabled: expected true or false, got a string"
+        );
+        assert_eq!(
+            err(r#"{"origin_check":{"allowed_origins":"x"}}"#),
+            "origin_check.allowed_origins: expected an array of strings, got a string"
+        );
+        assert_eq!(
+            err(r#"{"origin_check":{"allowed_origins":["a",7,"b",false]}}"#),
+            "origin_check.allowed_origins: expected a string, got the number 7"
+        );
+        assert_eq!(
+            err(r#"{"limits":{"max_binary_bytes":"1","max_text_bytes":"2"}}"#),
+            "limits.max_binary_bytes: expected an integer, got a string"
+        );
+        assert_eq!(
+            err(r#"{"limits":{"max_messages_per_min":1.5}}"#),
+            "limits.max_messages_per_min: expected an integer, got the number 1.5"
+        );
+        assert_eq!(
+            err(r#"{"limits":{"max_text_bytes":99999999999999999999}}"#),
+            "limits.max_text_bytes: expected an integer, got the number 99999999999999999999"
+        );
+    }
+
+    #[test]
+    fn decode_rules_merges_repeated_members_and_resets_on_null() {
+        let cfg = decode(
+            r#"{"origin_check":{"enabled":true,"allowed_origins":["https://a.test","https://b.test"]},
+                "ORIGIN_CHECK":{"allowed_origins":[null,"https://c.test",null]},
+                "limits":{"max_text_bytes":5,"max_binary_bytes":6},
+                "Limits":{"max_text_bytes":null,"max_messages_per_min":7}}"#,
+        )
+        .unwrap();
+        let oc = cfg.origin_check.unwrap();
+        assert!(oc.enabled);
+        assert_eq!(origins(&oc), ["https://a.test", "https://c.test", ""]);
+        let lim = cfg.limits.unwrap();
+        assert_eq!(
+            (
+                lim.max_text_bytes,
+                lim.max_binary_bytes,
+                lim.max_msgs_per_min
+            ),
+            (5, 6, 7)
+        );
+
+        let cfg = decode(
+            r#"{"origin_check":{"enabled":true},"origin_check":null,"limits":{"max_text_bytes":5},"limits":null}"#,
+        )
+        .unwrap();
+        assert!(cfg.origin_check.is_none() && cfg.limits.is_none());
+
+        let cfg = decode(
+            r#"{"origin_check":{"allowed_origins":["https://a.test"]},"origin_check":{"allowed_origins":null}}"#,
+        )
+        .unwrap();
+        assert!(cfg.origin_check.unwrap().allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn decode_rules_skips_unknown_members_and_plain_flags() {
+        let cfg = decode(
+            r#"{"enabled":true,"scan_binary_hashes":null,"scan_server_frames":false,"other":[1],"origin_check":{"x":1},"limits":{"y":2}}"#,
+        )
+        .unwrap();
+        let oc = cfg.origin_check.unwrap();
+        assert!(!oc.enabled && oc.allowed_origins.is_empty());
+        let lim = cfg.limits.unwrap();
+        assert_eq!(
+            (
+                lim.max_text_bytes,
+                lim.max_binary_bytes,
+                lim.max_msgs_per_min
+            ),
+            (0, 0, 0)
+        );
+        assert!(decode("{}").unwrap().origin_check.is_none());
     }
 
     #[test]

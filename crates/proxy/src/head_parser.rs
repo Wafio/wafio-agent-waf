@@ -551,8 +551,6 @@ pub fn parse_head(buf: &[u8]) -> Result<Head, HeadError> {
     Ok(head)
 }
 
-// ---- URI host part -------------------------------------------------------------------------
-
 /// Splits off an absolute-form scheme and authority: (scheme, host, uri).
 fn split_host_and_uri<'a>(host: &'a [u8], uri: &'a [u8]) -> (&'a [u8], &'a [u8], &'a [u8]) {
     let Some(n) = find(uri, b"//") else {

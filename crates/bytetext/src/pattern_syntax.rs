@@ -1312,8 +1312,6 @@ fn parse(s: &str) -> Result<SyntaxNode, String> {
     Ok(p.stack.pop().unwrap())
 }
 
-// ---- character classes ------------------------------------------------------------------
-
 fn normalize_class_ranges(r: &mut Vec<CodePoint>) {
     let mut pairs: Vec<(CodePoint, CodePoint)> = r.chunks(2).map(|p| (p[0], p[1])).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -1416,8 +1414,6 @@ fn negate_class(r: &mut Vec<CodePoint>) {
         r.extend([next_lo, MAX_CODE_POINT]);
     }
 }
-
-// ---- Unicode tables ---------------------------------------------------------------------
 
 const CATEGORIES: &[&str] = &[
     "C", "Cc", "Cf", "Cn", "Co", "Cs", "L", "LC", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc", "Me",
@@ -1732,8 +1728,6 @@ fn unicode_table(name: &str) -> Option<(Vec<CodePoint>, Option<Vec<CodePoint>>, 
         .1;
     category(actual)
 }
-
-// ---- Simplify and the instruction count --------------------------------------------------
 
 fn simplify_unary(op: NodeKind, flags: u16, sub: SyntaxNode) -> SyntaxNode {
     if sub.kind == NodeKind::EmptyMatch || op == sub.kind && flags & LAZY == sub.flags & LAZY {

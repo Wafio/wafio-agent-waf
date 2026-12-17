@@ -20,8 +20,8 @@ test-tls = []
 # An agent that waits WAFIO_TEST_CACHE_WRITE_DELAY_MS milliseconds before it writes the bundle cache, for tests that signal it
 # while a write is pending; a release build never enables it.
 test-cache-delay = []
-# An agent whose response cache directory is the one WAFIO_TEST_CACHE_DIR names, for tests that cannot make the fixed one; a
-# release build never enables it.
+# An agent whose response cache directory is the one WAFIO_TEST_CACHE_DIR names, for tests that cannot make the fixed one, and
+# whose free space checks read WAFIO_TEST_CACHE_FREE in place of the disk; a release build never enables it.
 test-response-cache = []
 
 # These start the binary with a key directory of its own, which only a build with test-tls reads from the environment; the
