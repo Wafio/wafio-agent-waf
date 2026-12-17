@@ -394,124 +394,23 @@ pub(super) fn decode_path_exception(
                     &mut e.semantic_override,
                     decode_path_semantic_override,
                 )?,
-                8 => json_decode::optional(d, v, &mut e.tuning, |d, v, t| {
-                    json_decode::object(
-                        d,
-                        v,
-                        "engine.PathTuningConfig",
-                        "PathTuningConfig",
-                        &["target", "effect"],
-                        |d, i, v| match i {
-                            0 => decode_tuning_target(d, v, &mut t.target),
-                            _ => decode_tuning_effect(d, v, &mut t.effect),
-                        },
-                    )
-                })?,
-                9 => json_decode::optional(d, v, &mut e.ip_rules, |d, v, r| {
-                    json_decode::object(
-                        d,
-                        v,
-                        "engine.PathIPRules",
-                        "PathIPRules",
-                        &["mode", "ips"],
-                        |d, i, v| match i {
-                            0 => {
-                                json_decode::string(d, v, &mut r.mode);
-                                Ok(())
-                            }
-                            _ => json_decode::strings(d, v, &mut r.ips),
-                        },
-                    )
-                })?,
+                8 => json_decode::optional(d, v, &mut e.tuning, decode_path_tuning)?,
+                9 => json_decode::optional(d, v, &mut e.ip_rules, decode_path_ip_rules)?,
                 10 => json_decode::int_as(d, v, &mut e.body_size_limit, "int64"),
-                11 => json_decode::optional(d, v, &mut e.login_protection, |d, v, l| {
-                    const LF: [&str; 8] = [
-                        "enabled",
-                        "max_attempts",
-                        "window_sec",
-                        "lockout_sec",
-                        "by_ip",
-                        "by_user_agent",
-                        "identifier_field",
-                        "methods",
-                    ];
-                    json_decode::object(
-                        d,
-                        v,
-                        "engine.PathLoginProtection",
-                        "PathLoginProtection",
-                        &LF,
-                        |d, i, v| {
-                            match i {
-                                0 => json_decode::boolean(d, v, &mut l.enabled),
-                                1 => json_decode::int(d, v, &mut l.max_attempts),
-                                2 => json_decode::int(d, v, &mut l.window_sec),
-                                3 => json_decode::int(d, v, &mut l.lockout_sec),
-                                4 => json_decode::boolean(d, v, &mut l.by_ip),
-                                5 => json_decode::boolean(d, v, &mut l.by_user_agent),
-                                6 => json_decode::string(d, v, &mut l.identifier_field),
-                                _ => json_decode::strings(d, v, &mut l.methods)?,
-                            }
-                            Ok(())
-                        },
-                    )
-                })?,
-                12 => json_decode::optional(d, v, &mut e.block, |d, v, b| {
-                    json_decode::object(
-                        d,
-                        v,
-                        "engine.PathBlockConfig",
-                        "PathBlockConfig",
-                        &["status", "message"],
-                        |d, i, v| {
-                            match i {
-                                0 => json_decode::int(d, v, &mut b.status),
-                                _ => json_decode::string(d, v, &mut b.message),
-                            }
-                            Ok(())
-                        },
-                    )
-                })?,
-                13 => json_decode::optional(d, v, &mut e.rate_limit, |d, v, r| {
-                    json_decode::object(
-                        d,
-                        v,
-                        "engine.PathRateLimitConfig",
-                        "PathRateLimitConfig",
-                        &["max_requests", "window_sec"],
-                        |d, i, v| {
-                            match i {
-                                0 => json_decode::int(d, v, &mut r.max_requests),
-                                _ => json_decode::int(d, v, &mut r.window_sec),
-                            }
-                            Ok(())
-                        },
-                    )
-                })?,
+                11 => json_decode::optional(
+                    d,
+                    v,
+                    &mut e.login_protection,
+                    decode_path_login_protection,
+                )?,
+                12 => json_decode::optional(d, v, &mut e.block, decode_path_block)?,
+                13 => json_decode::optional(d, v, &mut e.rate_limit, decode_path_rate_limit)?,
                 14 => json_decode::slice(
                     d,
                     v,
                     &mut e.field_rules,
                     "[]engine.PathFieldRule",
-                    |d, v, f| {
-                        json_decode::object(
-                            d,
-                            v,
-                            "engine.PathFieldRule",
-                            "PathFieldRule",
-                            &["field", "source", "action", "aes_key", "methods"],
-                            |d, i, v| {
-                                match i {
-                                    0 => json_decode::string(d, v, &mut f.field),
-                                    1 => json_decode::string(d, v, &mut f.source),
-                                    2 => json_decode::string(d, v, &mut f.action),
-                                    3 => json_decode::string(d, v, &mut f.aes_key),
-                                    _ => json_decode::strings(d, v, &mut f.methods)?,
-                                }
-                                Ok(())
-                            },
-                        )
-                    },
+                    decode_path_field_rule,
                 )?,
                 15 => json_decode::string(d, v, &mut e.response_decrypt_aes),
                 _ => json_decode::slice(
@@ -519,24 +418,172 @@ pub(super) fn decode_path_exception(
                     v,
                     &mut e.response_field_rules,
                     "[]engine.ResponseFieldRule",
-                    |d, v, f| {
-                        json_decode::object(
-                            d,
-                            v,
-                            "engine.ResponseFieldRule",
-                            "ResponseFieldRule",
-                            &["field", "action", "aes_key"],
-                            |d, i, v| {
-                                match i {
-                                    0 => json_decode::string(d, v, &mut f.field),
-                                    1 => json_decode::string(d, v, &mut f.action),
-                                    _ => json_decode::string(d, v, &mut f.aes_key),
-                                }
-                                Ok(())
-                            },
-                        )
-                    },
+                    decode_response_field_rule,
                 )?,
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_path_tuning(
+    d: &mut DecodeTrace,
+    v: &Value,
+    t: &mut PathTuningConfig,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.PathTuningConfig",
+        "PathTuningConfig",
+        &["target", "effect"],
+        |d, i, v| match i {
+            0 => decode_tuning_target(d, v, &mut t.target),
+            _ => decode_tuning_effect(d, v, &mut t.effect),
+        },
+    )
+}
+
+fn decode_path_ip_rules(
+    d: &mut DecodeTrace,
+    v: &Value,
+    r: &mut PathIpRules,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.PathIPRules",
+        "PathIPRules",
+        &["mode", "ips"],
+        |d, i, v| match i {
+            0 => {
+                json_decode::string(d, v, &mut r.mode);
+                Ok(())
+            }
+            _ => json_decode::strings(d, v, &mut r.ips),
+        },
+    )
+}
+
+fn decode_path_login_protection(
+    d: &mut DecodeTrace,
+    v: &Value,
+    l: &mut PathLoginProtection,
+) -> Result<(), JsonDecodeError> {
+    const F: [&str; 8] = [
+        "enabled",
+        "max_attempts",
+        "window_sec",
+        "lockout_sec",
+        "by_ip",
+        "by_user_agent",
+        "identifier_field",
+        "methods",
+    ];
+    json_decode::object(
+        d,
+        v,
+        "engine.PathLoginProtection",
+        "PathLoginProtection",
+        &F,
+        |d, i, v| {
+            match i {
+                0 => json_decode::boolean(d, v, &mut l.enabled),
+                1 => json_decode::int(d, v, &mut l.max_attempts),
+                2 => json_decode::int(d, v, &mut l.window_sec),
+                3 => json_decode::int(d, v, &mut l.lockout_sec),
+                4 => json_decode::boolean(d, v, &mut l.by_ip),
+                5 => json_decode::boolean(d, v, &mut l.by_user_agent),
+                6 => json_decode::string(d, v, &mut l.identifier_field),
+                _ => json_decode::strings(d, v, &mut l.methods)?,
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_path_block(
+    d: &mut DecodeTrace,
+    v: &Value,
+    b: &mut PathBlockConfig,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.PathBlockConfig",
+        "PathBlockConfig",
+        &["status", "message"],
+        |d, i, v| {
+            match i {
+                0 => json_decode::int(d, v, &mut b.status),
+                _ => json_decode::string(d, v, &mut b.message),
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_path_rate_limit(
+    d: &mut DecodeTrace,
+    v: &Value,
+    r: &mut PathRateLimitConfig,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.PathRateLimitConfig",
+        "PathRateLimitConfig",
+        &["max_requests", "window_sec"],
+        |d, i, v| {
+            match i {
+                0 => json_decode::int(d, v, &mut r.max_requests),
+                _ => json_decode::int(d, v, &mut r.window_sec),
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_path_field_rule(
+    d: &mut DecodeTrace,
+    v: &Value,
+    f: &mut PathFieldRule,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.PathFieldRule",
+        "PathFieldRule",
+        &["field", "source", "action", "aes_key", "methods"],
+        |d, i, v| {
+            match i {
+                0 => json_decode::string(d, v, &mut f.field),
+                1 => json_decode::string(d, v, &mut f.source),
+                2 => json_decode::string(d, v, &mut f.action),
+                3 => json_decode::string(d, v, &mut f.aes_key),
+                _ => json_decode::strings(d, v, &mut f.methods)?,
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_response_field_rule(
+    d: &mut DecodeTrace,
+    v: &Value,
+    f: &mut ResponseFieldRule,
+) -> Result<(), JsonDecodeError> {
+    json_decode::object(
+        d,
+        v,
+        "engine.ResponseFieldRule",
+        "ResponseFieldRule",
+        &["field", "action", "aes_key"],
+        |d, i, v| {
+            match i {
+                0 => json_decode::string(d, v, &mut f.field),
+                1 => json_decode::string(d, v, &mut f.action),
+                _ => json_decode::string(d, v, &mut f.aes_key),
             }
             Ok(())
         },
