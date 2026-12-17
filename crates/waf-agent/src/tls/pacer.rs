@@ -147,9 +147,8 @@ pub struct Pacer {
 
 impl Pacer {
     pub fn offer(&mut self, now: Instant, offer: Offer) {
-        // A live bundle says which apps matter: a whole offer names them all; a refusal names the
-        // apps of the refused bundle and `in_force` lists the others. A slot of any other app goes,
-        // so the apps that a stream of refused bundles names do not pile up.
+        // A live bundle says which apps matter: a whole offer names them all; a refusal names the apps of the refused bundle
+        // and `in_force` lists the others. A slot of any other app goes, so the apps of a stream of refused bundles do not pile up.
         if offer.whole || offer.forced {
             let named: HashSet<&str> = offer
                 .statuses

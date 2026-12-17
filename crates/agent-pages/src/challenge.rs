@@ -230,9 +230,8 @@ impl ChallengeSettings {
 
     /// The defaults filled after decoding the `challenge` block.
     pub fn apply_defaults(&mut self) {
-        // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the
-        // default branches; make that explicit so the stage-2 puzzle check (== js_challenge) agrees
-        // with them.
+        // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the default branches; make
+        // that explicit so the stage-2 puzzle check (== js_challenge) agrees with them.
         if !matches!(
             self.type_.as_str(),
             CHALLENGE_TYPE_TURNSTILE
@@ -351,9 +350,8 @@ pub fn finalize_challenge_settings(c: &mut ChallengeSettings) {
         .collect();
 }
 
-// shortcut: RE2 syntax rules bytetext::pattern does not enforce yet (a repeat count
-// above 1000, nested counted repeats whose product exceeds 1000, stacked
-// repetition operators); drop once bytetext rejects these patterns itself.
+// shortcut: RE2 rules bytetext::pattern does not enforce yet (a repeat count above 1000, nested counted repeats
+// whose product exceeds 1000, stacked repetition operators); drop once bytetext rejects these patterns itself.
 fn regex_repeats_within_limit(expr: &str) -> bool {
     let p: Vec<char> = expr.chars().collect();
     // Per open group: the largest repeat product of its finished items and of its last item

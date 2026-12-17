@@ -258,9 +258,8 @@ impl Keys {
             let _ = self.dir.remove(&file);
             return self.order_failed(job, "the certificate cannot be served", 0, now);
         }
-        // Nothing else puts a floor between two issuances: a clock that runs far ahead, or an
-        // authority that issues expired certificates or ones that last a minute or so, would
-        // order again at once until the authority's rate limit answered.
+        // Nothing else puts a floor between two issuances: a clock far ahead, or an authority that issues expired or
+        // minute-long certificates, would order again at once until the authority's rate limit answered.
         let due_at_issue = issued
             .key
             .cert

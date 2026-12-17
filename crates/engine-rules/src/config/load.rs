@@ -52,8 +52,6 @@ pub struct LoadResult {
     pub ignored: Vec<IgnoredValue>,
 }
 
-// ---- rules JSON loading -----------------------------------------------------------------
-
 /// Parses rules from JSON bytes (same format as rules.json).
 pub fn load_rules_json(data: &[u8]) -> Result<LoadResult, JsonDecodeError> {
     read_rule_map_json(data)
@@ -467,8 +465,6 @@ fn discard_unknown_actions(
     }
     dropped
 }
-
-// ---- byte sizes, validation -------------------------------------------------------------
 
 /// A JSON number (bytes) or a string "1M", "512K", "1G".
 fn parse_size_text_from_json(v: &Value) -> i64 {

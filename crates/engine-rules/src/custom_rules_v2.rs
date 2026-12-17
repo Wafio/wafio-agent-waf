@@ -127,8 +127,6 @@ pub struct TuningPlan {
     pub log_only: bool,
 }
 
-// ---- decoders (JSON) --------------------------------------------------------------------
-
 pub fn decode_tuning_target(
     d: &mut DecodeTrace,
     v: &Value,

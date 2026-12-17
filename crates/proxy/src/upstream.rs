@@ -208,11 +208,8 @@ pub(crate) fn upstream_request(
         }
         _ => {}
     }
-    // X-Real-IP = resolved client; X-Forwarded-For = trusted chain + peer, or the peer.
-    // The names of every X-Real-IP / X-Forwarded-For line (any case, `_` for `-`) and of `Proxy`
-    // (httpoxy) are collected first, deleted one by one (each delete swaps the line with the last
-    // one, so the other lines move), then X-Real-IP and X-Forwarded-For are appended. The
-    // operator's `request_headers` come after.
+    // X-Real-IP is the resolved client; X-Forwarded-For the trusted chain plus the peer, or the peer. The client's lines
+    // of both and of `Proxy` (httpoxy) are deleted first, by name (a delete swaps in the last line); `request_headers` follow.
     let forwarded_for = outgoing_forwarded_for(peer, &req.lines, &route.proxy_config);
     let drop: Vec<Vec<u8>> = u
         .header_lines
@@ -230,11 +227,8 @@ pub(crate) fn upstream_request(
     ] {
         u.header_lines.push((name.to_vec(), value));
     }
-    // With the cache on, the answer is kept for every request that has the same key, so what the
-    // application may answer differently for must be in the key or not reach it: the headers a
-    // front-end writes beyond the three this agent writes itself are sent on only from a proxy the
-    // route trusts (and are keyed then), and a line of the client's for a header this agent writes
-    // does not stay beside it.
+    // With the cache on, the answer is kept per key: headers a front end writes beyond the three this agent
+    // writes are sent on only from a trusted proxy (and keyed then), and a client's copy of ours does not stay.
     let cache_on = route.cache_active().is_some();
     let untrusted = cache_on && !crate::cache::trusts(route, peer);
     if untrusted {
@@ -263,10 +257,8 @@ pub(crate) fn upstream_request(
         }
     }
     u.set(b"X-Forwarded-Host", &req.host);
-    // A proxy the route trusts says the scheme in its own words, which go on as it wrote them. Any
-    // other peer's word is the scheme the key reads, with the cache on or off: the application
-    // learns that TLS was ended here or by a front proxy, and a value of any other form cannot
-    // make a third kind of answer. Every other spelling goes.
+    // A trusted proxy's scheme goes on in its own words; any other peer's is the scheme the key reads, so
+    // no third kind of answer exists. Every other spelling goes.
     let scheme = crate::cache::forwarded_scheme(req, crate::cache::trusts(route, peer))
         .unwrap_or(b"http")
         .to_vec();
@@ -302,22 +294,16 @@ pub(crate) fn upstream_request(
             .as_bytes(),
         );
     }
-    // The upstream client refuses a request without a Host: an HTTP/1.0 request that sent none
-    // (host mode `preserve`) never reaches the upstream, the client answers 502 (conformance
-    // scenario `rl-http10-nohost`).
-    // With a `Host` header but no host in the URI (`GET ftp:////y`) the request goes out without a
-    // `Host` line and the upstream decides.
+    // The upstream client refuses a request without a Host: an HTTP/1.0 one that sent none (host mode `preserve`) gets
+    // 502 (`rl-http10-nohost`). With a `Host` header but no URI host (`GET ftp:////y`) it goes out with no `Host` line.
     if u.host.is_empty() && u.host_header_value.is_empty() {
         return Err(Error::explain(
             ErrorType::InvalidHTTPHeader,
             "missing required Host header in request",
         ));
     }
-    // The length is set from the body for every method but GET/HEAD and for any body, which also
-    // swap-deletes the `Transfer-Encoding` line of a chunked request (the lines after it move). A
-    // bodyless GET/HEAD keeps what the header carried: the `Content-Length` text as the client
-    // wrote it (`Content-Length: 00` goes out as `00`), or 0 for a chunked body that came out
-    // empty.
+    // The length comes from the body, except for a bodyless GET/HEAD, which keeps the client's `Content-Length`
+    // text (`00` goes out as `00`; 0 for an emptied chunked body). Setting it swap-deletes `Transfer-Encoding`.
     if !body.is_empty() || !(req.method == b"GET" || req.method == b"HEAD") {
         u.content_length = Some(body.len().to_string().into_bytes());
         UpstreamHeaders::del_all(&mut u.header_lines, b"Transfer-Encoding");

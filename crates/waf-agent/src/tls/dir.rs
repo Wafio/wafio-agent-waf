@@ -177,9 +177,8 @@ impl KeyDir {
         if !meta.is_file() {
             return Err(ReadError::Other(io::Error::other("not a regular file")));
         }
-        // Room for the whole file from the start: a file with a key in it must not be copied by a
-        // growing buffer that leaves the old copies unwiped. The buffer is wiped when a read fails
-        // or the file is too large too; only a whole file is handed on, to a caller that wipes it.
+        // Room for the whole file from the start: a file with a key in it must not be copied by a growing buffer that leaves
+        // old copies unwiped. The buffer is wiped when a read fails or the file is too large; only a whole file is handed on.
         let size = usize::try_from(meta.len()).unwrap_or(limit);
         let mut data = Zeroizing::new(Vec::with_capacity(size.min(limit) + 1));
         file.take(limit as u64 + 1)

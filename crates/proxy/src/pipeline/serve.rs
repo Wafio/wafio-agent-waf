@@ -68,11 +68,9 @@ pub(super) async fn enter_cache(
     }
 }
 
-/// The app's folder of files answers `GET` and `HEAD` for a file it holds, after the verdict like
-/// everything that reaches the application. A request that asks for an upgrade is the application's,
-/// and a path with a backend of its own is that backend's. What the folder sends is not from the
-/// cache, and no cache counter has it. The response header rules of the app apply as they do to
-/// every answer, the stored copies of the folder's files included: they are made without them.
+/// The app's folder of files answers `GET` and `HEAD` for a file it holds, after the verdict. A request that
+/// asks for an upgrade is the application's, and so is a path with a backend of its own. The response header
+/// rules apply as they do to every answer, the folder's stored copies included: they are made without them.
 pub(super) async fn static_files(c: &Call<'_>, dec: &Decision, plan: &Plan) -> Option<Done> {
     let folder = c.route.static_files.as_ref()?;
     if c.req.has_upgrade() || c.route.path_backend(&c.req.forward_path).is_some() {
@@ -158,9 +156,8 @@ pub(super) async fn forward(
         body,
         ct_override,
         pending.validator(),
-        // An answer that may be kept gets the header rules after its copy is made, so the copy
-        // holds what the application said and a change to the rules reaches it at once. A path
-        // that rewrites the body is never kept.
+        // An answer that may be kept gets the header rules after its copy is made, so a change to the rules
+        // reaches the copy at once. A path that rewrites the body is never kept.
         plan.fills(),
     )
     .await;

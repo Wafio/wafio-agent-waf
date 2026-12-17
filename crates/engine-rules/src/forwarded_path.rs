@@ -118,8 +118,6 @@ pub fn contains_invalid_percent_escape(p: &[u8]) -> bool {
     false
 }
 
-// ---- URI parse (path part) ---------------------------------------------------------------
-
 /// The original path that parsing `uri` for `host` stores, or None when the parse fails
 /// before setting it.
 fn original_path_after_uri_parse(host: &[u8], uri: &[u8]) -> Option<Vec<u8>> {

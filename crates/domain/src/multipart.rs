@@ -237,8 +237,6 @@ impl Default for PeekReader {
     }
 }
 
-// ---- media types ----
-
 /// Media type parameters: lowercased name → value.
 pub type MediaParams = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -466,8 +464,6 @@ pub fn split_media_type(v: &[u8]) -> Option<(Vec<u8>, MediaParams)> {
     Some((mediatype, params))
 }
 
-// ---- MIME headers ----
-
 fn is_header_name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
 }
@@ -633,8 +629,6 @@ fn read_part_headers(
         m.entry(key).or_default().push(value);
     }
 }
-
-// ---- multipart ----
 
 struct PartState {
     n: usize,

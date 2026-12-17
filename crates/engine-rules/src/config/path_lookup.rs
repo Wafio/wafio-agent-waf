@@ -6,8 +6,6 @@ use crate::forwarded_path::{
     RequestPathReadings, readings_for_proxy_request, readings_for_raw_target,
 };
 
-// ---- path exception matching ------------------------------------------------------------
-
 /// The exception governing a raw request-target (no proxy).
 pub fn find_exception_for_raw_target<'a>(
     uri: &[u8],

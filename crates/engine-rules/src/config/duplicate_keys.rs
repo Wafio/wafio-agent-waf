@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 use crate::json_decode::{self, JsonDecodeError, Value};
 
-// ---- folded duplicate keys --------------------------------------------------------------
-
 /// The field-name folding of the control plane's JSON decoder.
 pub fn fold_key_case(s: &[u8]) -> Vec<u8> {
     use wafio_bytetext::{unicode::next_case_fold_equivalent, utf8};

@@ -533,10 +533,8 @@ pub(crate) async fn handle(
         dec.v.action = "monitor".into();
     }
 
-    // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a
-    // WebSocket handshake too. Forwarded as it came it would reach the application under a path that
-    // no rule written for the public one covers (`/admin` for the page that is public at
-    // `/shop/admin`).
+    // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a WebSocket
+    // handshake too. Forwarded as it came it would miss every rule written for the public path (`/shop/admin`).
     if outside_prefix(route, &req) {
         c.record(&dec, 404);
         return answer(OutboundResponse::error(404, "Not Found"));
@@ -600,19 +598,13 @@ pub(crate) async fn send_upstream(
             if let Some(ct) = ct_override {
                 hm.insert(b"Content-Type".to_vec(), vec![ct.to_vec()]);
             }
-            // PHP sees the same client headers as an HTTP upstream.
-            // Every spelling that becomes the same CGI param (`X_Forwarded_For`, `X-Real_IP`) goes
-            // too: PHP-FPM keeps the last of a repeated param and the sorted map put such a
-            // spelling after ours, so a client could name its own address.
-            // With the cache on, what an untrusted peer says in the headers that are not part of
-            // the key is not sent on. `X-Forwarded-Proto` goes on as a trusted proxy wrote it, and
-            // from any other peer as the key reads it, with the cache on or off: `https` over TLS
-            // or when the first value says so, nothing otherwise, so a front proxy that ends TLS
-            // still tells PHP, and a value of any other form cannot make a third kind of answer.
+            // PHP sees the client headers an HTTP upstream does. Every spelling of a CGI param the agent writes
+            // (`X_Forwarded_For`, `X-Real_IP`) goes too: PHP-FPM keeps the last of a repeated param.
+            // With the cache on, an untrusted peer's headers outside the key are not sent on. `X-Forwarded-Proto` is
+            // a trusted proxy's own word, or from any other peer the scheme the key reads: no third kind of answer.
             let drop_unkeyed = cache::drops_unkeyed_inputs(route, peer);
-            // The host is the agent's word too, as on the HTTP path, from every peer: a trusted
-            // proxy that passes the client's `X-Forwarded-Host` on would make the application
-            // write it into its links, and the key does not hold it.
+            // The host is the agent's word too, from every peer: a trusted proxy that passes the client's
+            // `X-Forwarded-Host` on would make the application write it into its links, and the key does not hold it.
             let cache_on = route.cache_active().is_some();
             hm.retain(|k, _| {
                 if crate::cache::forwarded_proto(k)
