@@ -131,9 +131,8 @@ fn run(
     }
     let chain = chain_of(chain_pem)?;
     secrets.der = Some(key_of(key_pem)?);
-    // The chain is written again with lines of 64 characters, which can make it longer than the
-    // text it came in. The control plane drops a status whose chain is over the limit, so a chain
-    // that would be is refused here.
+    // The chain is written again with lines of 64 characters, which can make it longer than the text it came in; the
+    // control plane drops a status whose chain is over the limit, so a chain that would be is refused here.
     if chain.len() > MAX_CERTIFICATES || written_len(&chain) > MAX_CHAIN_PEM {
         return Err(AckCode::TooLarge);
     }

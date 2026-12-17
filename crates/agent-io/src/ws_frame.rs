@@ -196,6 +196,26 @@ impl Reader {
         Ok(out)
     }
 
+    /// Replaces the 126 and 127 length markers by the 16 or 64 bit length that follows them.
+    async fn read_extended_length(&mut self) -> Result<(), WsError> {
+        match self.remaining {
+            126 => {
+                let b = self.take_bytes(2).await?;
+                self.remaining = i64::from(u16::from_be_bytes([b[0], b[1]]));
+            }
+            127 => {
+                let b = self.take_bytes(8).await?;
+                let n = u64::from_be_bytes(b.try_into().expect("8 bytes"));
+                if n > i64::MAX as u64 {
+                    return Err(WsError::ReadLimit);
+                }
+                self.remaining = n as i64;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Reads up to `max` buffered or fresh bytes (at least one).
     async fn read_some(&mut self, max: usize) -> Result<Vec<u8>, WsError> {
         if self.pos == self.buffer.len() {
@@ -573,87 +593,102 @@ impl WsConnection {
     /// Reads one frame header and handles control frames.
     async fn next_frame(&self, r: &mut Reader, read_length: &mut i64) -> Result<Frame, WsError> {
         let p = r.take_bytes(2).await?;
-        let fin = p[0] & 0x80 != 0;
         let frame_type = p[0] & 0x0f;
         let mask = p[1] & 0x80 != 0;
         r.remaining = i64::from(p[1] & 0x7f);
-        let mut errors: Vec<String> = Vec::new();
-        if p[0] & 0x40 != 0 {
-            errors.push("RSV1 set".into());
+        let faults = self.check_header(r, p[0], mask);
+        if !faults.is_empty() {
+            return Err(self.protocol_error(&faults.join(", ")).await);
         }
-        if p[0] & 0x20 != 0 {
-            errors.push("RSV2 set".into());
-        }
-        if p[0] & 0x10 != 0 {
-            errors.push("RSV3 set".into());
-        }
-        match frame_type {
-            OP_CLOSE | OP_PING | OP_PONG => {
-                if r.remaining > MAX_CONTROL_PAYLOAD as i64 {
-                    errors.push("len > 125 for control".into());
-                }
-                if !fin {
-                    errors.push("FIN not set on control".into());
-                }
-            }
-            OP_TEXT | OP_BINARY => {
-                if !r.final_fragment_seen {
-                    errors.push("data before FIN".into());
-                }
-                r.final_fragment_seen = fin;
-            }
-            OP_CONTINUATION => {
-                if r.final_fragment_seen {
-                    errors.push("continuation after FIN".into());
-                }
-                r.final_fragment_seen = fin;
-            }
-            other => errors.push(format!("bad opcode {other}")),
-        }
-        if mask != self.is_server {
-            errors.push("bad MASK".into());
-        }
-        if !errors.is_empty() {
-            return Err(self.protocol_error(&errors.join(", ")).await);
-        }
-        match r.remaining {
-            126 => {
-                let b = r.take_bytes(2).await?;
-                r.remaining = i64::from(u16::from_be_bytes([b[0], b[1]]));
-            }
-            127 => {
-                let b = r.take_bytes(8).await?;
-                let n = u64::from_be_bytes(b.try_into().expect("8 bytes"));
-                if n > i64::MAX as u64 {
-                    return Err(WsError::ReadLimit);
-                }
-                r.remaining = n as i64;
-            }
-            _ => {}
-        }
+        r.read_extended_length().await?;
         if mask {
             r.mask_pos = 0;
             let key = r.take_bytes(4).await?;
             r.mask_key.copy_from_slice(&key);
         }
         if matches!(frame_type, OP_CONTINUATION | OP_TEXT | OP_BINARY) {
-            *read_length = read_length.saturating_add(r.remaining);
-            let limit = self.read_limit.load(Ordering::Relaxed);
-            if limit > 0 && *read_length > limit {
-                self.send_control_frame(
-                    OP_CLOSE,
-                    &encode_close_payload(WS_CLOSE_MESSAGE_TOO_BIG, ""),
-                    Instant::now() + REPLY_WRITE_TIMEOUT,
-                )
-                .await?;
-                return Err(WsError::ReadLimit);
-            }
+            self.check_read_limit(r.remaining, read_length).await?;
             return Ok(if frame_type == OP_CONTINUATION {
                 Frame::Continuation
             } else {
                 Frame::Data(frame_type)
             });
         }
+        let payload = self.read_control_payload(r).await?;
+        match frame_type {
+            // Ping handler: best-effort pong, every error ignored.
+            OP_PING => {
+                let _ = self
+                    .send_control_frame(OP_PONG, &payload, Instant::now() + REPLY_WRITE_TIMEOUT)
+                    .await;
+            }
+            OP_CLOSE => return Err(self.answer_close(&payload).await),
+            _ => {}
+        }
+        Ok(Frame::Control)
+    }
+
+    /// Checks a frame head, from its first byte and mask bit, and returns its protocol faults. It
+    /// also records in `final_fragment_seen` whether the message so far has ended.
+    fn check_header(&self, r: &mut Reader, first: u8, mask: bool) -> Vec<String> {
+        let fin = first & 0x80 != 0;
+        let mut faults: Vec<String> = Vec::new();
+        if first & 0x40 != 0 {
+            faults.push("RSV1 set".into());
+        }
+        if first & 0x20 != 0 {
+            faults.push("RSV2 set".into());
+        }
+        if first & 0x10 != 0 {
+            faults.push("RSV3 set".into());
+        }
+        match first & 0x0f {
+            OP_CLOSE | OP_PING | OP_PONG => {
+                if r.remaining > MAX_CONTROL_PAYLOAD as i64 {
+                    faults.push("len > 125 for control".into());
+                }
+                if !fin {
+                    faults.push("FIN not set on control".into());
+                }
+            }
+            OP_TEXT | OP_BINARY => {
+                if !r.final_fragment_seen {
+                    faults.push("data before FIN".into());
+                }
+                r.final_fragment_seen = fin;
+            }
+            OP_CONTINUATION => {
+                if r.final_fragment_seen {
+                    faults.push("continuation after FIN".into());
+                }
+                r.final_fragment_seen = fin;
+            }
+            other => faults.push(format!("bad opcode {other}")),
+        }
+        if mask != self.is_server {
+            faults.push("bad MASK".into());
+        }
+        faults
+    }
+
+    /// Adds the frame to the length of the message and closes 1009 past the read limit.
+    async fn check_read_limit(&self, frame_len: i64, read_length: &mut i64) -> Result<(), WsError> {
+        *read_length = read_length.saturating_add(frame_len);
+        let limit = self.read_limit.load(Ordering::Relaxed);
+        if limit > 0 && *read_length > limit {
+            self.send_control_frame(
+                OP_CLOSE,
+                &encode_close_payload(WS_CLOSE_MESSAGE_TOO_BIG, ""),
+                Instant::now() + REPLY_WRITE_TIMEOUT,
+            )
+            .await?;
+            return Err(WsError::ReadLimit);
+        }
+        Ok(())
+    }
+
+    /// The unmasked payload of a control frame.
+    async fn read_control_payload(&self, r: &mut Reader) -> Result<Vec<u8>, WsError> {
         let mut payload = Vec::new();
         if r.remaining > 0 {
             payload = r.take_bytes(r.remaining as usize).await?;
@@ -664,42 +699,36 @@ impl WsConnection {
                 }
             }
         }
-        match frame_type {
-            // Ping handler: best-effort pong, every error ignored.
-            OP_PING => {
-                let _ = self
-                    .send_control_frame(OP_PONG, &payload, Instant::now() + REPLY_WRITE_TIMEOUT)
-                    .await;
+        Ok(payload)
+    }
+
+    /// Answers a close frame and returns the error that surfaces it: [`WsError::Close`], or a
+    /// protocol error for a bad code or text.
+    async fn answer_close(&self, payload: &[u8]) -> WsError {
+        let mut code = WS_CLOSE_NO_STATUS_RECEIVED;
+        let mut text = String::new();
+        if payload.len() >= 2 {
+            code = u16::from_be_bytes([payload[0], payload[1]]);
+            if !is_acceptable_close_code(code) {
+                return self.protocol_error(&format!("bad close code {code}")).await;
             }
-            OP_CLOSE => {
-                let mut code = WS_CLOSE_NO_STATUS_RECEIVED;
-                let mut text = String::new();
-                if payload.len() >= 2 {
-                    code = u16::from_be_bytes([payload[0], payload[1]]);
-                    if !is_acceptable_close_code(code) {
-                        return Err(self.protocol_error(&format!("bad close code {code}")).await);
-                    }
-                    match String::from_utf8(payload[2..].to_vec()) {
-                        Ok(t) => text = t,
-                        Err(_) => {
-                            return Err(self
-                                .protocol_error("invalid utf8 payload in close frame")
-                                .await);
-                        }
-                    }
+            match String::from_utf8(payload[2..].to_vec()) {
+                Ok(t) => text = t,
+                Err(_) => {
+                    return self
+                        .protocol_error("invalid utf8 payload in close frame")
+                        .await;
                 }
-                let _ = self
-                    .send_control_frame(
-                        OP_CLOSE,
-                        &encode_close_payload(code, ""),
-                        Instant::now() + REPLY_WRITE_TIMEOUT,
-                    )
-                    .await;
-                return Err(WsError::Close { code, text });
             }
-            _ => {}
         }
-        Ok(Frame::Control)
+        let _ = self
+            .send_control_frame(
+                OP_CLOSE,
+                &encode_close_payload(code, ""),
+                Instant::now() + REPLY_WRITE_TIMEOUT,
+            )
+            .await;
+        WsError::Close { code, text }
     }
 
     async fn protocol_error(&self, message: &str) -> WsError {

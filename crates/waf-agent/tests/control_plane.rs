@@ -1,5 +1,5 @@
 //! Black-box test with the real binary: an in-test fake control plane (tonic, mTLS with the
-//! control crate's fixture CA) checks what `wafio-waf-agent` sends — Hello (kind, version,
+//! control crate's fixture CA) checks what `wafio-waf-agent` sends: Hello (kind, version,
 //! the features `script_rules`, `maintenance_mode`, `edge_redirects`, `edge_compression`, `edge_static_files`, `edge_cache`, `path_upstreams`,
 //! `tls_certificates` and
 //! `no_semantic_engine`), the first heartbeat with host info and counters, the edge status of an app after its bundle, the
@@ -230,6 +230,8 @@ fn agent_command(dir: &Path, cp: &str, notify: &Path) -> Command {
         .env("WAFIO_TEST_TLS_DIR", dir.join("tls"))
         // The same for the response cache directory, which the unit makes for a real agent.
         .env("WAFIO_TEST_CACHE_DIR", cache_dir(dir))
+        // 64 GiB free of 100 GiB, whatever the disk of the test host has.
+        .env("WAFIO_TEST_CACHE_FREE", "68719476736,107374182400")
         // A library installed on this host must not give the agent an engine: name one that does not exist.
         .env("WAFIO_ENGINE_LIB", dir.join("no-engine.so"))
         .stderr(Stdio::from(

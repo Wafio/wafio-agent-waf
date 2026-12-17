@@ -711,8 +711,6 @@ pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
     if v.is_empty() { Vec::new() } else { vec![v] }
 }
 
-// ---- script results ---------------------------------------------------------------------
-
 pub const COVERAGE_FLAG_SCRIPT_TIMEOUT: &str = "script_timeout";
 pub const COVERAGE_FLAG_SCRIPT_ERROR: &str = "script_error";
 pub const COVERAGE_FLAG_REGEX_BUDGET: &str = "regex_budget";

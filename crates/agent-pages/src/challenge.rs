@@ -231,8 +231,8 @@ impl ChallengeSettings {
     /// The defaults filled after decoding the `challenge` block.
     pub fn apply_defaults(&mut self) {
         // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the
-        // default branches; make that explicit so the stage-2 puzzle check (== js_challenge) agrees
-        // with them.
+        // default branches; make that explicit so the stage-2 puzzle check (== js_challenge)
+        // agrees with them.
         if !matches!(
             self.type_.as_str(),
             CHALLENGE_TYPE_TURNSTILE
@@ -351,29 +351,12 @@ pub fn finalize_challenge_settings(c: &mut ChallengeSettings) {
         .collect();
 }
 
-// shortcut: RE2 syntax rules bytetext::pattern does not enforce yet (a repeat count
-// above 1000, nested counted repeats whose product exceeds 1000, stacked
-// repetition operators); drop once bytetext rejects these patterns itself.
+// shortcut: RE2 rules bytetext::pattern does not enforce yet (a repeat count above 1000, nested counted repeats
+// whose product exceeds 1000, stacked repetition operators); drop once bytetext rejects these patterns itself.
 fn regex_repeats_within_limit(expr: &str) -> bool {
     let p: Vec<char> = expr.chars().collect();
-    let skip_escape = |i: usize| -> usize {
-        match p.get(i + 1) {
-            Some('x' | 'p' | 'P') if p.get(i + 2) == Some(&'{') => (i..p.len())
-                .find(|&k| p[k] == '}')
-                .map_or(p.len(), |k| k + 1),
-            Some('Q') => (i + 2..p.len())
-                .find(|&k| p[k] == '\\' && p.get(k + 1) == Some(&'E'))
-                .map_or(p.len(), |k| k + 2),
-            Some(_) => i + 2,
-            None => i + 1,
-        }
-    };
-    let atom = |s: &mut Vec<(u64, u64)>| {
-        let f = s.last_mut().expect("root frame");
-        *f = (f.0.max(f.1), 1);
-    };
-    // Per open group: the largest repeat product of its finished items and of its last
-    // item (0 = none).
+    // Per open group: the largest repeat product of its finished items and of its last item
+    // (0 = none).
     let mut stack: Vec<(u64, u64)> = vec![(1, 0)];
     let mut rep = false; // the previous token was a repetition operator
     let mut i = 0;
@@ -381,52 +364,20 @@ fn regex_repeats_within_limit(expr: &str) -> bool {
         let was_rep = std::mem::replace(&mut rep, false);
         match p[i] {
             '\\' => {
-                atom(&mut stack);
-                i = skip_escape(i);
+                regex_atom(&mut stack);
+                i = regex_skip_escape(&p, i);
             }
             '[' => {
-                atom(&mut stack);
-                let mut j = i + 1;
-                if p.get(j) == Some(&'^') {
-                    j += 1;
-                }
-                let mut first = true; // a leading ']' is a literal
-                while j < p.len() && (p[j] != ']' || first) {
-                    first = false;
-                    let named = if p[j] == '[' && p.get(j + 1) == Some(&':') {
-                        (j + 2..p.len()).find(|&k| p[k] == ':' && p.get(k + 1) == Some(&']'))
-                    } else {
-                        None
-                    };
-                    j = match named {
-                        Some(k) => k + 2,
-                        None if p[j] == '\\' => skip_escape(j),
-                        None => j + 1,
-                    };
-                }
-                i = j + 1;
+                regex_atom(&mut stack);
+                i = regex_skip_class(&p, i);
             }
             '(' => {
-                if p.get(i + 1) == Some(&'?') {
-                    let named = matches!(p.get(i + 2), Some('P' | '<'));
-                    let j = (i + 2..p.len())
-                        .find(|&k| {
-                            if named {
-                                p[k] == '>'
-                            } else {
-                                p[k] == ':' || p[k] == ')'
-                            }
-                        })
-                        .unwrap_or(p.len());
-                    i = j + 1;
-                    if !named && p.get(j) != Some(&':') {
-                        continue; // (?flags) opens no group
-                    }
-                } else {
-                    i += 1;
+                let (next, opens_group) = regex_group_open(&p, i);
+                i = next;
+                if opens_group {
+                    regex_atom(&mut stack);
+                    stack.push((1, 0));
                 }
-                atom(&mut stack);
-                stack.push((1, 0));
             }
             ')' => {
                 if stack.len() > 1 {
@@ -449,16 +400,9 @@ fn regex_repeats_within_limit(expr: &str) -> bool {
             }
             '{' => match parse_regex_repeat_count(&p[i..]) {
                 Some((min, max, n)) => {
-                    let m = max.unwrap_or(min); // the max, or the min when unbounded
-                    if was_rep || min > 1000 || m > 1000 || (max.is_some() && min > m) {
+                    if !regex_apply_counted_repeat(&mut stack, was_rep, min, max) {
                         return false;
                     }
-                    let f = stack.last_mut().expect("root frame");
-                    let g = if m == 0 { 1 } else { m * f.1.max(1) };
-                    if (min >= 2 || (max.is_some() && m >= 2)) && g > 1000 {
-                        return false;
-                    }
-                    f.1 = g;
                     i += n;
                     if p.get(i) == Some(&'?') {
                         i += 1;
@@ -466,16 +410,98 @@ fn regex_repeats_within_limit(expr: &str) -> bool {
                     rep = true;
                 }
                 None => {
-                    atom(&mut stack); // not a repeat: literal '{'
+                    regex_atom(&mut stack); // not a repeat: literal '{'
                     i += 1;
                 }
             },
             _ => {
-                atom(&mut stack);
+                regex_atom(&mut stack);
                 i += 1;
             }
         }
     }
+    true
+}
+
+/// Closes the last item of the open group: its repeat product starts again at 1.
+fn regex_atom(stack: &mut [(u64, u64)]) {
+    let f = stack.last_mut().expect("root frame");
+    *f = (f.0.max(f.1), 1);
+}
+
+/// The index after the escape that starts at `p[i]`.
+fn regex_skip_escape(p: &[char], i: usize) -> usize {
+    match p.get(i + 1) {
+        Some('x' | 'p' | 'P') if p.get(i + 2) == Some(&'{') => (i..p.len())
+            .find(|&k| p[k] == '}')
+            .map_or(p.len(), |k| k + 1),
+        Some('Q') => (i + 2..p.len())
+            .find(|&k| p[k] == '\\' && p.get(k + 1) == Some(&'E'))
+            .map_or(p.len(), |k| k + 2),
+        Some(_) => i + 2,
+        None => i + 1,
+    }
+}
+
+/// The index after the bracket class that starts at `p[i]`.
+fn regex_skip_class(p: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    if p.get(j) == Some(&'^') {
+        j += 1;
+    }
+    let mut first = true; // a leading ']' is a literal
+    while j < p.len() && (p[j] != ']' || first) {
+        first = false;
+        let named = if p[j] == '[' && p.get(j + 1) == Some(&':') {
+            (j + 2..p.len()).find(|&k| p[k] == ':' && p.get(k + 1) == Some(&']'))
+        } else {
+            None
+        };
+        j = match named {
+            Some(k) => k + 2,
+            None if p[j] == '\\' => regex_skip_escape(p, j),
+            None => j + 1,
+        };
+    }
+    j + 1
+}
+
+/// The index after the group opener at `p[i]` and whether it opens a group: `(?flags)` opens none.
+fn regex_group_open(p: &[char], i: usize) -> (usize, bool) {
+    if p.get(i + 1) != Some(&'?') {
+        return (i + 1, true);
+    }
+    let named = matches!(p.get(i + 2), Some('P' | '<'));
+    let j = (i + 2..p.len())
+        .find(|&k| {
+            if named {
+                p[k] == '>'
+            } else {
+                p[k] == ':' || p[k] == ')'
+            }
+        })
+        .unwrap_or(p.len());
+    (j + 1, named || p.get(j) == Some(&':'))
+}
+
+/// Applies `{min,max}` to the last item of the open group; false when the count or the product
+/// of nested counts is past the limit.
+fn regex_apply_counted_repeat(
+    stack: &mut [(u64, u64)],
+    was_rep: bool,
+    min: u64,
+    max: Option<u64>,
+) -> bool {
+    let m = max.unwrap_or(min); // the max, or the min when unbounded
+    if was_rep || min > 1000 || m > 1000 || (max.is_some() && min > m) {
+        return false;
+    }
+    let f = stack.last_mut().expect("root frame");
+    let g = if m == 0 { 1 } else { m * f.1.max(1) };
+    if (min >= 2 || (max.is_some() && m >= 2)) && g > 1000 {
+        return false;
+    }
+    f.1 = g;
     true
 }
 
@@ -2060,5 +2086,90 @@ mod tests {
         ] {
             assert_eq!(cfg(&[pat]).good_bot_matchers.len(), ok as usize, "{pat}");
         }
+    }
+    #[test]
+    fn regex_repeat_limit_scanner_table() {
+        for (expr, ok) in [
+            ("a{2,1}", false),
+            ("a{1000}", true),
+            ("a{1001}", false),
+            ("a{1000,}", true),
+            ("a{1001,}", false),
+            ("a{2,1000}", true),
+            ("a{2,1001}", false),
+            ("a{0}", true),
+            ("a{0,0}", true),
+            ("(a{500}){3}", false),
+            ("(a{500}){1}", true),
+            ("(a{500}){2}", true),
+            ("(a{501}){2}", false),
+            ("a|b{2000}", false),
+            ("a{600}|(b{600})", true),
+            ("(?i)a{1001}", false),
+            ("(?i:a{2000})", false),
+            ("(?i)(a{600}){2}", false),
+            ("(?P<name>a{1001})", false),
+            ("(?<name>a{999})", true),
+            ("(?i)", true),
+            ("(?i)a{3}", true),
+            ("[a{1001}]", true),
+            ("[^a{1001}]", true),
+            ("[]a]{1001}", false),
+            ("[]a{1001}]", true),
+            ("[[:alpha:]]{1001}", false),
+            ("[[:alpha:]{1001}]", true),
+            ("[a\\]{1001}", true),
+            ("\\x{FFFF}{1001}", false),
+            ("\\p{L}{2}", true),
+            ("\\P{L}{1001}", false),
+            ("\\Q{5000}\\E{1001}", false),
+            ("\\Q{5000}", true),
+            ("\\{1001}", true),
+            ("\\", true),
+            ("[", true),
+            ("(", true),
+            (")", true),
+            ("a{,5}", true),
+            ("a{5", true),
+            ("a{01}", true),
+            ("a{1,2,3}", true),
+            ("a{x}", true),
+            ("a+*", false),
+            ("a*+", false),
+            ("a+?", true),
+            ("a+??", false),
+            ("a{2}*", false),
+            ("a{2}?", true),
+            ("a{0}{5}", false),
+            ("(a{2}){2}{3}", false),
+            ("x{1000}{", true),
+            ("(((a{10}){10}){10})", true),
+            ("(((a{10}){10}){11})", false),
+            ("((a{10}){10}){10}{0}", false),
+            ("(a{10}b){10}c{10}", true),
+            ("", true),
+        ] {
+            assert_eq!(regex_repeats_within_limit(expr), ok, "{expr}");
+        }
+        assert_eq!(
+            parse_regex_repeat_count(&"{3,7}".chars().collect::<Vec<_>>()),
+            Some((3, Some(7), 5))
+        );
+        assert_eq!(
+            parse_regex_repeat_count(&"{3,}x".chars().collect::<Vec<_>>()),
+            Some((3, None, 4))
+        );
+        assert_eq!(
+            parse_regex_repeat_count(&"{0}".chars().collect::<Vec<_>>()),
+            Some((0, Some(0), 3))
+        );
+        assert_eq!(
+            parse_regex_repeat_count(&"{03}".chars().collect::<Vec<_>>()),
+            None
+        );
+        assert_eq!(
+            parse_regex_repeat_count(&"{3".chars().collect::<Vec<_>>()),
+            None
+        );
     }
 }

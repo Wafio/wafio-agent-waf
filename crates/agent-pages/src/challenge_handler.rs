@@ -397,10 +397,8 @@ pub fn challenge_if_required(
     {
         return None;
     }
-    // A challenge asked for by a rule or by IP reputation still lets a valid cookie pass: it is
-    // signed, scoped to the app and bound to the visitor's networks, so a client that solved the
-    // challenge is not sent back to it on every request. Simulation mode ignores the cookie so the
-    // page always shows.
+    // A challenge asked for by a rule or by IP reputation still lets a valid cookie pass (signed, scoped to the
+    // app, bound to the visitor's networks). Simulation mode ignores the cookie so the page always shows.
     if !cfg.simulation && carries_valid_cookie(req, cfg, client_ip, now) {
         return None;
     }
@@ -588,7 +586,7 @@ pub fn process_verify_request(
 
     // Adaptive 2-stage challenge: ct=adaptive in the POST body marks the stage-2 puzzle, honoured
     // only for adaptive and js_challenge (which escalates bots to it); it must not let a
-    // turnstile/hcaptcha/click_puzzle site be passed with another type's proof.
+    // turnstile/hcaptcha/click_puzzle site pass on another type's proof.
     if cfg.type_ == CHALLENGE_TYPE_ADAPTIVE
         || (cfg.type_ == CHALLENGE_TYPE_JS && get(b"ct") == b"adaptive")
     {
@@ -662,10 +660,8 @@ pub fn process_verify_request(
             if verified && !consume_pow_token(token, now) {
                 verified = false;
             }
-            // Automated bot / tampering detected: escalate to the click puzzle even for plain
-            // js_challenge. The puzzle carries the adaptive stage-2 marker so its answer is
-            // validated by `check_click_puzzle_token`; without it the verify handler would
-            // parse the puzzle token as a PoW token, which always fails, looping the user.
+            // Automated bot or tampering: escalate to the click puzzle even for plain js_challenge. It carries the
+            // adaptive stage-2 marker; without it verify would parse the puzzle token as a PoW token and loop the user.
             if verified && is_bot {
                 respond_stage2_puzzle(&mut resp, req, cfg, &redirect_to, now);
                 return resp;
