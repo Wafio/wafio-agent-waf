@@ -596,7 +596,7 @@ impl WsConnection {
         let frame_type = p[0] & 0x0f;
         let mask = p[1] & 0x80 != 0;
         r.remaining = i64::from(p[1] & 0x7f);
-        let faults = self.header_faults(r, p[0], mask);
+        let faults = self.check_header(r, p[0], mask);
         if !faults.is_empty() {
             return Err(self.protocol_error(&faults.join(", ")).await);
         }
@@ -628,9 +628,9 @@ impl WsConnection {
         Ok(Frame::Control)
     }
 
-    /// The protocol faults of a frame head, from its first byte and mask bit; also tracks whether
-    /// the message so far has ended.
-    fn header_faults(&self, r: &mut Reader, first: u8, mask: bool) -> Vec<String> {
+    /// Checks a frame head, from its first byte and mask bit, and returns its protocol faults. It
+    /// also records in `final_fragment_seen` whether the message so far has ended.
+    fn check_header(&self, r: &mut Reader, first: u8, mask: bool) -> Vec<String> {
         let fin = first & 0x80 != 0;
         let mut faults: Vec<String> = Vec::new();
         if first & 0x40 != 0 {
