@@ -38,12 +38,25 @@ fn default_path() -> PathBuf {
     PathBuf::from(CACHE_DIR)
 }
 
+/// `WAFIO_TEST_CACHE_FREE=<free bytes>,<file system bytes>`, read in place of the file system, so
+/// a test does not depend on how full the disk of the host is.
+#[cfg(feature = "test-response-cache")]
+fn test_free_space() -> Option<(u64, u64)> {
+    let pair = std::env::var("WAFIO_TEST_CACHE_FREE").ok()?;
+    let (free, size) = pair.split_once(',')?;
+    Some((free.parse().ok()?, size.parse().ok()?))
+}
+
 /// Opens the cache directory, as the user the agent runs as. A directory that cannot be used is
 /// logged with the reason and leaves the cache off.
 pub fn open() -> CacheSetup {
     let path = default_path();
     match CacheHost::open(&path, nix::unistd::geteuid().as_raw()) {
-        Ok(host) => CacheSetup::Ready(host),
+        Ok(host) => {
+            #[cfg(feature = "test-response-cache")]
+            host.pretend_free_space(test_free_space());
+            CacheSetup::Ready(host)
+        }
         Err(refusal) => {
             tracing::warn!("[cache] the response cache stays off: {}", refusal.detail);
             CacheSetup::Unusable(refusal)
