@@ -3,6 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -33,7 +34,7 @@ fn read(name: &str) -> Vec<u8> {
 /// bundle cache with an fsync after it acks a bundle, off the stream. A test that reads the cache
 /// waits for the write, and on tmpfs the fsync returns at once, so the waits measure the link and
 /// not the host's disk. The cache's own disk handling is tested in the crate's bundle cache tests.
-fn tmpdir(tag: &str) -> PathBuf {
+fn tmpdir(tag: &str) -> StateDir {
     let n = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -46,14 +47,30 @@ fn tmpdir(tag: &str) -> PathBuf {
     };
     let d = base.join(format!("wafio-link-{tag}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    StateDir(d)
 }
 
-/// Removes the state directory of a test whose link is done. The cache write of an applied bundle
-/// runs after its ack, so it is finished first: a write still running would put files back.
-async fn clean_up(link: &ControlLink, state: PathBuf) {
+/// A state directory that is removed when it is dropped, also when the test panics.
+struct StateDir(PathBuf);
+
+impl Deref for StateDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ends a test whose link is done. The cache write of an applied bundle runs after its ack, so it
+/// is finished before the state directory goes: a write still running would put files back.
+async fn clean_up(link: &ControlLink, _state: StateDir) {
     link.finish_cache_write().await;
-    std::fs::remove_dir_all(state).unwrap();
 }
 
 /// The cache once it holds `generation`: the link acks a bundle before it writes the cache.
@@ -755,7 +772,6 @@ async fn initial_handshake_outcomes() {
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "append CA: invalid PEM");
-    std::fs::remove_dir_all(state).unwrap();
 }
 
 // With the control plane down the cached bundle is applied before connecting and
@@ -826,7 +842,6 @@ async fn starts_from_cached_bundle() {
     );
     assert!(!l.is_cached_bundle_usable());
     assert_eq!(l.install_cached_bundle(), CacheStart::NotApplied);
-    std::fs::remove_dir_all(state).unwrap();
 }
 
 /// Conformance scenario `grpc-bundle-refused`: the ack of a bundle that does not decode carries
@@ -1587,5 +1602,4 @@ fn a_bundle_that_finishes_applying_after_the_stream_is_cut_is_cached_once_the_ru
         1,
         "the bundle that finished applying during the drop is on the disk"
     );
-    std::fs::remove_dir_all(state).unwrap();
 }
