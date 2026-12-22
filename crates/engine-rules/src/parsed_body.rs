@@ -86,7 +86,7 @@ fn read_json_body(raw: &[u8], p: &mut ParsedBody) {
     if names_fit(&v, "json".len(), &mut left) {
         flatten_json_into("json", &v, &mut p.json_flat);
     } else {
-        // The control plane's dry run reports the same text.
+        // Only the flat names are left out: `json` conditions still read the tree.
         p.parse_error = "json body exceeds maxJSONFlatNameBytes".into();
     }
     p.json = Some(v);
