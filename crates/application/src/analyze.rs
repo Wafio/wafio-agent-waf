@@ -499,12 +499,16 @@ fn rule_context_for_request(
 ) -> RequestRuleContext {
     // A later equal-fold name overwrites an earlier one.
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+    // Searching `headers` for each name would take the square of the number of header lines.
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
     for (k, vs) in &req.headers {
         if let Some(v) = vs.first() {
-            let k = to_lowercase(k);
-            match headers.iter_mut().find(|(n, _)| *n == k) {
-                Some(e) => e.1 = v.clone(),
-                None => headers.push((k, v.clone())),
+            match at.entry(to_lowercase(k)) {
+                Entry::Occupied(e) => headers[*e.get()].1 = v.clone(),
+                Entry::Vacant(e) => {
+                    headers.push((e.key().clone(), v.clone()));
+                    e.insert(headers.len() - 1);
+                }
             }
         }
     }

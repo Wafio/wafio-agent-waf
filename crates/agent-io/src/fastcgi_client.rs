@@ -23,6 +23,7 @@
 //! the whole body, so a second copy could run a POST twice. Request headers are `(name, value)` lines,
 //! grouped by exact name in first-appearance order.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -857,11 +858,13 @@ pub fn cgi_header_param(name: &[u8]) -> Vec<u8> {
 
 fn group_headers(lines: &HeaderLines) -> Vec<(&[u8], Vec<&[u8]>)> {
     let mut out: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
+    let mut at: HashMap<&[u8], usize> = HashMap::new();
     for (k, v) in lines {
-        match out.iter_mut().find(|(ok, _)| *ok == k.as_slice()) {
-            Some((_, vs)) => vs.push(v),
-            None => out.push((k, vec![v])),
-        }
+        let i = *at.entry(k.as_slice()).or_insert_with(|| {
+            out.push((k, Vec::new()));
+            out.len() - 1
+        });
+        out[i].1.push(v);
     }
     out
 }
