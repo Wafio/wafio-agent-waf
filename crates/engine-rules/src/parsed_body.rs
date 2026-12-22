@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use crate::custom_rules::collect_json_scalars;
 use crate::custom_rules_v2::{DynamicJson, FormValue, ParsedBody};
 use crate::field_names::unescape_form_leniently;
 use crate::json_decode::{self, Value};
@@ -12,6 +13,8 @@ pub const BODY_PARSE_LIMIT_BYTES: usize = 64 * 1024;
 pub const MULTIPART_PART_LIMIT: usize = 64;
 pub const PART_VALUE_LIMIT_BYTES: usize = 64 * 1024;
 pub const FILE_PREVIEW_LIMIT_BYTES: usize = 4 * 1024;
+// Each flattened JSON name repeats its whole prefix, so deep nesting needs far more than the body.
+const JSON_FLAT_NAMES_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Multipart hook: multipart parsing needs a media-type parser and a multipart reader, which this
 /// crate does not have. The pipeline crate installs it (it must fill multipart, multipart_parts,
@@ -79,8 +82,33 @@ fn read_json_body(raw: &[u8], p: &mut ParsedBody) {
         return;
     };
     let v = to_dynamic_json(&v);
-    flatten_json_into("json", &v, &mut p.json_flat);
+    let mut left = JSON_FLAT_NAMES_LIMIT_BYTES;
+    if names_fit(&v, "json".len(), &mut left) {
+        flatten_json_into("json", &v, &mut p.json_flat);
+    } else {
+        // The control plane's dry run reports the same text.
+        p.parse_error = "json body exceeds maxJSONFlatNameBytes".into();
+    }
     p.json = Some(v);
+}
+
+/// Takes the length of every name `flatten_json_into` would build for `v` and below from `left`,
+/// without building one; false once `left` runs out.
+fn names_fit(v: &DynamicJson, name_len: usize, left: &mut usize) -> bool {
+    let Some(rest) = left.checked_sub(name_len) else {
+        return false;
+    };
+    *left = rest;
+    match v {
+        DynamicJson::Object(m) => m
+            .iter()
+            .all(|(k, c)| names_fit(c, name_len + 1 + k.len(), left)),
+        DynamicJson::Array(a) => a.iter().enumerate().all(|(i, c)| {
+            let digits = i.checked_ilog10().unwrap_or(0) as usize + 1;
+            names_fit(c, name_len + 1 + digits, left)
+        }),
+        _ => true,
+    }
 }
 
 fn flatten_json_into(prefix: &str, v: &DynamicJson, out: &mut BTreeMap<String, String>) {
@@ -206,6 +234,12 @@ pub fn resolve_pointer_nodes<'a>(
 pub fn json_pointer_value(p: Option<&ParsedBody>, pointer: &str, body_scope: &str) -> Vec<u8> {
     let Some(p) = p else { return Vec::new() };
     if pointer.is_empty() {
+        // A body past the name limit has no flat map, and its values still have to reach the rules.
+        if let Some(root) = p.json.as_ref().filter(|_| p.json_flat.is_empty()) {
+            let mut values = Vec::new();
+            collect_json_scalars(&mut values, root);
+            return values.join(&b"\n"[..]);
+        }
         return join_values_in_key_order(&p.json_flat, false).into_bytes();
     }
     let nodes = resolve_pointer_nodes(p.json.as_ref(), pointer);
@@ -258,4 +292,34 @@ pub fn join_values_in_key_order(m: &BTreeMap<String, String>, skip_empty: bool) 
         .cloned()
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_limit_counts_every_name() {
+        let twelve = DynamicJson::Array(vec![DynamicJson::Null; 12]);
+        let v = DynamicJson::Object(BTreeMap::from([("aa".to_string(), twelve)]));
+        // "json", "json.aa", ten names of one index digit and two of two.
+        let need = 4 + 7 + 10 * 9 + 2 * 10;
+        let mut left = need;
+        assert!(names_fit(&v, 4, &mut left));
+        assert_eq!(left, 0);
+        assert!(!names_fit(&v, 4, &mut { need - 1 }));
+    }
+
+    #[test]
+    fn a_body_past_the_name_limit_keeps_its_tree_and_values() {
+        let key = "k".repeat(1000);
+        let body = format!(r#"{{"{key}":["needle",{}0]}}"#, "0,".repeat(5000));
+        let p = parse_body_for_rules(b"application/json", body.as_bytes());
+        assert_eq!(p.parse_error, "json body exceeds maxJSONFlatNameBytes");
+        assert!(p.json_flat.is_empty());
+        let all = json_pointer_value(Some(&p), "", "");
+        assert!(all.starts_with(b"needle\n0\n"), "{} bytes", all.len());
+        let first = json_pointer_value(Some(&p), &format!("/{key}/0"), "");
+        assert_eq!(first, b"needle");
+    }
 }
