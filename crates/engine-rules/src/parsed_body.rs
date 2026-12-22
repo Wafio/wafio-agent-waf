@@ -125,7 +125,13 @@ fn flatten_json_into(prefix: &str, v: &DynamicJson, out: &mut BTreeMap<String, S
         }
         _ => {
             if let Some(s) = scalar_text(v) {
-                out.insert(prefix.to_string(), s);
+                // A key may hold dots, so two paths can share a name; rules must see both values.
+                out.entry(prefix.to_string())
+                    .and_modify(|all| {
+                        all.push('\n');
+                        all.push_str(&s);
+                    })
+                    .or_insert(s);
             }
         }
     }
@@ -297,6 +303,9 @@ pub fn join_values_in_key_order(m: &BTreeMap<String, String>, skip_empty: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::custom_rules::{
+        RequestRuleContext, RuleCondition, evaluate_condition, read_field_value,
+    };
 
     #[test]
     fn the_name_limit_counts_every_name() {
@@ -308,6 +317,38 @@ mod tests {
         assert!(names_fit(&v, 4, &mut left));
         assert_eq!(left, 0);
         assert!(!names_fit(&v, 4, &mut { need - 1 }));
+    }
+
+    #[test]
+    fn paths_that_share_a_name_keep_every_value() {
+        let contains = RuleCondition {
+            field: "json".into(),
+            operator: "contains".into(),
+            value: "attack".into(),
+            ..Default::default()
+        };
+        // The join follows the tree, so the order of keys in the document does not matter.
+        for (body, want) in [
+            (r#"{"a":{"b":"attack"},"a.b":"x"}"#, "attack\nx"),
+            (r#"{"a.b":"x","a":{"b":"attack"}}"#, "attack\nx"),
+            (r#"{"a":{"b":"x"},"a.b":"attack"}"#, "x\nattack"),
+            (r#"{"a.b":"attack","a":{"b":"x"}}"#, "x\nattack"),
+            (r#"{"a":["attack"],"a.0":"x"}"#, "attack\nx"),
+            (r#"[{"a.b":"x","a":{"b":"attack"}}]"#, "attack\nx"),
+            (r#"{"a.":"x","a":{"":"attack"}}"#, "attack\nx"),
+            (r#"{"":{"":"attack"},".":"x"}"#, "attack\nx"),
+        ] {
+            let ctx = RequestRuleContext {
+                parsed: Some(parse_body_for_rules(b"application/json", body.as_bytes())),
+                ..Default::default()
+            };
+            assert!(evaluate_condition(&contains, &ctx), "{body}");
+            assert_eq!(
+                read_field_value("json", "", &ctx),
+                want.as_bytes(),
+                "{body}"
+            );
+        }
     }
 
     #[test]
