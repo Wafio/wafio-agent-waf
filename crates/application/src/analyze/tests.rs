@@ -151,6 +151,7 @@ fn rule_context_headers_keep_one_entry_a_name() {
         "GET",
         "/",
         &[
+            ("A", &["0"]),
             ("X-A", &["1", "2"]),
             ("Y", &[""]),
             ("x-a", &["3", "4"]),
@@ -161,6 +162,7 @@ fn rule_context_headers_keep_one_entry_a_name() {
     assert_eq!(
         ctx.headers,
         vec![
+            (b"a".to_vec(), b"0".to_vec()),
             (b"x-a".to_vec(), b"3".to_vec()),
             (b"y".to_vec(), Vec::new())
         ]
