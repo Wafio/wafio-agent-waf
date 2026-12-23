@@ -7,6 +7,7 @@
 //! upstream closing) or one longer than [`whole_limit`]: that one is a [`Streamed`] answer,
 //! relayed piece by piece as it arrives.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -75,7 +76,24 @@ impl UpstreamHeaders {
 
     pub fn del(&mut self, k: &[u8]) {
         let k = title_case_header_key(k);
-        match k.as_slice() {
+        self.clear_special(&k);
+        Self::del_all(&mut self.header_lines, &k);
+    }
+
+    /// `del` for each of `names` in turn.
+    fn del_each(&mut self, names: &[impl AsRef<[u8]>]) {
+        let names: Vec<Vec<u8>> = names
+            .iter()
+            .map(|k| title_case_header_key(k.as_ref()))
+            .collect();
+        for k in &names {
+            self.clear_special(k);
+        }
+        crate::request::remove_lines_named_in_turn(&mut self.header_lines, &names);
+    }
+
+    fn clear_special(&mut self, k: &[u8]) {
+        match k {
             b"Host" => self.host_header_value.clear(),
             b"Content-Type" => self.content_type.clear(),
             b"User-Agent" => self.user_agent.clear(),
@@ -84,7 +102,6 @@ impl UpstreamHeaders {
             b"Trailer" => self.trailer.clear(),
             _ => {}
         }
-        Self::del_all(&mut self.header_lines, &k);
     }
 
     /// Sets a header: specials are replaced, else the first line of that name.
@@ -147,9 +164,10 @@ impl UpstreamHeaders {
         if let Some(n) = content_length {
             r.append_header("Content-Length", n)?;
         }
+        // Exclude the lines `Trailer` names (they follow the body in a chunked request).
+        let trailer: HashSet<&[u8]> = self.trailer.iter().map(Vec::as_slice).collect();
         for (k, v) in &self.header_lines {
-            // Exclude the lines `Trailer` names (they follow the body in a chunked request).
-            if self.trailer.iter().any(|t| t == k) {
+            if trailer.contains(k.as_slice()) {
                 continue;
             }
             // shortcut: a name or value http refuses is dropped.
@@ -193,9 +211,12 @@ pub(crate) fn upstream_request(
     let mut u = UpstreamHeaders::copy_of(req);
     // RFC 7230 §6.1: the names the first Connection value lists (`peek`: `close` when the close
     // flag is set), then Connection and Upgrade.
-    for name in req.peek("Connection").split(|&c| c == b',') {
-        u.del(trim_whitespace(name));
-    }
+    let listed: Vec<&[u8]> = req
+        .peek("Connection")
+        .split(|&c| c == b',')
+        .map(trim_whitespace)
+        .collect();
+    u.del_each(&listed);
     u.del(b"Connection");
     u.del(b"Upgrade");
     if let Some(ct) = forward_ct {
@@ -219,9 +240,7 @@ pub(crate) fn upstream_request(
         .filter(|n| is_client_address_header(n) || n.eq_ignore_ascii_case(b"Proxy"))
         .cloned()
         .collect();
-    for name in drop {
-        u.del(&name);
-    }
+    u.del_each(&drop);
     for (name, value) in [
         (&b"X-Real-Ip"[..], remote.as_bytes().to_vec()),
         (&b"X-Forwarded-For"[..], forwarded_for),
@@ -240,9 +259,7 @@ pub(crate) fn upstream_request(
             .filter(|n| crate::cache::unkeyed_input(n))
             .cloned()
             .collect();
-        for name in names {
-            u.del(&name);
-        }
+        u.del_each(&names);
     }
     if cache_on {
         // Every spelling: a backend that folds `_` into `-` reads `X_Forwarded_Host` as the header.
@@ -253,9 +270,7 @@ pub(crate) fn upstream_request(
             .filter(|n| crate::cache::forwarded_host_or_proto(n))
             .cloned()
             .collect();
-        for name in names {
-            u.del(&name);
-        }
+        u.del_each(&names);
     }
     u.set(b"X-Forwarded-Host", &req.host);
     // A trusted proxy's scheme goes on in its own words; any other peer's is the scheme the key reads, so
@@ -270,9 +285,7 @@ pub(crate) fn upstream_request(
         .filter(|n| crate::cache::forwarded_proto(n))
         .cloned()
         .collect();
-    for name in names {
-        u.del(&name);
-    }
+    u.del_each(&names);
     u.set(b"X-Forwarded-Proto", &scheme);
     for name in &route.proxy_config.request_headers.remove {
         u.del(name.as_bytes());
@@ -721,6 +734,31 @@ mod tests {
         assert_eq!(u.content_length, Some(b"7".to_vec()));
         u.del(b"Content-Length");
         assert_eq!(u.content_length, None);
+    }
+
+    #[test]
+    fn deleting_names_in_turn_leaves_what_one_delete_after_another_leaves() {
+        // A small generator: lines and names over a few letters, so names repeat and swap often.
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..2000 {
+            let kinds = 1 + next(12);
+            let h: Vec<(Vec<u8>, Vec<u8>)> = (0..next(30))
+                .map(|i| (vec![b'a' + next(kinds) as u8], i.to_string().into_bytes()))
+                .collect();
+            let names: Vec<Vec<u8>> = (0..next(30))
+                .map(|_| vec![b'a' + next(kinds + 2) as u8])
+                .collect();
+            let (mut got, mut want) = (h.clone(), h.clone());
+            crate::request::remove_lines_named_in_turn(&mut got, &names);
+            for name in &names {
+                UpstreamHeaders::del_all(&mut want, name);
+            }
+            assert_eq!(got, want, "{h:?} {names:?}");
+        }
     }
 
     #[test]

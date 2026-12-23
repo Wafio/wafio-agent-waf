@@ -272,6 +272,21 @@ pub fn run_detection<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 mod tests {
     use super::*;
 
+    /// The JSON reader accepts 10,000 levels, and reading, copying and dropping the tree recurse.
+    #[test]
+    fn a_detection_thread_holds_the_deepest_json_body() {
+        for (open, close) in [("[", "]"), (r#"{"":"#, "}")] {
+            let body = open.repeat(10_000) + "1" + &close.repeat(10_000);
+            run_detection(|| {
+                let p =
+                    wafio_engine_rules::parse_body_for_rules(b"application/json", body.as_bytes());
+                let values = wafio_engine_rules::json_pointer_value(Some(&p), "", "");
+                assert_eq!(values, b"1");
+                drop(p.clone());
+            });
+        }
+    }
+
     #[test]
     fn default_parallelism_follows_cgroup_rules() {
         // No limit: the CPUs. A limit rounds up and never goes under 2; it only lowers.

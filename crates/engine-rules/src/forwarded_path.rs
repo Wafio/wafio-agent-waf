@@ -479,32 +479,26 @@ pub fn resolve_dot_segments(src: &[u8]) -> Vec<u8> {
     if !b.contains(&b'.') {
         return b;
     }
-    // remove /./ parts
-    while let Some(n) = find(&b, b"/./") {
-        b.drain(n..n + 2);
-    }
-    // remove /foo/../ parts
-    while let Some(n) = find(&b, b"/../") {
-        let nn = b[..n].iter().rposition(|&c| c == b'/').unwrap_or(0);
-        b.drain(nn..n + 3);
-    }
-    // remove trailing /foo/..
-    if let Some(n) = rindex(&b, b"/..")
-        && n + 3 == b.len()
-    {
-        match b[..n].iter().rposition(|&c| c == b'/') {
-            None => return b"/".to_vec(),
-            Some(nn) => b.truncate(nn + 1),
+    // One pass, as removing segments in place moves the rest of the path once per segment.
+    // `.` and `..` go, `..` takes the segment before it, and a path ending in either ends with `/`.
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut segments = b[1..].split(|&c| c == b'/').peekable();
+    while let Some(segment) = segments.next() {
+        match segment {
+            b".." => {
+                kept.pop();
+            }
+            b"." => {}
+            _ => {
+                kept.push(segment);
+                continue;
+            }
+        }
+        if segments.peek().is_none() {
+            kept.push(b"");
         }
     }
-    if b.ends_with(b"/.") {
-        b.pop();
-    }
-    b
-}
-
-fn rindex(h: &[u8], n: &[u8]) -> Option<usize> {
-    memchr::memmem::rfind(h, n)
+    [&b"/"[..], &kept.join(&b'/')].concat()
 }
 
 fn decode_query_arg_keep_plus(dst: &mut Vec<u8>, src: &[u8]) {
