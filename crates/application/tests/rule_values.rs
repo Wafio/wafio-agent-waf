@@ -566,3 +566,29 @@ fn blank_values_and_members_sent_twice_are_not_news() {
     let other = r#"{"role":"admin","role":"user"}"#;
     assert!(blocks("json:/role", "not_in", "user,guest", other));
 }
+
+#[test]
+fn transforms_of_a_long_body_have_a_budget() {
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::apply_known_transforms);
+    let body = format!(r#"{{"text":"{}drop"}}"#, "a ".repeat(500_000));
+    let req = request("", &[], &body);
+    let rules = |n: usize| {
+        let mut slow = condition("json:/text", "contains", "absent");
+        slow.transforms = vec!["lowercase".into(); 16];
+        let mut rules: Vec<_> = (0..n)
+            .map(|_| rule("s", "block", std::slice::from_ref(&slow)))
+            .collect();
+        let mut found = condition("json:/text", "ends_with", "drop");
+        found.transforms = vec!["lowercase".into()];
+        rules.push(rule("r", "block", &[found]));
+        decide(rules, &req)
+    };
+    let v = rules(8);
+    assert_eq!((v.action.as_str(), v.coverage.as_str()), ("block", ""));
+    // Past the budget a rule that restricts reads nothing of the body, and the decision says so.
+    let v = rules(20);
+    assert_eq!(
+        (v.action.as_str(), v.coverage.as_str()),
+        ("log", "rule_value_limit")
+    );
+}

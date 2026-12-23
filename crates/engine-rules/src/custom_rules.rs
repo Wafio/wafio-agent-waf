@@ -604,6 +604,13 @@ impl<'a> Matcher<'a> {
         let sent = value.len();
         let mut value = Cow::Borrowed(value);
         if !self.c.transforms.is_empty() {
+            let long = !single && !matches!(pays, Pays::Request) && ctx.has_long_json();
+            if long
+                && (ctx.body_budgets.as_ref())
+                    .is_some_and(|b| !b.pays_for_transforms(&self.c.transforms, sent))
+            {
+                return None;
+            }
             let f = TRANSFORMS_HOOK
                 .get()
                 .expect("engine-rules: APPLY_TRANSFORMS_SAFE not installed");

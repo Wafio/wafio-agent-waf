@@ -397,7 +397,9 @@ after a `*` is paid for from the same budget, the length of that part times the 
 counted as compiled instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does
 not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two million short values
 for one request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only
-logs.
+logs. The transforms of conditions on the text of a JSON body over 64 KiB may read 192 Mi bytes for one request, a
+`sha256` counting as four of the others. Past that such a condition is taken like one whose regex cannot be paid for, and
+the decision carries `rule_value_limit`.
 
 ## Script rules
 

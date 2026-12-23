@@ -20,6 +20,10 @@ use wafio_domain::text_helpers::eq_ignore_case;
 /// conditions read the joined text only, and the decision is logged.
 pub const REQUEST_VALUE_BUDGET: i64 = 1 << 21;
 
+/// Bytes the transforms of a request's conditions may read of JSON text over 64 KiB: a hash counts
+/// as four of the others.
+pub const REQUEST_TRANSFORM_BUDGET: i64 = 192 << 20;
+
 /// What a request's custom rules may still spend on the values of its body. Shared by both path
 /// readings.
 #[derive(Debug)]
@@ -27,6 +31,8 @@ pub struct BodyBudgets {
     /// Regex work over text of a JSON body.
     regex: Mutex<RegexBudget>,
     values: AtomicI64,
+    /// Bytes that transforms may still read of JSON text over 64 KiB.
+    transforms: AtomicI64,
 }
 
 impl Default for BodyBudgets {
@@ -40,6 +46,7 @@ impl BodyBudgets {
         BodyBudgets {
             regex: Mutex::new(RegexBudget::new(regex_units)),
             values: AtomicI64::new(value_units),
+            transforms: AtomicI64::new(REQUEST_TRANSFORM_BUDGET),
         }
     }
 
@@ -57,9 +64,16 @@ impl BodyBudgets {
         self.values.fetch_sub(cost, Ordering::Relaxed) >= cost
     }
 
-    /// Whether a value went untested for lack of budget.
+    /// Takes the cost of running `transforms` over a text of `n` bytes; false when it is not there.
+    pub fn pays_for_transforms(&self, transforms: &[String], n: usize) -> bool {
+        let weight = |t: &String| if t == "sha256" { 4 } else { 1 };
+        let cost = (n * transforms.iter().map(weight).sum::<usize>()) as i64;
+        self.transforms.fetch_sub(cost, Ordering::Relaxed) >= cost
+    }
+
+    /// Whether a value or a text went untested for lack of budget.
     pub fn values_spent(&self) -> bool {
-        self.values.load(Ordering::Relaxed) < 0
+        self.values.load(Ordering::Relaxed) < 0 || self.transforms.load(Ordering::Relaxed) < 0
     }
 }
 
