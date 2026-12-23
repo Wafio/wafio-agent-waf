@@ -682,11 +682,55 @@ fn an_allow_rule_does_not_apply_after_a_budget_of_the_body_ran_out() {
     let partner = rule("a", "allow", &[condition("json:/src", "equals", "partner")]);
     assert_eq!(decide(vec![partner.clone()], &req).action, "allow");
     // The rule before it went without its test, so the engines still look.
-    let v = decide(vec![stops, partner], &req);
+    let v = decide(vec![stops.clone(), partner], &req);
     assert_eq!(
         (v.action.as_str(), v.coverage.as_str()),
         ("block", "regex_budget")
     );
+    // An allow rule that reads nothing of the body does not depend on that test: the engines, which
+    // would block, do not run, and only the mark is logged.
+    let by_path = rule("a", "allow", &[condition("path", "matches", "^/p")]);
+    let v = decide(vec![stops, by_path], &req);
+    assert_eq!(
+        (v.action.as_str(), v.message.as_slice()),
+        ("log", &b"custom_rule_incomplete:regex_budget"[..])
+    );
+}
+
+#[test]
+fn a_tuning_rule_on_the_body_does_not_apply_after_a_budget_of_the_body_ran_out() {
+    wafio_engine_api::install(&FakeEngine);
+    let body = format!(
+        r#"{{"q":"{}","src":"partner","z":"wafio-test-sql"}}"#,
+        noise(200_000)
+    );
+    let req = request("", &[], &body);
+    let action = |before: &[CustomGuiRule], scope: RuleCondition| {
+        let cfg = AnalyzeConfig {
+            custom_gui_rules: before.to_vec(),
+            custom_tuning_rules: vec![TuningRule {
+                id: "t".into(),
+                enabled: true,
+                scope: TuningScope {
+                    logic: "and".into(),
+                    conditions: vec![scope],
+                },
+                effect: TuningEffect {
+                    skip_semantic: vec!["*".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        analyze(&req, &cfg).action
+    };
+    let stops = [rule("b", "block", &[condition("json", "matches", STOPS)])];
+    let partner = condition("json:/src", "equals", "partner");
+    assert_ne!(action(&[], partner.clone()), "block");
+    assert_eq!(action(&stops, partner), "block");
+    let by_path = condition("path", "matches", "^/p");
+    assert_ne!(action(&stops, by_path), "block");
 }
 
 #[test]

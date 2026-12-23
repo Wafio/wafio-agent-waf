@@ -18,7 +18,7 @@ use wafio_application::ScriptRunner;
 use wafio_domain::json_text::Value;
 use wafio_engine_rules::{
     BODY_PARSE_LIMIT_BYTES, CustomScriptRule, Members, RequestRuleContext, RuleBody, ScriptBudget,
-    ScriptResult, all_field_values, read_field,
+    ScriptResult, all_field_values, names_body, read_field,
 };
 
 /// The `Hello.features` entry of this agent: it runs script rules itself.
@@ -107,6 +107,16 @@ struct Compiled {
     priority: i64,
     created_at: i64,
     script: WafScript,
+    /// The source names the body's text.
+    reads_body_text: bool,
+}
+
+/// Whether the source names the `body` variable or `waf_body_contains`. The interpreter takes the body
+/// before every run, so a run cannot tell whether its script reads it.
+fn names_body_text(source: &str) -> bool {
+    source
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| word == "body" || word == "waf_body_contains")
 }
 
 /// The compiled script rules of one app, in the order they run: priority, creation time, id.
@@ -130,6 +140,7 @@ pub fn compile(
                     priority: r.priority,
                     created_at: r.created_at,
                     script,
+                    reads_body_text: names_body_text(&r.script),
                 }),
                 Err(e) => {
                     REJECTED.fetch_add(1, Ordering::Relaxed);
@@ -203,6 +214,7 @@ impl Scripts {
         };
         for rule in &self.rules {
             let mut starved = false;
+            let mut read_body = false;
             // The run with the document. A run without the body is owed to a script that did not
             // finish, or that was not given the document.
             let (first, owed) = if Instant::now() >= end {
@@ -222,6 +234,7 @@ impl Scripts {
                         done = run(rule, &view, end);
                     }
                 }
+                read_body = view.read_body.take() || rule.reads_body_text;
                 let read_large_json = view.read_large_json.take();
                 // What the script was given of the document is short for want of room.
                 starved = read_large_json && ctx.parsed.as_ref().is_some_and(RuleBody::starved);
@@ -268,10 +281,14 @@ impl Scripts {
                 (true, Some(Verdict::Allow), Some(Verdict::Allow)) => Some(Verdict::Allow),
                 _ => None,
             };
+            let spent = || ctx.body_budgets.as_ref().is_some_and(|b| b.spent());
             let verdict = match verdict {
                 // An allow after a rule that did not finish proves nothing: that rule might have
-                // blocked. Nor does one that was short of the document for want of room.
-                Some(Verdict::Allow) if res.incomplete || starved => continue,
+                // blocked. Nor does one that was short of the document for want of room, or that
+                // read the body after a rule went without a test of it for lack of budget.
+                Some(Verdict::Allow) if res.incomplete || starved || read_body && spent() => {
+                    continue;
+                }
                 Some(verdict) => verdict,
                 None => continue,
             };
@@ -286,6 +303,8 @@ impl Scripts {
 /// The request as the interpreter reads it: slices of the agent's own request, copied only when a script asks.
 struct View<'a> {
     ctx: &'a RequestRuleContext,
+    /// The running script asked for a field or the document of the body.
+    read_body: Cell<bool>,
     /// The running script read the JSON of a body over 64 KiB.
     read_large_json: Cell<bool>,
     /// The running script was refused the document.
@@ -300,6 +319,7 @@ impl<'a> View<'a> {
     fn new(ctx: &'a RequestRuleContext, converted: &'static AtomicUsize) -> View<'a> {
         View {
             ctx,
+            read_body: Cell::new(false),
             read_large_json: Cell::new(false),
             refused: Cell::new(false),
             converting: Cell::new(Duration::ZERO),
@@ -308,6 +328,10 @@ impl<'a> View<'a> {
     }
 
     fn note_read(&self, field: &str) {
+        if !names_body(field) {
+            return;
+        }
+        self.read_body.set(true);
         let base = field.split(':').next().unwrap_or_default().trim();
         if (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))
             && (self.ctx.parsed.as_ref()).is_some_and(|b| b.is_json() && b.is_large())
@@ -495,6 +519,8 @@ fn json_of(root: &Value, mut left: usize) -> Option<Json> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use wafio_engine_rules::BodyBudgets;
 
     use super::*;
 
@@ -782,6 +808,33 @@ end"#;
                 "{body:.8}"
             );
         }
+    }
+
+    #[test]
+    fn an_allow_of_a_script_that_read_the_body_does_not_stand_after_a_spent_budget() {
+        let allows = |condition: &str, spent: bool| {
+            let script = format!("if ({condition}) then:\n    waf_allow()\nend");
+            let scripts = compile("a", vec![rule("r", 0, &script)]).1;
+            let mut ctx = json_context(br#"{"src":"partner"}"#);
+            ctx.body = br#"{"src":"partner"}"#.to_vec();
+            ctx.path = b"/p".to_vec();
+            let budgets = BodyBudgets::new(0, 0);
+            // With no budget of values left, the first one asked for spends it.
+            assert!(!spent || !budgets.pays_for_a_value(&[], 1));
+            ctx.body_budgets = Some(Arc::new(budgets));
+            scripts.run_script_rules(&ctx, budget(5_000)).action == "allow"
+        };
+        for of_body in [
+            r#"waf_json().src == "partner""#,
+            r#"waf_field("json:/src") == "partner""#,
+            r#"waf_values("json:/src") != null"#,
+            r#"waf_body_contains("partner")"#,
+            r#"body != """#,
+        ] {
+            assert!(allows(of_body, false), "{of_body}");
+            assert!(!allows(of_body, true), "{of_body}");
+        }
+        assert!(allows(r#"waf_field("path") == "/p""#, true));
     }
 
     #[test]

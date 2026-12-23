@@ -399,6 +399,22 @@ fn holds_every_value(c: &RuleCondition, ctx: &RequestRuleContext, text: &[u8]) -
     }
 }
 
+/// Whether the field is one of the request body.
+pub fn names_body(field: &str) -> bool {
+    let base = field.split(':').next().unwrap_or_default().trim();
+    let of_body = [
+        "body",
+        "body_size",
+        "body_truncated",
+        "files_count",
+        "json",
+        "form",
+        "multipart",
+        "param",
+    ];
+    of_body.iter().any(|f| base.eq_ignore_ascii_case(f))
+}
+
 fn reads_json(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
     let base = c.field.split(':').next().unwrap_or_default();
     (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))

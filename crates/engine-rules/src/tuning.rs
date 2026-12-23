@@ -3,7 +3,7 @@
 //! A rule's `skip_crs` list is not read, and a rule scoped to the engine `crs` changes nothing but its `scan_mode`.
 
 use crate::custom_rules::{
-    RequestRuleContext, conditions_hold, evaluate_condition, sorted_by_priority,
+    RequestRuleContext, conditions_hold, evaluate_condition, names_body, sorted_by_priority,
 };
 use crate::custom_rules_v2::{TuningEffect, TuningPlan, TuningRule, TuningScope};
 use crate::parsed_body::RuleBody;
@@ -57,8 +57,11 @@ pub(crate) fn scope_matches(s: &TuningScope, ctx: &RequestRuleContext) -> bool {
     }
     let or = lower_trim(&s.logic) == "or";
     let (hit, read) = conditions_hold(&s.conditions, or, ctx, |c| evaluate_condition(c, ctx));
-    // A tuning rule exempts: not on what a body says that was left unread for lack of room.
-    hit && !(read && ctx.parsed.as_ref().is_some_and(RuleBody::starved))
+    // A tuning rule exempts: not on the body after a rule went without a test of it for lack of budget,
+    // and not on what a body says that was left unread for lack of room.
+    let after_spent = s.conditions.iter().any(|c| names_body(&c.field))
+        && ctx.body_budgets.as_ref().is_some_and(|b| b.spent());
+    hit && !after_spent && !(read && ctx.parsed.as_ref().is_some_and(RuleBody::starved))
 }
 
 /// The scan mode of a rule as this agent reads it: `semantic_only` and `crs_only`, which stored rules
