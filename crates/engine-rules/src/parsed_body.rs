@@ -216,8 +216,7 @@ impl RuleBody {
                 None => {
                     let text = make();
                     let held = self.0.text_bytes.load(Ordering::Relaxed);
-                    let room = KEPT_TEXT_BYTES.min((2 * self.0.raw.len()).max(1 << 20));
-                    if held + text.len() > room {
+                    if held + text.len() > KEPT_TEXT_BYTES {
                         return Cow::Owned(text);
                     }
                     let key = (field.to_owned(), scope.to_owned(), members);
@@ -1011,5 +1010,18 @@ mod tests {
             body.json();
             assert_eq!(body.unread(), unread);
         }
+    }
+
+    #[test]
+    fn a_text_longer_than_its_body_is_kept() {
+        // The names of an array are several times as long as the array.
+        let body = RuleBody::new(b"application/json", b"[1]", false);
+        let key = ("json", "key", Members::Last);
+        let make = || vec![b'x'; 4 << 20];
+        assert!(matches!(body.kept_text(key, make), Cow::Borrowed(_)));
+        assert!(matches!(
+            body.kept_text(key, || unreachable!()),
+            Cow::Borrowed(_)
+        ));
     }
 }
