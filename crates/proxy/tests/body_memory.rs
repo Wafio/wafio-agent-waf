@@ -1,6 +1,6 @@
 //! An upload is in memory once: from the read, through inspection, to the application. The heap of
-//! the whole test process is counted, and can be made to refuse large blocks, so this binary holds
-//! one test and its client and upstream keep no body.
+//! the whole test process is counted, and can be made to refuse blocks, so this binary holds one
+//! test and its client and upstream keep no body.
 
 mod common;
 
@@ -23,6 +23,12 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Blocks of this size and larger are refused, as when memory is out.
 static REFUSED_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Blocks of exactly this size are refused.
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+fn refused(size: usize) -> bool {
+    size >= REFUSED_FROM.load(SeqCst) || size == REFUSED.load(SeqCst)
+}
 
 struct Counting;
 
@@ -34,7 +40,7 @@ fn grew(by: usize) {
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() >= REFUSED_FROM.load(SeqCst) {
+        if refused(layout.size()) {
             return std::ptr::null_mut();
         }
         grew(layout.size());
@@ -47,7 +53,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if size >= REFUSED_FROM.load(SeqCst) {
+        if refused(size) {
             return std::ptr::null_mut();
         }
         // Counted as if both blocks live while the bytes move.
@@ -211,6 +217,15 @@ async fn an_upload_is_in_memory_once() {
         assert_eq!(status, 200, "chunked={chunked}");
     }
     REFUSED_FROM.store(usize::MAX, SeqCst);
+
+    // The claim of a whole declared length fails: the body grows as it arrives. The length is odd,
+    // so that no block of a growing vector has it.
+    let odd = 12 * MIB + 1;
+    REFUSED.store(odd, SeqCst);
+    let (mut c, _) = arriving(addr, 1, odd, 0).await;
+    c[0].0.get_mut().write_all(b"a").await.unwrap();
+    assert_eq!(finish(&mut c[0], odd, 0).await, 200);
+    REFUSED.store(0, SeqCst);
 
     // Twelve bodies of 64 MiB, 5 MiB of each here: claimed whole they would take 768 MiB. The
     // claims of all of them stay under 256 MiB, the other bodies take what arrived, and every one
