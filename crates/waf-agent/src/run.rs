@@ -768,8 +768,7 @@ mod tests {
     /// other list loads whole; a file that cannot be opened has no ranges.
     #[test]
     fn first_iprep_load_installs_partial_ranges() {
-        let dir = std::env::temp_dir().join(format!("wafio-iprep-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-iprep-{}", std::process::id()));
         let (l1, l2) = (dir.join("l1.netset"), dir.join("l2.netset"));
         std::fs::write(&l1, "# block\n5.6.7.8\n").unwrap();
         // The partial ranges are unsorted and unmerged (they are returned as read), so only a list
@@ -815,7 +814,6 @@ mod tests {
             ReputationLevel::Clean,
             "level 2 reloaded whole"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A local siteverify provider: reads one request, sends `answer`, then closes the connection

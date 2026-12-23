@@ -151,8 +151,7 @@ fn bundle_application_matches_the_recorded_snapshot() {
             Arc::new(Ready::new(ReadyActions::default())),
         );
         // A scenario has a key directory unless it says it has none.
-        let keys =
-            std::env::temp_dir().join(format!("wafio-golden-keys-{}-{n}", std::process::id()));
+        let keys = common::Scratch::new(&format!("wafio-golden-keys-{}-{n}", std::process::id()));
         if sc["key_dir"].as_bool().unwrap_or(true) {
             let dir = KeyDir::open(&keys, nix::unistd::geteuid().as_raw()).unwrap();
             agent = agent.with_key_dir(dir);
@@ -178,7 +177,6 @@ fn bundle_application_matches_the_recorded_snapshot() {
         }
         rt.block_on(proxy.shutdown(false));
         drop(agent);
-        let _ = std::fs::remove_dir_all(&keys);
     }
     // Back to the recorded addresses (the listeners map is the only place a port shows up).
     let mut text = serde_json::to_string(&got).unwrap();

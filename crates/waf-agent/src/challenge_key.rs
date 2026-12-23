@@ -208,26 +208,26 @@ fn write_synced(f: &mut File, secret: &[u8; 32]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const GOOD_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
-    fn tmp(name: &str) -> PathBuf {
+    fn tmp(name: &str) -> TestDir {
         static N: AtomicU32 = AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!(
+        TestDir::new(&format!(
             "wafio-chkey-{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        ))
     }
 
-    fn dir(name: &str) -> String {
-        tmp(name).to_string_lossy().into_owned()
+    /// The folder, which goes when the first value is dropped, and its path as the text the functions take.
+    fn dir(name: &str) -> (TestDir, String) {
+        let d = tmp(name);
+        let text = d.to_string_lossy().into_owned();
+        (d, text)
     }
 
     fn good() -> [u8; 32] {
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn creates_a_0600_file_with_64_hex_and_is_stable() {
-        let d = dir("reuse");
+        let (_dir, d) = dir("reuse");
         let a = load_or_create(&d);
         assert_ne!(a, [0u8; 32]);
         let p = Path::new(&d).join(FILE);
@@ -257,12 +257,12 @@ mod tests {
             a,
             "a restart or successor reads the same secret"
         );
-        assert_ne!(load_or_create(&dir("other")), a);
+        assert_ne!(load_or_create(&dir("other").1), a);
     }
 
     #[test]
     fn trims_whitespace() {
-        let d = dir("trim");
+        let (_dir, d) = dir("trim");
         let s = load_or_create(&d);
         let p = Path::new(&d).join(FILE);
         let raw = std::fs::read_to_string(&p).unwrap();
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn corrupt_file_is_replaced() {
-        let d = dir("corrupt");
+        let (_dir, d) = dir("corrupt");
         let p = Path::new(&d).join(FILE);
         std::fs::write(&p, b"garbage").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -290,7 +290,8 @@ mod tests {
             "empty dir returned a fixed secret"
         );
         // A state dir below a regular file cannot be created.
-        let blocker = tmp("blocker").join("file");
+        let blocker_dir = tmp("blocker");
+        let blocker = blocker_dir.join("file");
         std::fs::write(&blocker, b"x").unwrap();
         let bad = blocker.join("sub").to_string_lossy().into_owned();
         assert_ne!(
@@ -302,7 +303,8 @@ mod tests {
 
     #[test]
     fn creates_a_missing_state_dir_with_0700() {
-        let d = tmp("mkdir").join("a/b/state");
+        let root = tmp("mkdir");
+        let d = root.join("a/b/state");
         let ds = d.to_string_lossy().into_owned();
         let s1 = load_or_create(&ds);
         assert!(d.is_dir() && mode_of(&d) == 0o700, "mode {:o}", mode_of(&d));
@@ -316,7 +318,8 @@ mod tests {
     #[test]
     fn symlink_is_refused_and_left_alone() {
         let d = tmp("symlink");
-        let target = tmp("elsewhere").join("target");
+        let elsewhere = tmp("elsewhere");
+        let target = elsewhere.join("target");
         std::fs::write(&target, GOOD_HEX).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = d.join(FILE);
@@ -341,7 +344,8 @@ mod tests {
     #[test]
     fn dangling_symlink_is_not_created_through() {
         let d = tmp("dangling");
-        let target = tmp("not-yet").join("secret");
+        let not_yet = tmp("not-yet");
+        let target = not_yet.join("secret");
         symlink(&target, d.join(FILE)).unwrap();
         load_or_create(&d.to_string_lossy());
         assert!(

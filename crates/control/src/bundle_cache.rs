@@ -482,14 +482,12 @@ mod tests {
         Ok(())
     }
 
-    fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
+    fn tmpdir(tag: &str) -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new(&format!(
             "wafio-cache-{tag}-{}-{}",
             std::process::id(),
             random_u64()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        ))
     }
 
     fn bundle(generation: i64) -> Vec<u8> {
@@ -555,15 +553,14 @@ mod tests {
         let held = Arc::new(Held::default());
         let writer = CacheWriter::new(held.writer());
         let at = SystemTime::now();
-        writer.submit(dir.clone(), bundle(1), 1, at);
+        writer.submit(dir.to_path_buf(), bundle(1), 1, at);
         held.wait_started(1);
-        writer.submit(dir.clone(), bundle(2), 2, at);
-        writer.submit(dir.clone(), bundle(3), 3, at);
+        writer.submit(dir.to_path_buf(), bundle(2), 2, at);
+        writer.submit(dir.to_path_buf(), bundle(3), 3, at);
         held.let_go();
         writer.finish();
         assert_eq!(held.started(), [1, 3], "generation 2 was never written");
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, 3);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // Real writes, one after the other as fast as they come: whatever the writer takes, the last
@@ -574,7 +571,7 @@ mod tests {
         let writer = CacheWriter::new(Arc::new(save_bundle_cache));
         for generation in 1..=300 {
             writer.submit(
-                dir.clone(),
+                dir.to_path_buf(),
                 bundle(generation),
                 generation,
                 SystemTime::now(),
@@ -582,7 +579,6 @@ mod tests {
         }
         writer.finish();
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, 300);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // `finish` does not return while a write runs or waits: when it does, the file is there.
@@ -591,9 +587,9 @@ mod tests {
         let dir = tmpdir("finish");
         let held = Arc::new(Held::default());
         let writer = CacheWriter::new(held.writer());
-        writer.submit(dir.clone(), bundle(1), 1, SystemTime::now());
+        writer.submit(dir.to_path_buf(), bundle(1), 1, SystemTime::now());
         held.wait_started(1);
-        writer.submit(dir.clone(), bundle(2), 2, SystemTime::now());
+        writer.submit(dir.to_path_buf(), bundle(2), 2, SystemTime::now());
         let h = held.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
@@ -607,7 +603,6 @@ mod tests {
         );
         // With nothing left it returns at once.
         writer.finish();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // A bundle queued after the call must not hold `finish`. The feeder queues faster than a write
@@ -621,15 +616,15 @@ mod tests {
                 save_bundle_cache(dir, bundle, generation, now)
             },
         ));
-        writer.submit(dir.clone(), bundle(1), 1, SystemTime::now());
+        writer.submit(dir.to_path_buf(), bundle(1), 1, SystemTime::now());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let feeder = {
-            let (writer, dir, stop) = (writer.clone(), dir.clone(), stop.clone());
+            let (writer, dir, stop) = (writer.clone(), dir.to_path_buf(), stop.clone());
             std::thread::spawn(move || {
                 let mut generation = 2;
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     writer.submit(
-                        dir.clone(),
+                        dir.to_path_buf(),
                         bundle(generation),
                         generation,
                         SystemTime::now(),
@@ -656,7 +651,6 @@ mod tests {
         assert!(load_bundle_cache(&dir, &ok).is_ok());
         writer.finish();
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, last);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // A write that fails, or panics, costs that bundle only: the writer takes the next one.
@@ -676,7 +670,7 @@ mod tests {
         ));
         for generation in 1..=2 {
             writer.submit(
-                dir.clone(),
+                dir.to_path_buf(),
                 bundle(generation),
                 generation,
                 SystemTime::now(),
@@ -687,11 +681,10 @@ mod tests {
                 "nothing was written for generation {generation}"
             );
         }
-        writer.submit(dir.clone(), bundle(3), 3, SystemTime::now());
+        writer.submit(dir.to_path_buf(), bundle(3), 3, SystemTime::now());
         writer.finish();
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, 3);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // The process can end after the ack and before the write: what is on the disk then is the
@@ -702,7 +695,7 @@ mod tests {
         save_bundle_cache(&dir, &bundle(1), 1, SystemTime::now()).unwrap();
         let held = Arc::new(Held::default());
         let writer = CacheWriter::new(held.writer());
-        writer.submit(dir.clone(), bundle(2), 2, SystemTime::now());
+        writer.submit(dir.to_path_buf(), bundle(2), 2, SystemTime::now());
         held.wait_started(1);
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, 1);
         let names: Vec<_> = std::fs::read_dir(&dir)
@@ -713,7 +706,6 @@ mod tests {
         held.let_go();
         writer.finish();
         assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, 2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -739,7 +731,6 @@ mod tests {
             String::from_utf8_lossy(&c.bundle)
                 .contains(r#""rules_json":{"thresholds":{"block":150}}"#)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -759,7 +750,6 @@ mod tests {
             got,
             r#"{"version":1,"saved_at":"2026-11-12T10:00:00.1234Z","generation":7,"bundle":{"agent_id":"a","generation":7,"apps":null}}"#
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // Corrupt, truncated, foreign or management-only caches are ignored.
@@ -813,7 +803,6 @@ mod tests {
             load_bundle_cache(&dir, &ok),
             Err(CacheReadError::NotFound)
         ));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What the log line "ignoring cached bundle …" says: the decode texts for the envelope and
@@ -865,7 +854,6 @@ mod tests {
         std::fs::write(&path, env(r#"{"generation":"3"}"#)).unwrap();
         let e = load_bundle_cache(&dir, &|_| Err("first error".into())).unwrap_err();
         assert_eq!(e.to_string(), "decode cached bundle: first error");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A cache file written by the previous agent.
@@ -888,6 +876,5 @@ mod tests {
             std::fs::read(out.join(BUNDLE_CACHE_FILE_NAME)).unwrap(),
             std::fs::read(dir.join(BUNDLE_CACHE_FILE_NAME)).unwrap()
         );
-        std::fs::remove_dir_all(out).unwrap();
     }
 }

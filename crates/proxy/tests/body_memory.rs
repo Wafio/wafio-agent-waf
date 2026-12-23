@@ -2,6 +2,8 @@
 //! the whole test process is counted, and can be made to refuse blocks, so this binary holds one
 //! test and its client and upstream keep no body.
 
+#[path = "common/cache_site.rs"]
+mod cache_site;
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -266,9 +268,8 @@ async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(pie
     const AT_ONCE: usize = 6;
     let gate = Arc::new(Semaphore::new(0));
     let (up, heads) = discarding_upstream(gate.clone()).await;
-    let dir = std::env::temp_dir().join(format!("body-memory-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut spool = BodySpool::new(dir.clone());
+    let dir = cache_site::Dir::new("body-memory");
+    let mut spool = BodySpool::new(dir.0.clone());
     spool.resident_bytes = 0;
     spool.inspect_bytes = BODY;
     let mut opts = ProxyOptions::new(Arc::new(|_| {}));
@@ -312,7 +313,6 @@ async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(pie
     }
     let peak = PEAK.load(SeqCst) - before;
     eprintln!("{AT_ONCE} uploads in files: {} KiB", peak >> 10);
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(
         peak < BODY + REST,
         "{peak} bytes for {AT_ONCE} bodies of {BODY}"
