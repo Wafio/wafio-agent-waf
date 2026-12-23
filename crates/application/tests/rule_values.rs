@@ -336,6 +336,35 @@ fn lines_of_documents_are_not_read_and_not_marked() {
 }
 
 #[test]
+fn longer_lines_have_the_first_document_tested_and_are_not_marked() {
+    let before = wafio_engine_rules::JSON_LINES_BODIES.load(Ordering::Relaxed);
+    let verdict = |body: &str, field: &str| {
+        let v = decide(
+            vec![rule("r", "block", &[condition(field, "equals", "1")])],
+            &request("", &[], body),
+        );
+        (v.action, v.coverage)
+    };
+    let want = |action: &str, coverage: &str| (action.to_string(), coverage.to_string());
+    // Over 64 KiB the first document is tested; over 1 MiB the rules read none.
+    for (pad, first) in [(70_000, "block"), (1 << 20, "allow")] {
+        let lines = format!("{{\"a\":1}}\n{{\"b\":1,\"pad\":\"{}\"}}\n", "x".repeat(pad));
+        assert_eq!(verdict(&lines, "json:/a"), want(first, ""));
+        // Not refused under `on_uninspected: block`, and no later document is read.
+        assert_eq!(verdict(&lines, "json:/b"), want("allow", ""));
+    }
+    let after = wafio_engine_rules::JSON_LINES_BODIES.load(Ordering::Relaxed);
+    assert!(after - before >= 4, "{before} {after}");
+    // Other data after a document is still marked.
+    let other = format!("{{\"a\":1}}\n{}", "x".repeat(70_000));
+    assert_eq!(
+        verdict(&other, "json:/a"),
+        want("block", "rule_body_unread")
+    );
+    assert_eq!(verdict(&other, "json:/b"), want("log", "rule_body_unread"));
+}
+
+#[test]
 fn data_after_the_document_keeps_the_empty_reading() {
     let body = r#"{"tenant":"t1"}x"#;
     for (operator, value) in [("not_equals", "t1"), ("equals", "t1"), ("len_lt", "1")] {

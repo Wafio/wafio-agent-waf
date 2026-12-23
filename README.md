@@ -358,11 +358,12 @@ the decision carries `rule_body_unread` and is logged at least. This mark never 
 asks only when its other conditions leave the outcome open. An empty or blank body is not marked, nor is a form or
 multipart body over its limit, nor a withheld body that content scanning answers for.
 
-Newline-delimited JSON sent with a JSON type (every line that is not blank is a whole document) is not read up to 64 KiB:
-the rules see no JSON in it, as when the body is not JSON, the decision is not marked, and
-`wafio_waf_rule_bodies_json_lines_total` counts it.
+Newline-delimited JSON sent with a JSON type (every line that is not blank is a whole document) is never marked, and
+`wafio_waf_rule_bodies_json_lines_total` counts it. Up to 64 KiB, and over 1 MiB, the rules see no JSON in it, as when
+the body is not JSON. In between they read its first document and treat the other lines as data after it (next
+paragraph). Over 1 MiB the agent tells the format from the first 64 KiB.
 
-When other data follows a JSON document, or the lines are longer than 64 KiB, the decision is marked. A rule that blocks,
+When other data follows a JSON document, the decision is marked, except for newline-delimited JSON. A rule that blocks,
 challenges or logs, and a script rule, holds when it holds with the first document read or with nothing of the body read,
 since some frameworks ignore what follows. A tuning rule reads such a body as empty. `application/connect+json`,
 `application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:

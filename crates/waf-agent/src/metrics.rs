@@ -204,7 +204,7 @@ pub fn register_agent_metrics(
     );
     reg.counter(
         "wafio_waf_rule_bodies_json_lines",
-        "Bodies of newline-delimited JSON up to 64 KiB, sent as JSON, that custom rules did not read.",
+        "Bodies of newline-delimited JSON, sent as JSON, that custom rules asked for. No decision is marked for them.",
         || u(JSON_LINES_BODIES.load(Ordering::Relaxed)),
     );
     // One label value of a sample: `name="value"`.

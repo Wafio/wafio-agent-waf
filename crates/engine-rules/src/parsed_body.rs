@@ -24,7 +24,7 @@ pub const FILE_PREVIEW_LIMIT_BYTES: usize = 4 * 1024;
 const KEPT_TEXTS: usize = 16;
 const KEPT_TEXT_BYTES: usize = 8 << 20;
 
-/// Bodies of newline-delimited JSON that the rules did not read, since the agent started.
+/// Bodies of newline-delimited JSON that rules asked for, since the agent started.
 pub static JSON_LINES_BODIES: AtomicU64 = AtomicU64::new(0);
 
 /// Multipart hook: multipart parsing needs a media-type parser and a multipart reader, which this
@@ -92,6 +92,9 @@ impl RuleBody {
 
     pub fn get(&self) -> &ParsedBody {
         self.0.parsed.get_or_init(|| {
+            if let Some(lines) = long_lines(&self.0.content_type, &self.0.raw, self.0.over) {
+                return lines;
+            }
             let started = Instant::now();
             let room = self.0.json && self.is_large();
             let room = room.then(|| RULE_MEMORY.take(memory_of(&self.0.raw)));
@@ -272,6 +275,9 @@ impl ParsedBody {
 
 pub fn parse_body_for_rules(content_type: &[u8], raw: &[u8]) -> ParsedBody {
     let (kept, over) = readable(&media_type_of(content_type), raw);
+    if let Some(lines) = long_lines(content_type, kept, over) {
+        return lines;
+    }
     let mut p = read_body(content_type, kept, over);
     if over {
         p.mark_partial();
@@ -365,16 +371,20 @@ fn read_json_body(mut raw: &[u8], over: bool, p: &mut ParsedBody) {
     match json_text::parse_for_search(raw) {
         Ok(found) if !(whole_only && found.trailing) => {
             // Documents one to a line (bulk requests, log shipping) are a format of their own and
-            // not a document with data after it: up to 64 KiB the rules read none and mark nothing.
-            if found.trailing && is_json_lines(raw) {
+            // not a document with data after it: nothing is marked. Up to 64 KiB the rules read
+            // none, of a longer body the first, so that it is tested whatever follows.
+            let lines = found.trailing && is_json_lines(raw);
+            if lines {
                 JSON_LINES_BODIES.fetch_add(1, Ordering::Relaxed);
-                p.parse_error = "invalid json body".into();
-                return;
+                if raw.len() <= BODY_PARSE_LIMIT_BYTES {
+                    p.parse_error = "invalid json body".into();
+                    return;
+                }
             }
             p.json = Some(found.value);
             p.repeats = found.repeats;
             p.trailing = found.trailing;
-            if !found.trailing {
+            if lines || !found.trailing {
                 return;
             }
         }
@@ -387,12 +397,34 @@ fn read_json_body(mut raw: &[u8], over: bool, p: &mut ParsedBody) {
     }
 }
 
+/// Documents one to a line over the limit of their type, told by `start`: the rules read none of them
+/// and nothing is marked. None for any other body.
+fn long_lines(content_type: &[u8], start: &[u8], over: bool) -> Option<ParsedBody> {
+    if !over {
+        return None;
+    }
+    // shortcut: the line that the end of the start cuts is not checked, and nothing after it.
+    let end = start.iter().rposition(|&c| c == b'\n')?;
+    // Two lines at least: one document and blank lines is not such a body.
+    let mut lines = start.split(|&c| c == b'\n').filter(|line| !is_blank(line));
+    if lines.nth(1).is_none() || !is_json_lines(&start[..end]) {
+        return None;
+    }
+    JSON_LINES_BODIES.fetch_add(1, Ordering::Relaxed);
+    Some(ParsedBody {
+        content_type: media_type_of(content_type),
+        ..Default::default()
+    })
+}
+
+fn is_blank(line: &[u8]) -> bool {
+    line.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r'))
+}
+
 /// Whether each line of `raw` that is not blank is a whole document.
 fn is_json_lines(raw: &[u8]) -> bool {
-    raw.len() <= BODY_PARSE_LIMIT_BYTES
-        && raw.split(|&c| c == b'\n').all(|line| {
-            line.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r')) || json_text::is_valid_json(line)
-        })
+    raw.split(|&c| c == b'\n')
+        .all(|line| is_blank(line) || json_text::is_valid_json(line))
 }
 
 fn read_form_body(raw: &[u8], p: &mut ParsedBody) {
@@ -989,12 +1021,30 @@ mod tests {
             (b"{\"a\":1}x".to_vec(), true, 1),
             (b"{\"a\":1}\n{\"a\":2}x".to_vec(), true, 1),
             (b"{\"a\":1} {\"a\":2}".to_vec(), true, 1),
-            // A document to a line is read only when it is longer than 64 KiB.
+            // Documents one to a line are never marked. The first is read only of a body over 64 KiB
+            // and within the limit of its type.
             (b"{\"a\":1}\r\n\n{\"a\":2}\n".to_vec(), false, 0),
             (
                 [json(BODY_PARSE_LIMIT_BYTES), b"\n{}".to_vec()].concat(),
+                false,
+                BODY_PARSE_LIMIT_BYTES - 8,
+            ),
+            (b"{\"a\":1}\n".repeat(limit / 8 + 1), false, 0),
+            // Data after a document that is not such lines is marked, on either side.
+            (
+                [json(BODY_PARSE_LIMIT_BYTES), b"\nx".to_vec()].concat(),
                 true,
                 BODY_PARSE_LIMIT_BYTES - 8,
+            ),
+            (
+                [b"{\"a\":1}\n".to_vec(), vec![b' '; limit]].concat(),
+                true,
+                1,
+            ),
+            (
+                [b"x\n".to_vec(), vec![b' '; limit], b"x".to_vec()].concat(),
+                true,
+                0,
             ),
             (b"{\"a\":1".to_vec(), true, 0),
             (Vec::new(), false, 0),
