@@ -202,6 +202,7 @@ impl Scripts {
             run
         };
         for rule in &self.rules {
+            let mut starved = false;
             // The run with the document. A run without the body is owed to a script that did not
             // finish, or that was not given the document.
             let (first, owed) = if Instant::now() >= end {
@@ -222,6 +223,8 @@ impl Scripts {
                     }
                 }
                 let read_large_json = view.read_large_json.take();
+                // What the script was given of the document is short for want of room.
+                starved = read_large_json && ctx.parsed.as_ref().is_some_and(RuleBody::starved);
                 let refused = view.refused.take();
                 match done.incomplete() {
                     None => (done.verdict, refused),
@@ -267,8 +270,8 @@ impl Scripts {
             };
             let verdict = match verdict {
                 // An allow after a rule that did not finish proves nothing: that rule might have
-                // blocked.
-                Some(Verdict::Allow) if res.incomplete => continue,
+                // blocked. Nor does one that was short of the document for want of room.
+                Some(Verdict::Allow) if res.incomplete || starved => continue,
                 Some(verdict) => verdict,
                 None => continue,
             };
@@ -378,7 +381,13 @@ impl RequestContext for View<'_> {
         let doc = body.converted(|root| {
             let len = body.document_len();
             let held = match len > BODY_PARSE_LIMIT_BYTES {
-                true => Some(Held::take(self.converted, len)?),
+                true => {
+                    let held = Held::take(self.converted, len);
+                    if held.is_none() {
+                        body.starve();
+                    }
+                    Some(held?)
+                }
                 false => None,
             };
             let started = Instant::now();
@@ -390,7 +399,10 @@ impl RequestContext for View<'_> {
         self.converting.set(self.converting.get() + converting);
         let doc: &Option<(Json, Option<Held>)> = doc?;
         if doc.is_none() {
-            body.withhold();
+            // Too many values is the request's own doing; no room for one more is not.
+            if !body.starved() {
+                body.withhold();
+            }
             self.refused.set(true);
         }
         doc.as_ref().map(|(doc, _)| Cow::Borrowed(doc))
@@ -747,10 +759,29 @@ end"#;
             let ctx = json_context(body.as_bytes());
             let r = scripts.run_within(&ctx, budget(5_000), taken);
             assert_eq!((r.action.as_str(), r.incomplete), (action, false));
-            assert_eq!(ctx.parsed.as_ref().unwrap().unread(), action == "log");
+            let read = ctx.parsed.as_ref().unwrap();
+            assert_eq!(read.unread(), action == "log");
+            // Load, so never a reason to block.
+            assert_eq!((read.starved(), read.refused()), (action == "log", false));
         }
         // A share is given back with the request's document.
         assert_eq!(FREE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_allow_of_a_script_that_went_without_the_document_for_load_does_not_stand() {
+        static FULL: AtomicUsize = AtomicUsize::new(CONVERTED_BYTES_AT_ONCE);
+        let script = "if (waf_json() == null) then:\n    waf_allow()\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        let long = format!("{{\"a\":[{}1]}}", "1,".repeat(40_000));
+        for (body, action) in [(&*long, ""), ("[", "allow")] {
+            let r = scripts.run_within(&json_context(body.as_bytes()), budget(5_000), &FULL);
+            assert_eq!(
+                (r.action.as_str(), r.incomplete),
+                (action, false),
+                "{body:.8}"
+            );
+        }
     }
 
     #[test]

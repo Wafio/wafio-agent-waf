@@ -349,9 +349,12 @@ mark before a JSON document is skipped.
 
 The JSON bodies over 64 KiB that are read share 192 MiB of memory for the whole agent, counted as six times the length of
 a body and 64 bytes for each of its values and names. A request that finds no room waits up to 200 ms. Then its rules
-read the body as one over the limit, so only a document that ends within the first 64 KiB, the decision carries
-`rule_body_unread`, and `on_uninspected: block` blocks it. A body that is alone is always read. Newline-delimited JSON
-whose first document is at most 64 KiB takes none of that memory, since only that document is read.
+read the body as one over the limit, so only a document that ends within the first 64 KiB, and the decision carries
+`rule_body_unread`. It is logged, not blocked, also under `on_uninspected: block`, since the cause is load. A tuning
+rule that asked for such a body does not apply, nor does the `allow` of a script that asked for it. A body that is alone
+is always read. A third of the memory is left to bodies that count for at most 4 MiB, so that a few very long ones cannot
+take it all. Newline-delimited JSON whose first document is at most 64 KiB takes none of that memory, since only that
+document is read.
 
 When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
 the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
@@ -405,7 +408,8 @@ not apply, and `on_uninspected: block` may block. Testing single values has a bu
 for one request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only
 logs. The transforms of conditions on the text of a JSON body over 64 KiB may read 192 Mi bytes for one request, a
 `sha256` counting as four of the others. Past that such a condition is taken like one whose regex cannot be paid for, and
-the decision carries `rule_value_limit`.
+the decision carries `rule_value_limit`. After any of these budgets ran out a GUI `allow` rule does not apply, whatever the
+length of the body: a rule before it may have gone without its test.
 
 ## Script rules
 
@@ -424,9 +428,11 @@ causes (an error, a limit or a panic) may be raised to a block by `on_uninspecte
 finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script.
 
 `waf_json()` of a document of more than 262,144 members and elements returns nothing, since it cannot fit the memory
-limit of a script. A document over 64 KiB is converted only while the process holds at most 4 MiB of such documents,
-counted as sent; past that `waf_json()` returns nothing too. Of newline-delimited JSON only the first document counts. In both cases the decision carries `rule_body_unread`, and
-`on_uninspected: block` blocks it.
+limit of a script. In that case the decision carries `rule_body_unread`, and
+`on_uninspected: block` blocks it. A document over 64 KiB is converted only while the process holds at most 4 MiB of such
+documents, counted as sent (of newline-delimited JSON the first document alone); past that `waf_json()` returns nothing
+too. That is load: the decision carries `rule_body_unread` and is only logged, and the `allow` of the script that asked
+does not apply.
 
 A script rule that was not given the document, or that does not finish on a JSON body over 64 KiB, runs once more with
 nothing of the body read, in 15 ms of its own for all such runs of a request. The stronger verdict of the two runs counts,

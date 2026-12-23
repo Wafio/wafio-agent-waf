@@ -6,6 +6,7 @@ use crate::custom_rules::{
     RequestRuleContext, conditions_hold, evaluate_condition, sorted_by_priority,
 };
 use crate::custom_rules_v2::{TuningEffect, TuningPlan, TuningRule, TuningScope};
+use crate::parsed_body::RuleBody;
 
 fn lower_trim(s: &str) -> String {
     String::from_utf8_lossy(&wafio_bytetext::strings::to_lowercase(
@@ -55,7 +56,9 @@ pub(crate) fn scope_matches(s: &TuningScope, ctx: &RequestRuleContext) -> bool {
         return true;
     }
     let or = lower_trim(&s.logic) == "or";
-    conditions_hold(&s.conditions, or, ctx, |c| evaluate_condition(c, ctx)).0
+    let (hit, read) = conditions_hold(&s.conditions, or, ctx, |c| evaluate_condition(c, ctx));
+    // A tuning rule exempts: not on what a body says that was left unread for lack of room.
+    hit && !(read && ctx.parsed.as_ref().is_some_and(RuleBody::starved))
 }
 
 /// The scan mode of a rule as this agent reads it: `semantic_only` and `crs_only`, which stored rules

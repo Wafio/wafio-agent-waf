@@ -71,8 +71,8 @@ struct Source {
     /// The share of the memory for long JSON bodies, held while the body is. It stands after the
     /// fields that hold that memory: they are freed before it is given back.
     room: OnceLock<Room>,
-    /// There was no room, so only the start of the body was read.
-    no_room: AtomicBool,
+    /// A reader went without the document, or part of it, for lack of room.
+    starved: AtomicBool,
 }
 
 /// The field, body scope and reading of names that a joined text is of.
@@ -113,7 +113,7 @@ impl RuleBody {
                     let first = &self.0.raw[..BODY_PARSE_LIMIT_BYTES];
                     let mut p = read_body(&self.0.content_type, first, true);
                     if p.unread {
-                        self.0.no_room.store(true, Ordering::Relaxed);
+                        self.starve();
                         p.mark_partial();
                     }
                     p
@@ -158,6 +158,7 @@ impl RuleBody {
     /// Whether a rule asked for the JSON and did not see all of it.
     pub fn unread(&self) -> bool {
         self.0.withheld.load(Ordering::Relaxed)
+            || self.starved()
             || self.0.json_asked.load(Ordering::Relaxed)
                 && self.0.parsed.get().is_some_and(|p| p.unread)
     }
@@ -167,9 +168,19 @@ impl RuleBody {
         self.0.withheld.store(true, Ordering::Relaxed);
     }
 
-    /// Whether a script was refused the document, or the rules the whole of it for lack of memory.
+    /// Whether a script was refused the document for what is in it.
     pub fn refused(&self) -> bool {
-        self.0.withheld.load(Ordering::Relaxed) || self.0.no_room.load(Ordering::Relaxed)
+        self.0.withheld.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a reader went without the document, or part of it, because other requests had
+    /// taken the room. Such a decision is logged, never blocked for it, and exempts nothing.
+    pub fn starve(&self) {
+        self.0.starved.store(true, Ordering::Relaxed);
+    }
+
+    pub fn starved(&self) -> bool {
+        self.0.starved.load(Ordering::Relaxed)
     }
 
     /// The length of the body as it is read.
