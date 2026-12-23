@@ -1,7 +1,7 @@
 //! The memory all requests together may hold for long JSON bodies: their copy, their parsed form and
 //! the texts joined from it. A short body is not counted: what it takes is small beside its request.
 
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// Of all requests together, as [`memory_of`] counts.
@@ -9,6 +9,11 @@ pub const RULE_MEMORY_BYTES: usize = 192 << 20;
 
 /// The room for long bodies.
 pub static RULE_MEMORY: RuleMemory = RuleMemory::new(RULE_MEMORY_BYTES, Duration::from_millis(200));
+
+/// Run when a share is given back, after what it covered was freed. The agent sets it to hand those
+/// pages back to the system: an allocator keeps them for a while, and under load that is several
+/// times what is in use.
+pub static AFTER_BODY: OnceLock<fn()> = OnceLock::new();
 
 #[derive(Debug)]
 pub struct RuleMemory {
@@ -52,6 +57,10 @@ impl RuleMemory {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        // Before the share is free, so that the next request starts after the pages are gone.
+        if let Some(release) = AFTER_BODY.get() {
+            release();
+        }
         *self.0.held.lock().unwrap_or_else(PoisonError::into_inner) -= self.1;
         self.0.freed.notify_all();
     }
@@ -84,6 +93,7 @@ pub(crate) fn memory_of(body: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn room_is_shared_and_given_back() {
@@ -104,6 +114,18 @@ mod tests {
         assert!(patient.take(100).is_some());
         freer.join().unwrap();
         drop(first);
+    }
+
+    #[test]
+    fn a_share_given_back_runs_the_release() {
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        let _ = AFTER_BODY.set(|| {
+            RAN.fetch_add(1, Ordering::Relaxed);
+        });
+        let memory: &'static RuleMemory = Box::leak(Box::new(RuleMemory::new(1, Duration::ZERO)));
+        let before = RAN.load(Ordering::Relaxed);
+        drop(memory.take(1));
+        assert!(RAN.load(Ordering::Relaxed) > before);
     }
 
     #[test]

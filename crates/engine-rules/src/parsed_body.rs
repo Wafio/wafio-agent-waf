@@ -62,7 +62,8 @@ struct Source {
     converted: OnceLock<Box<dyn Any + Send + Sync>>,
     /// A script was not given the document, though it asked for it.
     withheld: AtomicBool,
-    /// The share of the memory for long JSON bodies, held while the body is.
+    /// The share of the memory for long JSON bodies, held while the body is. It stands after the
+    /// fields that hold that memory: they are freed before it is given back.
     room: OnceLock<Room>,
     /// There was no room, so only the start of the body was read.
     no_room: AtomicBool,
