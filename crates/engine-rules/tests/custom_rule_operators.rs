@@ -106,6 +106,8 @@ fn wildcard_follows_glob_match() {
     // After a `*`, positions that cannot start the next part are skipped.
     assert_eq!(glob_match(b"*needle*", b"a needlx, a needle"), Some(true));
     assert_eq!(glob_match(b"*needle", b"needle, needl"), Some(false));
+    // A part with `?` may start at the last place a star reaches.
+    assert_eq!(glob_match(b"*/x?", b"a/xy"), Some(true));
     assert_eq!(glob_match(b"a[", b"x"), None); // the whole chunk is read after a mismatch
 
     // A plain part at the end of the pattern is the end of the name; `*` does not cross a `/`.

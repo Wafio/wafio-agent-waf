@@ -437,6 +437,28 @@ fn a_body_up_to_64_kib_that_cannot_be_paid_for_counts_as_any_unread_regex() {
 }
 
 #[test]
+fn a_wildcard_that_may_try_every_place_of_a_long_body_is_paid_for() {
+    let body = format!(r#"{{"text":"{}"}}"#, "1".repeat(1_000_000));
+    let req = request("", &[], &body);
+    let rules = |part: String| {
+        (0..3)
+            .map(|i| {
+                let pattern = format!("*{part}x{i}*");
+                rule("r", "block", &[condition("json", "wildcard", &pattern)])
+            })
+            .collect()
+    };
+    // Plain parts are found in one pass.
+    let v = decide(rules("1".repeat(20)), &req);
+    assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
+    let v = decide(rules("[0-9]".repeat(20)), &req);
+    assert_eq!(
+        (v.action.as_str(), v.coverage.as_str()),
+        ("log", "regex_budget")
+    );
+}
+
+#[test]
 fn an_exemption_does_not_rest_on_a_long_text_that_was_not_read() {
     wafio_engine_api::install(&FakeEngine);
     // Matches the empty text too, so reading nothing would hold.

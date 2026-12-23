@@ -387,10 +387,12 @@ then reads only a short text, one whose length times the compiled instructions i
 that cannot be paid for does not hold and the decision carries `regex_budget`. On a body up to 64 KiB this counts as any
 other text that could not be paid for: a GUI `allow` rule does not apply and `on_uninspected: block` may block. On a body
 over 64 KiB it only logs, and a rule that blocks, challenges or logs reads such a target as if nothing of the body had
-been read, so a condition that says what a value is not still holds. All other text has 512 Ki, counted as compiled
-instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does not apply, and
-`on_uninspected: block` may block. Testing single values has a budget too, about two million short values for one
-request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only logs.
+been read, so a condition that says what a value is not still holds. On such a body a `wildcard` with `?`, `[` or `\`
+after a `*` is paid for from the same budget, the length of that part times the bytes read. All other text has 512 Ki,
+counted as compiled instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does
+not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two million short values
+for one request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only
+logs.
 
 ## Script rules
 

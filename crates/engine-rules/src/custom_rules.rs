@@ -261,6 +261,19 @@ impl RequestRuleContext {
         }
     }
 
+    /// Takes `cost` from what the request may spend on matching JSON text.
+    fn pays_for_json_text(&self, longer: bool, cost: usize) -> bool {
+        self.body_budgets.as_ref().is_none_or(|b| {
+            let mut budget = b.regex();
+            let budget = if longer {
+                budget.second()
+            } else {
+                &mut *budget
+            };
+            budget.take(cost as i64)
+        })
+    }
+
     fn pays_for_regex(&self, instructions: usize, n: usize) -> bool {
         self.regex_budget.as_ref().is_none_or(|b| {
             let mut b = b.lock().unwrap_or_else(|p| p.into_inner());
@@ -600,6 +613,15 @@ impl<'a> Matcher<'a> {
             return Some(false);
         }
         let Some(e) = &self.regex else {
+            // A wildcard that may try every place of a long JSON text is paid for like a regex.
+            let work = self.operand.work_per_byte();
+            if work > 0
+                && !matches!(pays, Pays::Request)
+                && ctx.has_long_json()
+                && !ctx.pays_for_json_text(matches!(pays, Pays::LongerJson), work * value.len())
+            {
+                return None;
+            }
             return Some(self.operand.holds(&value) != self.c.negate);
         };
         let Some(re) = &e.regex else {

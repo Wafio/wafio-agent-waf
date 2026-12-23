@@ -30,6 +30,8 @@ pub struct Operand {
     case_sensitive: bool,
     /// A value shorter than this cannot match the wildcard.
     shortest: usize,
+    /// What a wildcard may cost for each byte of a value beyond one pass over it.
+    work_per_byte: usize,
     check: Check,
 }
 
@@ -98,13 +100,24 @@ impl Operand {
             }
             _ => 0,
         };
+        let work_per_byte = match &check {
+            Check::Text(text) if operator == "wildcard" => glob_work_per_byte(text),
+            _ => 0,
+        };
         Operand {
             operator: operator.to_string(),
             value: value.to_string(),
             case_sensitive,
             shortest,
+            work_per_byte,
             check,
         }
+    }
+
+    /// What a wildcard may cost for each byte of a value on top of reading it, 0 for every other
+    /// operator and for a wildcard that reads a value once.
+    pub(crate) fn work_per_byte(&self) -> usize {
+        self.work_per_byte
     }
 
     fn is_of(&self, c: &RuleCondition) -> bool {
@@ -237,6 +250,21 @@ pub fn contains_whole_word(hay: &[u8], needle: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// What matching a wildcard may cost for each byte of a value. A part after a star that is plain text
+/// is found in one pass: 0. One with `?`, a class or an escape is tried at place after place, its
+/// length each time.
+fn glob_work_per_byte(mut pattern: &[u8]) -> usize {
+    let mut most = 0;
+    while !pattern.is_empty() {
+        let (star, chunk, rest) = split_glob_chunk(pattern);
+        if star && chunk.iter().any(|b| b"?[\\".contains(b)) {
+            most = most.max(chunk.len());
+        }
+        pattern = rest;
+    }
+    most
 }
 
 /// Glob match (Unix, '/' separator): Some(matched), None for a bad pattern.
