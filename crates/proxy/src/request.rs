@@ -4,6 +4,7 @@
 //! string, decoded path, re-quoted forward target) and the lower-cased host. Pingora forwards raw
 //! request-targets; every path the pipeline matches or forwards comes from here.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use wafio_domain::Headers;
@@ -230,6 +231,43 @@ pub(crate) fn remove_all_lines_named(h: &mut Vec<(Vec<u8>, Vec<u8>)>, key: &[u8]
         }
     }
     h.truncate(n);
+}
+
+/// What `remove_all_lines_named` for each of `names` in turn leaves. A client chooses both the
+/// lines and the names, so a long list of names is read through an index.
+pub(crate) fn remove_lines_named_in_turn(h: &mut Vec<(Vec<u8>, Vec<u8>)>, names: &[Vec<u8>]) {
+    // A few names, which is every ordinary request, need no index.
+    if names.len() <= 8 {
+        for name in names {
+            remove_all_lines_named(h, name);
+        }
+        return;
+    }
+    // Where each name's lines are now, and which line is at each place.
+    let mut places: HashMap<&[u8], BTreeSet<usize>> = HashMap::new();
+    for (i, (name, _)) in h.iter().enumerate() {
+        places.entry(name).or_default().insert(i);
+    }
+    let mut order: Vec<usize> = (0..h.len()).collect();
+    let mut n = order.len();
+    for name in names {
+        while let Some(i) = places
+            .get_mut(name.as_slice())
+            .and_then(BTreeSet::pop_first)
+        {
+            n -= 1;
+            if i != n {
+                order[i] = order[n];
+                if let Some(at) = places.get_mut(h[order[i]].0.as_slice()) {
+                    at.remove(&n);
+                    at.insert(i);
+                }
+            }
+        }
+    }
+    order.truncate(n);
+    let mut old = std::mem::take(h);
+    h.extend(order.into_iter().map(|i| std::mem::take(&mut old[i])));
 }
 
 /// The path and query of the URI the handler sees: `uri` is the request-target with an

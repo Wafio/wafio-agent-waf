@@ -143,6 +143,32 @@ fn small_helpers() {
     );
 }
 
+/// Names are read in the byte order of their spelling; one name keeps its first place and takes
+/// the first value of its last spelling.
+#[test]
+fn rule_context_headers_keep_one_entry_a_name() {
+    let req = request(
+        "GET",
+        "/",
+        &[
+            ("A", &["0"]),
+            ("X-A", &["1", "2"]),
+            ("Y", &[""]),
+            ("x-a", &["3", "4"]),
+            ("x-none", &[]),
+        ],
+    );
+    let ctx = rule_context_for_request(&req, b"/", &AnalyzeConfig::default());
+    assert_eq!(
+        ctx.headers,
+        vec![
+            (b"a".to_vec(), b"0".to_vec()),
+            (b"x-a".to_vec(), b"3".to_vec()),
+            (b"y".to_vec(), Vec::new())
+        ]
+    );
+}
+
 #[test]
 fn every_semantic_reason_has_a_category() {
     for r in [

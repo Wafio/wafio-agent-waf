@@ -1,6 +1,7 @@
 //! The WAF decision pipeline. The semantic engines inspect the request; the SIEM sender is not wired here.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -498,12 +499,16 @@ fn rule_context_for_request(
 ) -> RequestRuleContext {
     // A later equal-fold name overwrites an earlier one.
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+    // Searching `headers` for each name would take the square of the number of header lines.
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
     for (k, vs) in &req.headers {
         if let Some(v) = vs.first() {
-            let k = to_lowercase(k);
-            match headers.iter_mut().find(|(n, _)| *n == k) {
-                Some(e) => e.1 = v.clone(),
-                None => headers.push((k, v.clone())),
+            match at.entry(to_lowercase(k)) {
+                Entry::Occupied(e) => headers[*e.get()].1 = v.clone(),
+                Entry::Vacant(e) => {
+                    headers.push((e.key().clone(), v.clone()));
+                    e.insert(headers.len() - 1);
+                }
             }
         }
     }
@@ -571,6 +576,8 @@ fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         return None;
     }
     let mut cookies: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
+    // A header can carry far too many names to search the list for each one.
+    let mut at: HashMap<&[u8], usize> = HashMap::new();
     for pair in raw.split(|&c| c == b';') {
         let Some(eq) = pair.iter().position(|&c| c == b'=') else {
             continue;
@@ -587,9 +594,12 @@ fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             value = &value[1..value.len() - 1];
         }
         let c = cookies.get_or_insert_with(Vec::new);
-        match c.iter_mut().find(|(n, _)| n == name) {
-            Some(e) => e.1 = value.to_vec(),
-            None => c.push((name.to_vec(), value.to_vec())),
+        match at.entry(name) {
+            Entry::Occupied(e) => c[*e.get()].1 = value.to_vec(),
+            Entry::Vacant(e) => {
+                e.insert(c.len());
+                c.push((name.to_vec(), value.to_vec()));
+            }
         }
     }
     cookies
