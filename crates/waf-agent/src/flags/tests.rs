@@ -340,8 +340,7 @@ fn check_required_lists_every_missing_flag() {
 
 #[test]
 fn check_paths_reports_os_error_text() {
-    let dir = std::env::temp_dir().join(format!("wafio-flags-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new(&format!("wafio-flags-{}", std::process::id()));
     let full = dir.join("full");
     std::fs::write(&full, "x").unwrap();
     let empty = dir.join("empty");
@@ -369,7 +368,6 @@ fn check_paths_reports_os_error_text() {
         f.check_paths().unwrap_err(),
         "--geo-city-db: cannot stat \"/nonexistent/wafio\": stat /nonexistent/wafio: no such file or directory"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
