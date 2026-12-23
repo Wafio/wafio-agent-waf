@@ -474,10 +474,9 @@ pub(crate) async fn handle(
     // shortcut: a rewritten body is sent from memory and no longer counted; write it back to a
     // file when apps with such rules get large uploads.
     let file = file.filter(|_| !rewrites_body(&field_rules));
-    let loaded = file.as_ref().map(|_| std::mem::take(&mut det.body));
-    drop(room);
-    if let (Some(file), Some(buffer)) = (&file, loaded) {
-        file.recycle(buffer);
+    match (&file, room) {
+        (Some(file), Some(room)) => file.recycle(std::mem::take(&mut det.body), room),
+        (_, room) => drop(room),
     }
     let verdict = &det.verdict;
     let mut dec = gate::decide(&c, &det, bad_path, &notes);

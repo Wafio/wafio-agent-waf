@@ -261,16 +261,17 @@ impl SpoolFile {
         Ok((data, permit))
     }
 
-    /// Takes back the buffer [`SpoolFile::load`] filled, after its room was given up: kept while
-    /// another body is being inspected or waits, else freed with all that are kept.
-    pub fn recycle(&self, mut data: Vec<u8>) {
+    /// Takes back the buffer [`SpoolFile::load`] filled and gives up its room, in that order, so
+    /// that the body waiting for the room finds the buffer and no new one is made beside it. All
+    /// are freed once no body is being inspected.
+    pub fn recycle(&self, mut data: Vec<u8>, room: OwnedSemaphorePermit) {
         let spool = &self.spool;
         let mut kept = spool.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        data.clear();
+        kept.push(data);
+        drop(room);
         if spool.inspect.available_permits() == spool.inspect_kib as usize {
             kept.clear();
-        } else {
-            data.clear();
-            kept.push(data);
         }
     }
 }
@@ -483,24 +484,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_inspected_buffer_serves_the_next_body_while_one_waits() {
+    async fn an_inspected_buffer_serves_the_body_that_waits_for_its_room() {
         let dir = Dir::new("buffer");
-        let spool = dir.spool(|_| {});
-        let file = written(&spool, &pattern(200_000)).await;
+        let spool = dir.spool(|s| s.inspect_bytes = 200 << 10);
+        let file = Arc::new(written(&spool, &pattern(200 << 10)).await);
         let kept = || spool.buffers.lock().unwrap().len();
         let (first, room) = file.load().await.unwrap();
-        let (second, other) = file.load().await.unwrap();
-        let at = first.as_ptr();
-        drop(room);
-        file.recycle(first);
+        let at = first.as_ptr() as usize;
+        let waiting = tokio::spawn({
+            let file = file.clone();
+            async move {
+                let (data, room) = file.load().await.unwrap();
+                let same = data.as_ptr() as usize == at && data == pattern(200 << 10);
+                file.recycle(data, room);
+                same
+            }
+        });
+        // Until it waits for the room.
+        tokio::task::yield_now().await;
+        file.recycle(first, room);
         assert_eq!(kept(), 1);
-        let (third, room) = file.load().await.unwrap();
-        assert_eq!((third.as_ptr(), kept()), (at, 0));
-        assert!(third == pattern(200_000));
-        drop(other);
-        file.recycle(second);
-        drop(room);
-        file.recycle(third);
+        assert!(waiting.await.unwrap());
         assert_eq!(kept(), 0, "nothing is kept once no body is inspected");
     }
 
