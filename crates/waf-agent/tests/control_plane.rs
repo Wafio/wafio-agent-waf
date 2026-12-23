@@ -691,14 +691,13 @@ async fn agent_talks_to_the_control_plane() {
 struct WithBundle {
     dir: std::path::PathBuf,
     listen: u16,
-    pid: u32,
     _stop: KillOnDrop,
     _notify: UnixDatagram,
     _conns: mpsc::UnboundedReceiver<Conn>,
 }
 
 impl WithBundle {
-    async fn start(tag: &str, mode: u32) -> WithBundle {
+    async fn start(tag: &str, mode: u32, env: &[(&str, &str)]) -> WithBundle {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch(tag);
         let (listen, up) = (common::free_port(), counting_upstream());
@@ -716,12 +715,12 @@ impl WithBundle {
         let notify_path = dir.join("notify.sock");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
         let mut command = agent_command(&dir, &cp, &notify_path);
+        command.envs(env.iter().copied());
         std::fs::set_permissions(cache_dir(&dir), std::fs::Permissions::from_mode(mode)).unwrap();
         let pid = command.spawn().unwrap().id();
         WithBundle {
             dir,
             listen,
-            pid,
             _stop: KillOnDrop(pid),
             _notify: notify,
             _conns: conns,
@@ -751,34 +750,22 @@ impl WithBundle {
         let _ = s.read_to_string(&mut out);
         out
     }
-
-    /// Whether the agent holds a file of its cache directory that has no name.
-    fn holds_a_body_file(&self) -> bool {
-        let cache = self.dir.join("cache");
-        std::fs::read_dir(format!("/proc/{}/fd", self.pid))
-            .unwrap()
-            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
-            .any(|to| to.starts_with(&cache) && to.to_string_lossy().ends_with("(deleted)"))
-    }
 }
 
-/// The agent keeps a long body that arrives in a file of its cache directory.
+/// The agent writes long bodies to its cache directory, within `WAFIO_BODY_SPOOL_BYTES`: with a
+/// limit that is too small for the body, it says that the file took no more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_body_goes_to_a_file_of_the_cache_directory() {
-    let agent = WithBundle::start("files", 0o700).await;
+    let agent = WithBundle::start("files", 0o700, &[("WAFIO_BODY_SPOOL_BYTES", "1000")]).await;
     tokio::task::spawn_blocking(move || {
         let body = vec![b'a'; 200 << 10];
-        let open = agent.upload(&body);
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while !agent.holds_a_body_file() {
-            assert!(std::time::Instant::now() < until, "no file for the body");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let reply = WithBundle::finish(open);
+        let reply = WithBundle::finish(agent.upload(&body));
         assert!(
             reply.starts_with("HTTP/1.1 200") && reply.ends_with(&body.len().to_string()),
             "{reply}"
         );
+        let log = std::fs::read_to_string(agent.dir.join("agent.log")).unwrap();
+        assert!(log.contains("request body kept in memory"), "{log}");
     })
     .await
     .unwrap();
@@ -793,7 +780,7 @@ async fn a_long_body_passes_an_agent_whose_cache_directory_takes_no_file() {
     if nix::unistd::geteuid().is_root() {
         return;
     }
-    let agent = WithBundle::start("readonly", 0o500).await;
+    let agent = WithBundle::start("readonly", 0o500, &[]).await;
     tokio::task::spawn_blocking(move || {
         let body = vec![b'a'; 200 << 10];
         let reply = WithBundle::finish(agent.upload(&body));
