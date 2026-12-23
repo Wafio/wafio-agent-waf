@@ -218,7 +218,10 @@ impl RouteApp {
             InboundRequest::from_parsed(&head, parts, &body.trailers, body.data.is_empty());
         req.tls = peer.tls.clone();
         let size = body.data.len();
-        let r = match pipeline::handle(&self.shared, &route, req, body.data, size, peer.ip).await {
+        let done = pipeline::handle(&self.shared, &route, req, body.data, size, peer.ip).await;
+        // The body has reached the application or is gone: its room is free for the next one.
+        drop(body.room);
+        let r = match done {
             Ok(Done::Respond(r)) => r,
             Ok(Done::Stream(s)) => {
                 let close = head.connection_close || *shutdown.borrow();

@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::head_parser::{self, HeadError};
 use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute};
@@ -22,6 +23,8 @@ use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute};
 pub struct Body {
     pub data: Payload,
     pub trailers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The shared room a long body that stayed in memory takes, until it is done with.
+    pub room: Option<OwnedSemaphorePermit>,
 }
 
 /// Why a body was not read to its end.
@@ -430,7 +433,11 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
             st.in_raw_read.store(false, Ordering::Relaxed);
             let trailers = rd.trailer(st).await?;
             let data = sink.finish().await?;
-            Ok(Body { data, trailers })
+            Ok(Body {
+                data,
+                trailers,
+                room: None,
+            })
         }
         n => {
             let n = usize::try_from(n).map_err(|_| ())?;
@@ -440,12 +447,17 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
                 rd.append(&mut data, keep.min(n), None).await?;
                 return Err(Stop::TooLong { data, size: n });
             }
-            let mut sink = Sink::new(spool, 0);
+            // A body longer than one may hold in memory stays there while the shared room lasts.
+            let room = spool
+                .filter(|s| n > s.memory_per_body())
+                .and_then(|s| s.keep_resident(n));
+            let mut sink = Sink::new(spool.filter(|_| room.is_none()), 0);
             rd.take(&mut sink, n, Some(n)).await?;
             let data = sink.finish().await?;
             Ok(Body {
                 data,
                 trailers: Vec::new(),
+                room,
             })
         }
     }

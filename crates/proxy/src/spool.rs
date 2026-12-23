@@ -31,8 +31,12 @@ const LOAD_PIECE: usize = 4 << 20;
 pub struct BodySpool {
     /// A directory only the agent can read.
     pub dir: PathBuf,
-    /// The most of one body held in memory while it arrives; a longer one goes to a file.
+    /// The most of one body held in memory while it arrives; a longer one goes to a file, unless
+    /// `resident_bytes` has room for all of it.
     pub memory_per_body: usize,
+    /// The bytes of longer bodies with a declared length that stay in memory all the same, all
+    /// together. One of them never touches the disk; many at once mostly do.
+    pub resident_bytes: usize,
     /// The bytes all the files together may take.
     pub disk_bytes: u64,
     /// The bytes the file system keeps free, or 5 % of it where that is less.
@@ -47,6 +51,7 @@ impl BodySpool {
         BodySpool {
             dir,
             memory_per_body: 64 << 10,
+            resident_bytes: 64 << 20,
             disk_bytes: 4 << 30,
             disk_margin: 1 << 30,
             inspect_bytes: 128 << 20,
@@ -58,6 +63,8 @@ pub(crate) struct Spool {
     settings: BodySpool,
     /// The bytes of the files that are open.
     used: AtomicU64,
+    /// One permit for each KiB of `resident_bytes`.
+    resident: Arc<Semaphore>,
     /// One permit for each KiB of `inspect_bytes`.
     inspect: Arc<Semaphore>,
     inspect_kib: u32,
@@ -115,9 +122,11 @@ impl Spool {
         let inspect_kib = u32::try_from(settings.inspect_bytes >> 10)
             .unwrap_or(u32::MAX >> 4)
             .clamp(1, u32::MAX >> 4);
+        let resident_kib = (settings.resident_bytes >> 10).min(Semaphore::MAX_PERMITS);
         Arc::new(Spool {
             settings,
             used: AtomicU64::new(0),
+            resident: Arc::new(Semaphore::new(resident_kib)),
             inspect: Arc::new(Semaphore::new(inspect_kib as usize)),
             inspect_kib,
             gate: DiskGate::new(DiskGate::default_slots(), DISK_DEADLINE),
@@ -126,6 +135,13 @@ impl Spool {
 
     pub fn memory_per_body(&self) -> usize {
         self.settings.memory_per_body
+    }
+
+    /// Room to keep a body of `len` bytes in memory, when the shared room still has it. Nothing
+    /// waits for it: without it the body goes to a file.
+    pub fn keep_resident(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(len.div_ceil(1024)).ok()?;
+        self.resident.clone().try_acquire_many_owned(kib).ok()
     }
 
     /// An empty body file; nothing is made on disk until the first [`SpoolFile::append`].

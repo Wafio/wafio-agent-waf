@@ -308,14 +308,16 @@ bodies together stay under 256 MiB; past that a body takes memory as it arrives,
 A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
 Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.
 
-A body longer than 64 KiB is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
-0600) and lies in the cache directory `/var/cache/wafio-waf`, so nothing is left after a restart. Before the verdict the agent reads
-the body back into memory and inspects it as before; the application gets nothing until then, and then gets it from the file.
-Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. A body that a decrypt or
-encrypt field rule rewrites is sent from memory. The files together take at most 4 GiB (`WAFIO_BODY_SPOOL_BYTES`, in bytes; `0`
-keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Past a limit, or when a file cannot be
-written or read, the request gets 503 and the agent logs one line a minute. An agent that cannot use the cache directory keeps
-bodies in memory.
+Long request bodies take little memory when many arrive at once. A body longer than 64 KiB that has a declared length stays in
+memory only while such bodies together fit 64 MiB, so that one upload never touches the disk. Past that, and for a chunked body
+past 64 KiB, the body is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
+0600) and lies in the cache directory `/var/cache/wafio-waf`, so nothing is left after a restart. Before the verdict the agent
+reads the body back into memory and inspects it as before; the application gets nothing until then, and then gets it from the
+file. Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. A body that a
+decrypt or encrypt field rule rewrites is sent from memory. The files together take at most 4 GiB (`WAFIO_BODY_SPOOL_BYTES`, in
+bytes; `0` keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Past a limit, or when a
+file cannot be written or read, the request gets 503 and the agent logs one line a minute. An agent that cannot use the cache
+directory keeps bodies in memory.
 
 ## FastCGI upstreams
 

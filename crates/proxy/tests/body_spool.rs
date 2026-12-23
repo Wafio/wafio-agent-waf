@@ -2,8 +2,6 @@
 //! bytes at the application, nothing left behind, and `503` past the disk limit.
 
 mod common;
-#[path = "common/fake_engine.rs"]
-mod fake_engine;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -44,6 +42,7 @@ impl Drop for Dir {
 fn files_in(dir: &Dir) -> BodySpool {
     let mut spool = BodySpool::new(dir.0.clone());
     spool.memory_per_body = 8 * KIB;
+    spool.resident_bytes = 0;
     spool
 }
 
@@ -255,6 +254,7 @@ async fn without_its_directory_only_short_bodies_pass() {
     let up = http_upstream().await;
     let mut spool = BodySpool::new("/nonexistent/body-spool".into());
     spool.memory_per_body = 8 * KIB;
+    spool.resident_bytes = 0;
     let (_h, addr) = serve(
         vec![spooled_app(&format!("http://{}", up.addr), "{}")],
         Some(spool),
@@ -263,6 +263,28 @@ async fn without_its_directory_only_short_bodies_pass() {
     assert_eq!(long.status, 503);
     let short = one(addr, &post("/u", "text/plain", &letters(4 * KIB))).await;
     assert_eq!(short.status, 200);
+}
+
+/// Without a directory a long body passes only while it fits the room for long bodies in memory,
+/// which it gives back when it is done.
+#[tokio::test]
+async fn a_long_body_stays_in_memory_while_there_is_room_for_it() {
+    let up = http_upstream().await;
+    let mut spool = BodySpool::new("/nonexistent/body-spool".into());
+    spool.memory_per_body = 8 * KIB;
+    spool.resident_bytes = LONG + LONG / 2;
+    let (_h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
+        Some(spool),
+    );
+    let raw = post("/u", "text/plain", &letters(LONG));
+    let (start, end) = raw.split_at(raw.len() - 1);
+    let mut first = Client::connect(addr).await.unwrap();
+    first.0.get_mut().write_all(start).await.unwrap();
+    settle().await;
+    assert_eq!(one(addr, &raw).await.status, 503);
+    assert_eq!(first.send(end).await.unwrap().status, 200);
+    assert_eq!(one(addr, &raw).await.status, 200);
 }
 
 #[tokio::test]

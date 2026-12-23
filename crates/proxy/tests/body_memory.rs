@@ -13,6 +13,7 @@ use std::time::Duration;
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use wafio_proxy::{BodySpool, Proxy, ProxyOptions};
 
 const MIB: usize = 1 << 20;
@@ -69,16 +70,22 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-/// An upstream that reads each body and keeps none of it.
-async fn discarding_upstream() -> SocketAddr {
+/// An upstream that reads each body and keeps none of it, and reads none before `gate` has a
+/// permit for it. The second value counts the heads it has read.
+async fn discarding_upstream(gate: Arc<Semaphore>) -> (SocketAddr, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
+    let heads = Arc::new(AtomicUsize::new(0));
+    let seen = heads.clone();
     tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else { return };
+            let (gate, seen) = (gate.clone(), seen.clone());
             tokio::spawn(async move {
                 let mut r = BufReader::new(s);
                 while let Ok(Some((_, headers))) = read_head(&mut r).await {
+                    seen.fetch_add(1, SeqCst);
+                    gate.acquire().await.unwrap().forget();
                     let n: u64 =
                         header(&headers, "content-length").map_or(0, |v| v.parse().unwrap());
                     let mut body = (&mut r).take(n);
@@ -90,7 +97,20 @@ async fn discarding_upstream() -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, heads)
+}
+
+/// What the heap holds once it stops changing.
+async fn settled() -> usize {
+    let mut held = LIVE.load(SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = LIVE.load(SeqCst);
+        if now == held {
+            return held;
+        }
+        held = now;
+    }
 }
 
 /// Starts `count` uploads of `whole` declared bytes and sends `sent` of each. The connections, and
@@ -115,16 +135,7 @@ async fn arriving(
         }
         open.push(c);
     }
-    let mut held = LIVE.load(SeqCst);
-    loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let now = LIVE.load(SeqCst);
-        if now == held {
-            break;
-        }
-        held = now;
-    }
-    (open, held.saturating_sub(before))
+    (open, settled().await.saturating_sub(before))
 }
 
 /// Sends what `c` still owes of its `whole` bytes; the status.
@@ -179,7 +190,7 @@ async fn upload(
 
 #[tokio::test]
 async fn an_upload_is_in_memory_once() {
-    let up = discarding_upstream().await;
+    let (up, _) = discarding_upstream(Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))).await;
     let mut a = app("a1", free_port(), &format!("http://{up}"));
     a.analysis = analysis_setup(r#"{"request_body_limit":"64M"}"#);
     let (_h, addr) = Harness::serve(vec![a]);
@@ -246,18 +257,19 @@ async fn an_upload_is_in_memory_once() {
     assert!(held >= 4 * whole, "{held} bytes held after the cut uploads");
     drop(_open);
 
-    uploads_in_files_together_take_no_more_than_their_inspection_budget(&up, &piece).await;
+    uploads_in_files_together_take_no_more_than_their_inspection_budget(&piece).await;
 }
 
-/// Six uploads held open at once, then finished: in files they are in memory one at a time.
-async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(
-    up: &SocketAddr,
-    piece: &[u8],
-) {
+/// Six uploads held open at once, then finished, for an application that reads none of them yet:
+/// in files they are in memory one at a time, and only to be inspected.
+async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(piece: &[u8]) {
     const AT_ONCE: usize = 6;
+    let gate = Arc::new(Semaphore::new(0));
+    let (up, heads) = discarding_upstream(gate.clone()).await;
     let dir = std::env::temp_dir().join(format!("body-memory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut spool = BodySpool::new(dir.clone());
+    spool.resident_bytes = 0;
     spool.inspect_bytes = BODY;
     let mut opts = ProxyOptions::new(Arc::new(|_| {}));
     opts.body_spool = Some(spool);
@@ -267,7 +279,8 @@ async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(
     let addr: SocketAddr = format!("127.0.0.1:{}", a.listen_port).parse().unwrap();
     proxy.apply(vec![a]).unwrap();
 
-    let before = LIVE.load(SeqCst);
+    // What earlier uploads held is free by now.
+    let before = settled().await;
     PEAK.store(before, SeqCst);
     let mut clients = Vec::new();
     for _ in 0..AT_ONCE {
@@ -284,6 +297,16 @@ async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(
     for c in &mut clients {
         c.0.get_mut().write_all(piece).await.unwrap();
     }
+    // Every one is inspected and on its way.
+    let inspected = async {
+        while heads.load(SeqCst) < AT_ONCE {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), inspected)
+        .await
+        .expect("all reach the application");
+    gate.add_permits(AT_ONCE);
     for c in &mut clients {
         assert_eq!(read_reply(&mut c.0).await.unwrap().status, 200);
     }
