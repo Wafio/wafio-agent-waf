@@ -79,9 +79,22 @@ pub fn main_entry() -> ExitCode {
     }
 }
 
+// The allocator of the agent's binaries, of which this declares one more function.
+use libmimalloc_sys as _;
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    safe fn mi_collect(force: bool);
+}
+
+/// Hands the pages the calling thread has freed back to the system.
+fn release_freed_memory() {
+    mi_collect(true);
+}
+
 /// Startup up to exporting the engine environment, single-threaded; then the Tokio runtime.
 fn start(mut f: flags::AgentArgs) -> Result<(), String> {
     stderr_log::init();
+    let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(release_freed_memory);
     // Keeps the keys of the served certificates out of core dumps and away from ptrace.
     #[cfg(target_os = "linux")]
     if let Err(e) = nix::sys::prctl::set_dumpable(false) {
@@ -129,4 +142,22 @@ fn start(mut f: flags::AgentArgs) -> Result<(), String> {
     drop(rt);
     run::finish_cache_write_blocking();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start turns the release on before anything can fail it, so one without its required flags
+    /// shows that it did.
+    #[test]
+    fn a_start_hands_the_pages_of_long_bodies_back() {
+        let args = flags::Cli::try_parse_from(["wafio-waf-agent"])
+            .unwrap()
+            .agent;
+        assert!(start(args).is_err());
+        wafio_engine_rules::rule_memory::AFTER_BODY
+            .get()
+            .expect("set by a start")();
+    }
 }

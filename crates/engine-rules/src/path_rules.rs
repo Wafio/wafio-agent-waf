@@ -1,8 +1,8 @@
 //! Custom rules evaluated on both path readings.
 
 use crate::custom_rules::{
-    CustomGuiRule, RequestRuleContext, gui_rule_matches, gui_rule_matches_script,
-    sorted_by_priority,
+    CustomGuiRule, RequestRuleContext, gui_rule_match, gui_rule_matches, gui_rule_matches_script,
+    names_body, sorted_by_priority,
 };
 use crate::custom_rules_v2::{TuningPlan, TuningRule};
 use crate::forwarded_path::RequestPathReadings;
@@ -49,6 +49,10 @@ pub struct GuiRuleOutcome {
     pub rule_id: String,
     pub log_rule_id: String,
     pub challenge_rule_id: String,
+    /// The allow rule that matched read the body's JSON to do so.
+    pub allow_read_json: bool,
+    /// The allow rule that matched has a condition on the body.
+    pub allow_reads_body: bool,
 }
 
 pub fn evaluate_gui_rules_on_paths(
@@ -68,14 +72,24 @@ pub fn evaluate_gui_rules_on_paths(
         .into_owned();
         match action.as_str() {
             "allow" => {
-                if rp.no_exemption
-                    || !gui_rule_matches(&r, ctx)
-                    || (rp.script.is_empty() && alt.is_some_and(|a| !gui_rule_matches(&r, a)))
-                {
+                if rp.no_exemption {
                     continue;
+                }
+                let Some(mut read_json) = gui_rule_match(&r, ctx) else {
+                    continue;
+                };
+                if rp.script.is_empty()
+                    && let Some(a) = alt
+                {
+                    let Some(read) = gui_rule_match(&r, a) else {
+                        continue;
+                    };
+                    read_json |= read;
                 }
                 out.action = action;
                 out.rule_id = r.id.clone();
+                out.allow_read_json = read_json;
+                out.allow_reads_body = r.conditions.iter().any(|c| names_body(&c.field));
                 return out;
             }
             "block" | "log" | "challenge" => {

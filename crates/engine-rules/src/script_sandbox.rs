@@ -6,7 +6,8 @@
 
 use std::time::Duration;
 
-use crate::custom_rules::{CustomScriptRule, RequestRuleContext, ScriptResult, sorted_by_priority};
+use crate::custom_rules::{CustomScriptRule, RequestRuleContext, sorted_by_priority};
+use crate::script_result::ScriptResult;
 
 pub const DEFAULT_PER_SCRIPT_TIMEOUT: Duration = Duration::from_millis(5);
 pub const DEFAULT_SCRIPT_BATCH_BUDGET: Duration = Duration::from_millis(15);

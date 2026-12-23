@@ -280,7 +280,8 @@ mod tests {
             run_detection(|| {
                 let p =
                     wafio_engine_rules::parse_body_for_rules(b"application/json", body.as_bytes());
-                let values = wafio_engine_rules::json_pointer_value(Some(&p), "", "");
+                let every = wafio_engine_rules::Members::Every;
+                let values = wafio_engine_rules::json_pointer_value(Some(&p), "", "", every);
                 assert_eq!(values, b"1");
                 drop(p.clone());
             });

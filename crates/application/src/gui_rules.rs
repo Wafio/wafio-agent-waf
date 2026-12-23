@@ -6,12 +6,18 @@ use wafio_bytetext::strings::contains;
 use wafio_domain::{ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_ERROR, AnalysisResult};
 
 use crate::coverage::PARTIAL_COVERAGE_REQUESTS;
-use crate::deps::engine::{COVERAGE_FLAG_REGEX_BUDGET, GuiRuleOutcome};
+use crate::deps::engine::{
+    COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD, COVERAGE_FLAG_RULE_VALUE_LIMIT,
+    GuiRuleOutcome,
+};
 use crate::script_rules::merge_coverage_flags;
 
 fn rule_note(id: &str) -> Vec<u8> {
     [b"custom_gui_rule:".as_slice(), id.as_bytes()].concat()
 }
+
+/// How the message of a verdict that is only a mark of [`mark_rules_incomplete`] begins.
+const INCOMPLETE: &[u8] = b"custom_rule_incomplete:";
 
 /// The verdict of a terminal (allow/block) GUI rule.
 pub fn verdict_for_gui_rule(gui: &GuiRuleOutcome) -> AnalysisResult {
@@ -30,6 +36,15 @@ pub fn verdict_for_gui_rule(gui: &GuiRuleOutcome) -> AnalysisResult {
 pub fn run_gui_record_rules(r: &mut AnalysisResult, gui: &GuiRuleOutcome) {
     if r.analyze_method == ANALYZE_METHOD_ERROR {
         return;
+    }
+    // A log that only says that rules were not all evaluated is the matched rule's, and keeps that note.
+    if r.action == "log" && r.message.starts_with(INCOMPLETE) {
+        let challenge = !gui.challenge_rule_id.is_empty();
+        r.message = rule_note(match challenge {
+            true => &gui.challenge_rule_id,
+            false => &gui.log_rule_id,
+        });
+        r.match_detail = [&r.message[..], b"; ", &r.match_detail].concat();
     }
     match r.action.as_str() {
         "allow" => {
@@ -74,29 +89,31 @@ fn record_gui_rule_hit(r: &mut AnalysisResult, id: &str) {
     r.match_detail.extend_from_slice(&note);
 }
 
-/// An allow becomes LOG, the verdict carries coverage regex_budget.
-pub fn mark_regex_budget_incomplete(r: &mut AnalysisResult) {
+/// Some custom rule could not be evaluated: an allow becomes LOG, the verdict carries coverage `flag`.
+pub fn mark_rules_incomplete(r: &mut AnalysisResult, flag: &str) {
     if r.analyze_method == ANALYZE_METHOD_ERROR {
         return;
     }
-    let recorded = r
-        .coverage
-        .split(',')
-        .any(|f| f == COVERAGE_FLAG_REGEX_BUDGET);
+    let recorded = r.coverage.split(',').any(|f| f == flag);
+    // Counted once a request, also when rules missed it for several reasons.
+    let counted = r.coverage.split(',').any(|f| {
+        [
+            COVERAGE_FLAG_REGEX_BUDGET,
+            COVERAGE_FLAG_RULE_BODY_UNREAD,
+            COVERAGE_FLAG_RULE_VALUE_LIMIT,
+        ]
+        .contains(&f)
+    });
     let mut converted = false;
     if r.action != "block" && r.action != "log" {
         r.action = "log".into();
         r.analyze_method = ANALYZE_METHOD_CUSTOM_RULE.into();
-        r.message = [
-            b"custom_rule_incomplete:".as_slice(),
-            COVERAGE_FLAG_REGEX_BUDGET.as_bytes(),
-        ]
-        .concat();
+        r.message = [INCOMPLETE, flag.as_bytes()].concat();
         r.categories = vec!["CustomRule".into()];
         converted = true;
     }
-    r.coverage = merge_coverage_flags(&r.coverage, COVERAGE_FLAG_REGEX_BUDGET);
-    if !recorded {
+    r.coverage = merge_coverage_flags(&r.coverage, flag);
+    if !counted {
         PARTIAL_COVERAGE_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
     if (converted || !recorded) && !contains(&r.match_detail, b"coverage:") {
@@ -165,6 +182,35 @@ mod tests {
     }
 
     #[test]
+    fn a_matched_rule_is_named_when_rules_were_not_all_evaluated() {
+        for (log, challenge, action, id) in [
+            ("l1", "", "log", "l1"),
+            ("", "c1", "challenge", "c1"),
+            ("l1", "c1", "challenge", "c1"),
+        ] {
+            let mut r = AnalysisResult {
+                action: "allow".into(),
+                ..Default::default()
+            };
+            mark_rules_incomplete(&mut r, "rule_body_unread");
+            run_gui_record_rules(&mut r, &outcome(log, challenge));
+            let note = format!("custom_gui_rule:{id}");
+            assert_eq!(
+                (r.action.as_str(), r.message.as_slice()),
+                (action, note.as_bytes())
+            );
+            assert_eq!(
+                r.match_detail,
+                format!("{note}; coverage:rule_body_unread").into_bytes()
+            );
+            assert_eq!(r.coverage, "rule_body_unread");
+            if action == "challenge" {
+                assert_eq!(r.challenge_fallback, "log");
+            }
+        }
+    }
+
+    #[test]
     fn engine_verdicts_keep_detail() {
         let mut r = AnalysisResult {
             action: "block".into(),
@@ -203,7 +249,7 @@ mod tests {
             action: "allow".into(),
             ..Default::default()
         };
-        mark_regex_budget_incomplete(&mut r);
+        mark_rules_incomplete(&mut r, COVERAGE_FLAG_REGEX_BUDGET);
         assert_eq!(r.action, "log");
         assert_eq!(r.coverage, "regex_budget");
         assert_eq!(r.match_detail, b"coverage:regex_budget");
@@ -215,7 +261,7 @@ mod tests {
             match_detail: b"coverage:field_cap,regex_budget".to_vec(),
             ..Default::default()
         };
-        mark_regex_budget_incomplete(&mut r);
+        mark_rules_incomplete(&mut r, COVERAGE_FLAG_REGEX_BUDGET);
         assert_eq!(r.match_detail, b"coverage:field_cap,regex_budget");
     }
 

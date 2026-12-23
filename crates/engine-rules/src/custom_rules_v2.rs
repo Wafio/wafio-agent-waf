@@ -5,26 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::custom_rules::{RuleCondition, decode_rule_condition};
 use crate::json_decode::{self, DecodeTrace, JsonDecodeError, Value};
 
-/// A decoded JSON document of any shape: objects are maps (duplicate keys: last wins),
-/// numbers float64.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DynamicJson {
-    Null,
-    Bool(bool),
-    /// A number, kept as its literal text.
-    Number(String),
-    String(String),
-    Array(Vec<DynamicJson>),
-    Object(BTreeMap<String, DynamicJson>),
-}
-
 /// ParsedBody is the content-type-aware parse of a request body.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedBody {
     pub content_type: String,
-    /// Parsed JSON document when the body is JSON; None otherwise.
-    pub json: Option<DynamicJson>,
-    pub json_flat: BTreeMap<String, String>,
+    /// The document when the body is JSON, members sorted by name, every value of a repeated name kept.
+    pub json: Option<Value>,
     pub form: BTreeMap<String, String>,
     pub form_pairs: Vec<FormValue>,
     pub multipart: BTreeMap<String, String>,
@@ -33,6 +19,12 @@ pub struct ParsedBody {
     pub multipart_content_types: BTreeMap<String, String>,
     pub files_count: i64,
     pub parse_error: String,
+    /// The body is over the limit, did not arrive whole, or is not the JSON its type says.
+    pub unread: bool,
+    /// An object of the document has a name more than once.
+    pub repeats: bool,
+    /// Data followed the document.
+    pub trailing: bool,
 }
 
 /// One name=value pair of a form body or query string (byte strings: request data).
