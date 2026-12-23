@@ -450,6 +450,45 @@ async fn a_body_a_rule_decrypts_reaches_the_application_as_plaintext() {
     );
 }
 
+/// Of a very long body, 1 MiB arrives outside the room: from there on it holds the room.
+#[tokio::test]
+async fn a_very_long_body_takes_its_room_after_one_mib() {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    fn counted(_: &File) -> io::Result<(u64, u64)> {
+        SEEN.fetch_add(1, Ordering::Relaxed);
+        Ok((50 << 30, 100 << 30))
+    }
+    let n = 32 * KIB * KIB;
+    let dir = Dir::new("sixteenth");
+    let up = http_upstream().await;
+    let mut spool = files_in(&dir);
+    spool.free_space = counted;
+    spool.resident_bytes = n;
+    let (_h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
+        Some(spool),
+    );
+    let long = post("/u", "text/plain", &letters(n));
+    // Less than a sixteenth of it, which is 2 MiB.
+    let mut first = Client::connect(addr).await.unwrap();
+    first
+        .0
+        .get_mut()
+        .write_all(&long[..KIB * KIB + 64 * KIB])
+        .await
+        .unwrap();
+    // While the room is free, the other body has it and no file is written.
+    let other = post("/u", "text/plain", &letters(LONG));
+    for _ in 0..50 {
+        settle().await;
+        assert_eq!(one(addr, &other).await.status, 200);
+        if SEEN.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+    }
+    panic!("the long body took no room");
+}
+
 #[tokio::test]
 async fn an_app_can_keep_its_bodies_off_the_disk() {
     static OFF: AtomicUsize = AtomicUsize::new(0);

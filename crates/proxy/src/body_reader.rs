@@ -101,6 +101,8 @@ const SMALL_CHUNK: usize = 8 << 10;
 /// address space, which a memory limit of the process or strict overcommit counts in full, so
 /// past this a body's memory grows as the body arrives.
 const CLAIM_CAP: usize = 256 << 20;
+/// The most of a declared body that arrives before the room for long bodies is taken or not.
+const UNCOUNTED_MAX: usize = 1 << 20;
 
 /// The part of [`CLAIM_CAP`] in use.
 static CLAIMED: AtomicUsize = AtomicUsize::new(0);
@@ -470,9 +472,10 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
             let mut sink = Sink::new(spool, 0, st);
             let (mut room, mut rest) = (None, n);
             // A body longer than one may hold in memory stays there while the shared room lasts.
-            // The room is taken once a sixteenth of the body has arrived: a head alone takes none.
+            // The room is taken once a sixteenth of the body has arrived, or 1 MiB of it: a head
+            // alone takes none, and no more than that stays outside the room.
             if let Some(spool) = spool.filter(|s| s.may_keep(n)) {
-                let first = (n / 16).max(spool.memory_per_body());
+                let first = (n / 16).min(UNCOUNTED_MAX).max(spool.memory_per_body());
                 rd.append(&mut sink.mem, first, None).await?;
                 rest -= first;
                 room = spool.keep_resident(n);
