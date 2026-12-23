@@ -5,7 +5,10 @@
 use wafio_application::{AnalyzeConfig, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
 use wafio_engine_fake::FakeEngine;
-use wafio_engine_rules::{CustomGuiRule, RuleCondition, SemanticPoliciesConfig, TRANSFORMS_HOOK};
+use wafio_engine_rules::{
+    CustomGuiRule, RuleCondition, SemanticPoliciesConfig, TRANSFORMS_HOOK, TuningEffect,
+    TuningRule, TuningScope,
+};
 
 fn condition(field: &str, operator: &str, value: &str) -> RuleCondition {
     RuleCondition {
@@ -413,6 +416,52 @@ fn a_long_body_that_cannot_be_paid_for_reads_as_nothing_to_a_rule_that_restricts
         (v.action.as_str(), v.coverage.as_str()),
         ("log", "regex_budget")
     );
+}
+
+#[test]
+fn a_body_up_to_64_kib_that_cannot_be_paid_for_counts_as_any_unread_regex() {
+    wafio_engine_api::install(&FakeEngine);
+    let body = format!(r#"{{"q":"{}","z":"wafio-test-sql"}}"#, noise(60_000));
+    let req = request("", &[], &body);
+    let allow = || rule("a", "allow", &[condition("path", "equals", "/p")]);
+    // The allow rule is dropped, so the engines look at the body.
+    for stops in [
+        condition("json", "matches", STOPS),
+        each("json", "matches", STOPS),
+    ] {
+        let v = decide(vec![rule("s", "block", &[stops]), allow()], &req);
+        assert_eq!(v.action, "block", "{}", String::from_utf8_lossy(&v.message));
+    }
+}
+
+#[test]
+fn an_exemption_does_not_rest_on_a_long_text_that_was_not_read() {
+    wafio_engine_api::install(&FakeEngine);
+    // Matches the empty text too, so reading nothing would hold.
+    let pattern = format!("{STOPS}|^$");
+    let matches = condition("json:/q", "matches", &pattern);
+    let body = format!(r#"{{"q":"{}","z":"wafio-test-sql"}}"#, noise(200_000));
+    let req = request("", &[], &body);
+    let allow = rule("a", "allow", std::slice::from_ref(&matches));
+    assert_eq!(decide(vec![allow], &req).action, "block");
+    let tuning = TuningRule {
+        id: "t".into(),
+        enabled: true,
+        scope: TuningScope {
+            logic: "and".into(),
+            conditions: vec![matches],
+        },
+        effect: TuningEffect {
+            skip_semantic: vec!["*".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cfg = AnalyzeConfig {
+        custom_tuning_rules: vec![tuning],
+        ..Default::default()
+    };
+    assert_eq!(analyze(&req, &cfg).action, "block");
 }
 
 #[test]

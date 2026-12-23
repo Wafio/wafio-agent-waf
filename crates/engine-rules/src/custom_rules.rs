@@ -253,6 +253,14 @@ impl RequestRuleContext {
             .get_or_init(|| read_form_pairs(&self.query))
     }
 
+    /// Notes a regex condition that went without its text, so that the decision is as incomplete as
+    /// when the request's own regex budget runs out.
+    fn miss_regex(&self) {
+        if let Some(b) = &self.regex_budget {
+            b.lock().unwrap_or_else(|p| p.into_inner()).miss();
+        }
+    }
+
     fn pays_for_regex(&self, instructions: usize, n: usize) -> bool {
         self.regex_budget.as_ref().is_none_or(|b| {
             let mut b = b.lock().unwrap_or_else(|p| p.into_inner());
@@ -489,7 +497,7 @@ impl<'a> Matcher<'a> {
     /// The condition against one joined text. When that of a long JSON body cannot be paid for, a
     /// rule that restricts reads the target as if nothing of the body had been read.
     fn on_text(&self, text: &[u8], pays: Pays, ctx: &RequestRuleContext) -> bool {
-        self.holds(text, ctx, pays, false).unwrap_or_else(|| {
+        self.paid(text, ctx, pays, false).unwrap_or_else(|| {
             if !(self.restricts && ctx.has_long_json()) {
                 return false;
             }
@@ -497,6 +505,23 @@ impl<'a> Matcher<'a> {
             let text = read_text(&self.c.field, &self.c.body_scope, Members::Last, &bare);
             self.holds(&text, &bare, Pays::Request, false) == Some(true)
         })
+    }
+
+    /// [`Matcher::holds`] for text or a value of the request. A regex that a body of up to 64 KiB
+    /// leaves unpaid counts against the request's own budget too: the decision is as incomplete as
+    /// when any other regex goes unread, and `on_uninspected` and allow rules take it so.
+    fn paid(
+        &self,
+        value: &[u8],
+        ctx: &RequestRuleContext,
+        pays: Pays,
+        single: bool,
+    ) -> Option<bool> {
+        let held = self.holds(value, ctx, pays, single);
+        if held.is_none() && !ctx.has_long_json() {
+            ctx.miss_regex();
+        }
+        held
     }
 
     /// Whether the condition asks what is in its target. One that says what is missing or short
@@ -548,7 +573,7 @@ impl<'a> Matcher<'a> {
             if out_of_budget {
                 return true;
             }
-            held = self.holds(v, ctx, Pays::Json, true) == Some(true);
+            held = self.paid(v, ctx, Pays::Json, true) == Some(true);
             held
         });
         held
