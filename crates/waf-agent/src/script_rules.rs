@@ -202,9 +202,11 @@ impl Scripts {
             run
         };
         for rule in &self.rules {
-            let verdict = if Instant::now() >= end {
+            // The run with the document. A run without the body is owed to a script that did not
+            // finish, or that was not given the document.
+            let (first, owed) = if Instant::now() >= end {
                 unfinished(&mut res, &rule.id, "budget");
-                None
+                (None, true)
             } else {
                 let (before, started) = (prepared(), Instant::now());
                 let mut done = run(rule, &view, end);
@@ -220,11 +222,9 @@ impl Scripts {
                     }
                 }
                 let read_large_json = view.read_large_json.take();
+                let refused = view.refused.take();
                 match done.incomplete() {
-                    None => match done.verdict {
-                        Some(verdict) => Some(verdict),
-                        None => continue,
-                    },
+                    None => (done.verdict, refused),
                     Some(reason) => {
                         let content = res.content_incomplete;
                         unfinished(&mut res, &rule.id, reason);
@@ -232,26 +232,45 @@ impl Scripts {
                         if read_large_json {
                             res.content_incomplete = content;
                         }
-                        None
+                        (None, true)
                     }
                 }
             };
-            let verdict = match (verdict, &bare) {
-                // An allow after a rule that did not finish proves nothing: that rule might have
-                // blocked.
-                (Some(Verdict::Allow), _) if res.incomplete => continue,
-                (Some(verdict), _) => verdict,
-                (None, Some(bare)) if !bare_left.is_zero() => {
+            let second = match &bare {
+                Some(bare) if owed && !bare_left.is_zero() => {
                     let started = Instant::now();
                     let view = View::new(bare, converted);
                     let done = run(rule, &view, started + bare_left);
                     bare_left = bare_left.saturating_sub(started.elapsed());
-                    match done.verdict {
-                        Some(v) if done.incomplete().is_none() && v != Verdict::Allow => v,
-                        _ => continue,
+                    // A script that does not finish without the body either is unfinished for that
+                    // reason too, which may raise the verdict.
+                    if let Some(reason) = done.incomplete() {
+                        unfinished(&mut res, &rule.id, reason);
                     }
+                    done.verdict
                 }
-                (None, _) => continue,
+                Some(_) if owed => {
+                    unfinished(&mut res, &rule.id, "budget");
+                    None
+                }
+                _ => None,
+            };
+            let verdict = match (owed && bare.is_some(), first, second) {
+                (false, first, _) => first,
+                // What restricts more of the two runs; an allow only when both allow.
+                (true, Some(Verdict::Block), _) | (true, _, Some(Verdict::Block)) => {
+                    Some(Verdict::Block)
+                }
+                (true, Some(Verdict::Log), _) | (true, _, Some(Verdict::Log)) => Some(Verdict::Log),
+                (true, Some(Verdict::Allow), Some(Verdict::Allow)) => Some(Verdict::Allow),
+                _ => None,
+            };
+            let verdict = match verdict {
+                // An allow after a rule that did not finish proves nothing: that rule might have
+                // blocked.
+                Some(Verdict::Allow) if res.incomplete => continue,
+                Some(verdict) => verdict,
+                None => continue,
             };
             res.action = verdict.as_str().into();
             res.rule_id = rule.id.clone();
@@ -266,6 +285,8 @@ struct View<'a> {
     ctx: &'a RequestRuleContext,
     /// The running script read the JSON of a body over 64 KiB.
     read_large_json: Cell<bool>,
+    /// The running script was refused the document.
+    refused: Cell<bool>,
     /// How long turning the document into the interpreter's form took.
     converting: Cell<Duration>,
     /// The limit on documents in the interpreter's form.
@@ -277,6 +298,7 @@ impl<'a> View<'a> {
         View {
             ctx,
             read_large_json: Cell::new(false),
+            refused: Cell::new(false),
             converting: Cell::new(Duration::ZERO),
             converted,
         }
@@ -368,6 +390,7 @@ impl RequestContext for View<'_> {
         let doc: &Option<(Json, Option<Held>)> = doc?;
         if doc.is_none() {
             body.withhold();
+            self.refused.set(true);
         }
         doc.as_ref().map(|(doc, _)| Cow::Borrowed(doc))
     }
@@ -626,10 +649,16 @@ end"#;
 
     #[test]
     fn a_large_document_that_stops_a_script_is_not_a_reason_to_block() {
-        let body = format!("[{}1]", "1,".repeat(500_000));
+        let body = format!("[{}1]", "1,".repeat(40_000));
         for (script, per_script_ms) in [
-            ("x = waf_json()\nwhile (true):\n    y = 1\nend", 5_000),
-            ("x = waf_field(\"json\")\nwhile (true):\n    y = 1\nend", 2),
+            (
+                "if (waf_json() != null) then:\n    while (true):\n        y = 1\n    end\nend",
+                5_000,
+            ),
+            (
+                "if (waf_field(\"json\") != \"\") then:\n    while (true):\n        y = 1\n    end\nend",
+                2,
+            ),
         ] {
             let scripts = compile("a", vec![rule("r", 0, script)]).1;
             let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(per_script_ms));
@@ -652,6 +681,50 @@ end"#;
                 "{numbers}"
             );
         }
+    }
+
+    #[test]
+    fn a_script_without_the_document_also_decides_without_the_body() {
+        let most = sandbox().1.max_alloc_bytes / CONVERTED_VALUE_BYTES;
+        let body = format!("{{\"token\":\"x\",\"n\":[{}1]}}", "1,".repeat(most));
+        for (script, action) in [
+            (
+                "waf_json()\nif (waf_field(\"json:/token\") == \"\") then:\n    waf_block()\nend",
+                "block",
+            ),
+            // An allow that only the run without the body gives does not stand.
+            (
+                "waf_json()\nif (waf_field(\"json:/token\") == \"\") then:\n    waf_allow()\nend",
+                "",
+            ),
+        ] {
+            let scripts = compile("a", vec![rule("r", 0, script)]).1;
+            let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(5_000));
+            assert_eq!(
+                (r.action.as_str(), r.incomplete),
+                (action, false),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_that_ends_with_neither_run_is_unfinished_for_both() {
+        let script = "for (x in waf_json()[\"n\"]):\n    y = x\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        let body = format!("{{\"n\":[{}1]}}", "1,".repeat(40_000));
+        let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(1));
+        // Out of time on the document, and a fault without one, which may raise the verdict.
+        assert!(r.incomplete && r.content_incomplete, "{}", r.coverage);
+    }
+
+    #[test]
+    fn an_allow_from_the_run_without_the_body_does_not_stand() {
+        let script = "if (waf_json() == null) then:\n    waf_allow()\nend\nwhile (true):\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        let body = format!("{{\"n\":[{}1]}}", "1,".repeat(40_000));
+        let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(5_000));
+        assert_eq!((r.action.as_str(), r.incomplete), ("", true));
     }
 
     #[test]
