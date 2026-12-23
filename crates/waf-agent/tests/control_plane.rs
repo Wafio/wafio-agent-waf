@@ -37,12 +37,17 @@ fn fx(name: &str) -> Vec<u8> {
 }
 
 struct Conn {
+    /// The message the stream opened with, read before the Welcome.
+    first: Option<AgentMessage>,
     inbound: Streaming<AgentMessage>,
     out: mpsc::Sender<Result<ServerMessage, Status>>,
 }
 
 impl Conn {
     async fn next(&mut self) -> AgentMessage {
+        if let Some(message) = self.first.take() {
+            return message;
+        }
         tokio::time::timeout(Duration::from_secs(30), self.inbound.message())
             .await
             .expect("agent message")
@@ -69,13 +74,18 @@ impl AgentControl for Fake {
             server_time_unix: 1,
             heartbeat_seconds: 30,
         };
+        // As the control plane does, the Hello is read before the Welcome goes out: the start probe
+        // closes its stream on the Welcome, and a Hello still unsent then never arrives.
+        let mut inbound = req.into_inner();
+        let first = inbound.message().await?;
         tx.send(Ok(ServerMessage {
             kind: Some(In::Welcome(w)),
         }))
         .await
         .unwrap();
         let _ = self.conns.send(Conn {
-            inbound: req.into_inner(),
+            first,
+            inbound,
             out: tx,
         });
         Ok(Response::new(ReceiverStream::new(rx)))
