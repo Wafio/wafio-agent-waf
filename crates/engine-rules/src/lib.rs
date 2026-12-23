@@ -21,6 +21,7 @@ pub mod pattern_compile;
 pub mod rule_operators;
 pub mod rule_regex;
 pub mod rule_values;
+pub mod script_result;
 pub mod script_sandbox;
 pub mod tuning;
 
@@ -37,5 +38,6 @@ pub use path_rules::*;
 pub use rule_operators::*;
 pub use rule_regex::*;
 pub use rule_values::*;
+pub use script_result::*;
 pub use script_sandbox::*;
 pub use tuning::*;
