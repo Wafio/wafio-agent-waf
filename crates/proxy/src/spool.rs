@@ -1,0 +1,481 @@
+//! Temporary files for request bodies too long to keep in memory while they arrive. A file has no
+//! name, so nothing is left when the agent stops, and its bytes count against a limit that all
+//! bodies share. For inspection a body is read back into memory, under a second limit. All file
+//! work runs on blocking threads.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use nix::libc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use wafio_agent_io::fastcgi_client::BodyPieces;
+
+use crate::static_files::{DISK_DEADLINE, DiskGate};
+
+/// The bytes written to a file at once and read from it for the application, which is what a body
+/// in a file holds in memory. A multiple of 8 below 64 KiB: one FastCGI record without padding.
+pub(crate) const PIECE: usize = (64 << 10) - 8;
+
+/// The bytes of one read back for inspection.
+const LOAD_PIECE: usize = 4 << 20;
+
+/// Where the request bodies go that are too long for memory, and the limits of that.
+#[derive(Clone, Debug)]
+pub struct BodySpool {
+    /// A directory only the agent can read.
+    pub dir: PathBuf,
+    /// The most of one body held in memory while it arrives; a longer one goes to a file.
+    pub memory_per_body: usize,
+    /// The bytes all the files together may take.
+    pub disk_bytes: u64,
+    /// The bytes the file system keeps free, or 5 % of it where that is less.
+    pub disk_margin: u64,
+    /// The bytes of bodies in files that are in memory for inspection at once. A longer body is
+    /// inspected alone.
+    pub inspect_bytes: usize,
+}
+
+impl BodySpool {
+    pub fn new(dir: PathBuf) -> BodySpool {
+        BodySpool {
+            dir,
+            memory_per_body: 64 << 10,
+            disk_bytes: 4 << 30,
+            disk_margin: 1 << 30,
+            inspect_bytes: 128 << 20,
+        }
+    }
+}
+
+pub(crate) struct Spool {
+    settings: BodySpool,
+    /// The bytes of the files that are open.
+    used: AtomicU64,
+    /// One permit for each KiB of `inspect_bytes`.
+    inspect: Arc<Semaphore>,
+    inspect_kib: u32,
+    gate: DiskGate,
+}
+
+/// Why a body cannot be written to a file or read back.
+#[derive(Debug)]
+pub enum Refused {
+    /// The limit of the files or the free space of the file system.
+    Full,
+    NoMemory,
+    Failed(io::Error),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Full => f.write_str("no room left for request body files"),
+            Refused::NoMemory => f.write_str("no memory"),
+            Refused::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<io::Error> for Refused {
+    fn from(e: io::Error) -> Refused {
+        match e.raw_os_error() {
+            Some(libc::ENOSPC | libc::EDQUOT) => Refused::Full,
+            _ => Refused::Failed(e),
+        }
+    }
+}
+
+/// True once a minute for one `last`: every request on a full disk would log the same line.
+pub(crate) fn once_a_minute(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
+/// The log line of a body answered `503` for a [`Refused`].
+pub(crate) fn warn_refused(app_id: &str, why: &Refused) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if once_a_minute(&LAST) {
+        tracing::warn!("[inline-proxy] app={app_id} request body answered 503: {why}");
+    }
+}
+
+impl Spool {
+    pub fn new(settings: BodySpool) -> Arc<Spool> {
+        let inspect_kib = u32::try_from(settings.inspect_bytes >> 10)
+            .unwrap_or(u32::MAX >> 4)
+            .clamp(1, u32::MAX >> 4);
+        Arc::new(Spool {
+            settings,
+            used: AtomicU64::new(0),
+            inspect: Arc::new(Semaphore::new(inspect_kib as usize)),
+            inspect_kib,
+            gate: DiskGate::new(DiskGate::default_slots(), DISK_DEADLINE),
+        })
+    }
+
+    pub fn memory_per_body(&self) -> usize {
+        self.settings.memory_per_body
+    }
+
+    /// An empty body file; nothing is made on disk until the first [`SpoolFile::append`].
+    pub fn file(self: &Arc<Self>) -> SpoolFile {
+        SpoolFile {
+            spool: self.clone(),
+            file: None,
+            len: 0,
+            taken: 0,
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Refused> {
+        self.gate
+            .run_counting(DISK_DEADLINE, || {}, work)
+            .await
+            .ok_or_else(|| Refused::Failed(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+/// One body in a file.
+pub(crate) struct SpoolFile {
+    spool: Arc<Spool>,
+    file: Option<Arc<File>>,
+    len: usize,
+    /// What this file has counted against the limit.
+    taken: u64,
+}
+
+impl SpoolFile {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Writes `buf` to the end of the file and empties it; its room is kept for the next piece.
+    pub async fn append(&mut self, buf: &mut Vec<u8>) -> Result<(), Refused> {
+        let n = buf.len() as u64;
+        self.taken += n;
+        if self.spool.used.fetch_add(n, Ordering::Relaxed) + n > self.spool.settings.disk_bytes {
+            return Err(Refused::Full);
+        }
+        let (spool, file, at) = (self.spool.clone(), self.file.clone(), self.len as u64);
+        let data = std::mem::take(buf);
+        let (written, mut data) = self
+            .spool
+            .run(move || (write_at(&spool.settings, file, at, &data), data))
+            .await?;
+        self.file = Some(written?);
+        self.len += data.len();
+        data.clear();
+        *buf = data;
+        Ok(())
+    }
+
+    fn file(&self) -> io::Result<Arc<File>> {
+        self.file
+            .clone()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// The bytes from `at` on, one [`PIECE`] at the most.
+    async fn read(&self, at: usize) -> Result<Vec<u8>, Refused> {
+        let (file, n) = (self.file()?, PIECE.min(self.len.saturating_sub(at)));
+        let read = move || {
+            let mut piece = vec![0; n];
+            file.read_exact_at(&mut piece, at as u64).map(|()| piece)
+        };
+        Ok(self.spool.run(read).await??)
+    }
+
+    /// The whole body in memory, once the budget for inspection has room for it. The room is
+    /// taken for as long as the returned permit lives.
+    async fn load(&self) -> Result<(Vec<u8>, OwnedSemaphorePermit), Refused> {
+        let kib = u32::try_from(self.len.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.spool.inspect_kib);
+        let permit = self
+            .spool
+            .inspect
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .expect("never closed");
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.len)
+            .map_err(|_| Refused::NoMemory)?;
+        while data.len() < self.len {
+            let (file, from) = (self.file()?, data.len());
+            let to = from + LOAD_PIECE.min(self.len - from);
+            let read = move || {
+                data.resize(to, 0);
+                file.read_exact_at(&mut data[from..], from as u64)
+                    .map(|()| data)
+            };
+            data = self.spool.run(read).await??;
+        }
+        Ok((data, permit))
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        self.spool.used.fetch_sub(self.taken, Ordering::Relaxed);
+        // Closing a large file that has no name frees its blocks: not on a worker thread.
+        if let Some(file) = self.file.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(file));
+        }
+    }
+}
+
+fn write_at(
+    settings: &BodySpool,
+    file: Option<Arc<File>>,
+    at: u64,
+    data: &[u8],
+) -> Result<Arc<File>, Refused> {
+    let file = match file {
+        Some(file) => file,
+        None => Arc::new(unnamed_file(&settings.dir)?),
+    };
+    let stat = nix::sys::statvfs::fstatvfs(&*file).map_err(io::Error::from)?;
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    let (unit, free, size) = (
+        stat.fragment_size() as u64,
+        stat.blocks_available() as u64,
+        stat.blocks() as u64,
+    );
+    if short_of_space(
+        free.saturating_mul(unit),
+        size.saturating_mul(unit),
+        settings.disk_margin,
+        data.len() as u64,
+    ) {
+        return Err(Refused::Full);
+    }
+    file.write_all_at(data, at)?;
+    Ok(file)
+}
+
+/// Whether `add` more bytes would leave less free than the file system keeps: `margin`, or 5 % of
+/// its `size` where that is less.
+fn short_of_space(free: u64, size: u64, margin: u64, add: u64) -> bool {
+    free < margin.min(size / 20).saturating_add(add)
+}
+
+fn read_write() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    options
+}
+
+/// A new file of `dir` that has no name.
+fn unnamed_file(dir: &Path) -> io::Result<File> {
+    read_write()
+        .custom_flags(libc::O_TMPFILE)
+        .open(dir)
+        // A file system without O_TMPFILE.
+        .or_else(|_| named_then_removed(dir))
+}
+
+fn named_then_removed(dir: &Path) -> io::Result<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(".body-{}-{n}", std::process::id()));
+    let file = read_write().create_new(true).open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// The body of a request: in memory, or in a file when it was too long for that.
+pub(crate) enum Payload {
+    Memory(Vec<u8>),
+    File(SpoolFile),
+}
+
+impl Default for Payload {
+    fn default() -> Payload {
+        Payload::Memory(Vec::new())
+    }
+}
+
+/// The body in memory, the file it came from, and the room it takes of the inspection budget.
+pub(crate) type Loaded = (Vec<u8>, Option<SpoolFile>, Option<OwnedSemaphorePermit>);
+
+impl Payload {
+    pub fn len(&self) -> usize {
+        match self {
+            Payload::Memory(data) => data.len(),
+            Payload::File(file) => file.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub async fn into_memory(self) -> Result<Loaded, Refused> {
+        match self {
+            Payload::Memory(data) => Ok((data, None, None)),
+            Payload::File(file) => {
+                let (data, permit) = file.load().await?;
+                Ok((data, Some(file), Some(permit)))
+            }
+        }
+    }
+}
+
+impl BodyPieces for Payload {
+    fn len(&self) -> usize {
+        Payload::len(self)
+    }
+
+    /// All that is left of a body in memory, the next piece of one in a file.
+    async fn piece(&self, at: usize) -> io::Result<Cow<'_, [u8]>> {
+        match self {
+            Payload::Memory(data) => Ok(Cow::Borrowed(&data[at.min(data.len())..])),
+            Payload::File(file) => file.read(at).await.map(Cow::Owned).map_err(|e| match e {
+                Refused::Failed(e) => e,
+                other => io::Error::other(other.to_string()),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let path = std::env::temp_dir().join(format!("spool-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            Dir(path)
+        }
+
+        fn names(&self) -> usize {
+            std::fs::read_dir(&self.0).unwrap().count()
+        }
+
+        fn spool(&self, change: impl FnOnce(&mut BodySpool)) -> Arc<Spool> {
+            let mut settings = BodySpool::new(self.0.clone());
+            change(&mut settings);
+            Spool::new(settings)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    async fn written(spool: &Arc<Spool>, body: &[u8]) -> SpoolFile {
+        let mut file = spool.file();
+        for part in body.chunks(100_000) {
+            file.append(&mut part.to_vec()).await.unwrap();
+        }
+        file
+    }
+
+    #[tokio::test]
+    async fn a_body_reads_back_from_a_private_file_with_no_name() {
+        let dir = Dir::new("round");
+        let spool = dir.spool(|_| {});
+        let body = pattern(9 << 20);
+        let file = written(&spool, &body).await;
+        assert_eq!(dir.names(), 0, "nothing to leave behind");
+        let meta = file.file().unwrap().metadata().unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.nlink()), (0o600, 0));
+        let (data, _room) = file.load().await.unwrap();
+        assert!(data == body);
+        // Twice over, as a second attempt at the application reads it.
+        let payload = Payload::File(file);
+        for _ in 0..2 {
+            let mut sent = Vec::new();
+            while sent.len() < payload.len() {
+                sent.extend_from_slice(&payload.piece(sent.len()).await.unwrap());
+            }
+            assert!(sent == body);
+        }
+        drop(payload);
+        assert_eq!(spool.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_shared_and_given_back() {
+        let dir = Dir::new("limit");
+        let spool = dir.spool(|s| s.disk_bytes = 250_000);
+        let first = written(&spool, &pattern(200_000)).await;
+        let mut second = spool.file();
+        let refused = second.append(&mut pattern(100_000)).await;
+        assert!(matches!(refused, Err(Refused::Full)), "{refused:?}");
+        drop((first, second));
+        written(&spool, &pattern(250_000)).await;
+    }
+
+    #[test]
+    fn the_file_system_keeps_its_margin() {
+        const G: u64 = 1 << 30;
+        assert!(!short_of_space(2 * G, 100 * G, G, 1000));
+        assert!(short_of_space(G, 100 * G, G, 1000));
+        // A small file system keeps 5 % of itself.
+        assert!(!short_of_space(G / 2, 8 * G, G, 1000));
+        assert!(short_of_space(8 * G / 20, 8 * G, G, 1000));
+    }
+
+    #[tokio::test]
+    async fn bodies_wait_for_room_to_be_inspected() {
+        let dir = Dir::new("room");
+        let spool = dir.spool(|s| s.inspect_bytes = 100 << 10);
+        let (a, b) = (
+            written(&spool, &pattern(60 << 10)).await,
+            written(&spool, &pattern(60 << 10)).await,
+        );
+        // A body longer than the whole budget takes all of it and is not stuck.
+        let big = written(&spool, &pattern(300 << 10)).await;
+        let held = a.load().await.unwrap();
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, b.load()).await.is_err());
+        drop(held);
+        drop(tokio::time::timeout(wait, b.load()).await.unwrap().unwrap());
+        assert_eq!(big.load().await.unwrap().0.len(), 300 << 10);
+    }
+
+    #[test]
+    fn the_file_of_a_file_system_without_tmpfile_is_removed_at_once() {
+        let dir = Dir::new("named");
+        let file = named_then_removed(&dir.0).unwrap();
+        assert_eq!(dir.names(), 0);
+        file.write_all_at(b"abc", 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_there_refuses() {
+        let spool = Spool::new(BodySpool::new("/nonexistent/spool".into()));
+        let refused = spool.file().append(&mut pattern(10)).await;
+        assert!(matches!(refused, Err(Refused::Failed(_))), "{refused:?}");
+    }
+}

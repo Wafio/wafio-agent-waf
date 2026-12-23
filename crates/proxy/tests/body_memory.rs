@@ -6,12 +6,14 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use wafio_proxy::{BodySpool, Proxy, ProxyOptions};
 
 const MIB: usize = 1 << 20;
 const PIECE: usize = 64 << 10;
@@ -242,4 +244,54 @@ async fn an_upload_is_in_memory_once() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_open, held) = arriving(addr, 4, whole, sent).await;
     assert!(held >= 4 * whole, "{held} bytes held after the cut uploads");
+    drop(_open);
+
+    uploads_in_files_together_take_no_more_than_their_inspection_budget(&up, &piece).await;
+}
+
+/// Six uploads held open at once, then finished: in files they are in memory one at a time.
+async fn uploads_in_files_together_take_no_more_than_their_inspection_budget(
+    up: &SocketAddr,
+    piece: &[u8],
+) {
+    const AT_ONCE: usize = 6;
+    let dir = std::env::temp_dir().join(format!("body-memory-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut spool = BodySpool::new(dir.clone());
+    spool.inspect_bytes = BODY;
+    let mut opts = ProxyOptions::new(Arc::new(|_| {}));
+    opts.body_spool = Some(spool);
+    let proxy = Proxy::new(opts);
+    let mut a = app("a1", free_port(), &format!("http://{up}"));
+    a.analysis = analysis_setup(r#"{"request_body_limit":"64M"}"#);
+    let addr: SocketAddr = format!("127.0.0.1:{}", a.listen_port).parse().unwrap();
+    proxy.apply(vec![a]).unwrap();
+
+    let before = LIVE.load(SeqCst);
+    PEAK.store(before, SeqCst);
+    let mut clients = Vec::new();
+    for _ in 0..AT_ONCE {
+        let mut c = Client::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /u HTTP/1.1\r\nHost: app.test\r\nContent-Type: text/plain\r\nContent-Length: {BODY}\r\n\r\n"
+        );
+        c.0.get_mut().write_all(head.as_bytes()).await.unwrap();
+        for _ in 1..BODY / PIECE {
+            c.0.get_mut().write_all(piece).await.unwrap();
+        }
+        clients.push(c);
+    }
+    for c in &mut clients {
+        c.0.get_mut().write_all(piece).await.unwrap();
+    }
+    for c in &mut clients {
+        assert_eq!(read_reply(&mut c.0).await.unwrap().status, 200);
+    }
+    let peak = PEAK.load(SeqCst) - before;
+    eprintln!("{AT_ONCE} uploads in files: {} KiB", peak >> 10);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        peak < BODY + REST,
+        "{peak} bytes for {AT_ONCE} bodies of {BODY}"
+    );
 }

@@ -32,6 +32,7 @@ use crate::proxy::Shared;
 use crate::redirect::outside_prefix;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::{self, Payload, Refused};
 use crate::websocket::{WsPlan, route_accepts_websocket};
 
 mod gate;
@@ -416,12 +417,13 @@ struct Decision {
 }
 
 /// One request. `size` is the length of its body; `body` is shorter where the route refused it
-/// for that length without reading it all.
+/// for that length without reading it all. A body in a file is read back for what looks at it and
+/// goes to the application from the file.
 pub(crate) async fn handle(
     shared: &Arc<Shared>,
     route: &Arc<Route>,
     mut req: InboundRequest,
-    body: Vec<u8>,
+    body: Payload,
     size: usize,
     peer_ip: Option<IpAddr>,
 ) -> pingora::Result<Done> {
@@ -430,6 +432,10 @@ pub(crate) async fn handle(
     let remote = effective_client_ip(&peer, &req.lines, &route.proxy_config);
 
     if is_verify_post(&req.method, &req.forward_path) {
+        let body = match body.into_memory().await {
+            Ok((body, ..)) => body,
+            Err(why) => return answer(no_room(route, &why)),
+        };
         return answer(gate::verify_post(shared, route, &req, body, &peer, &remote).await);
     }
 
@@ -451,12 +457,26 @@ pub(crate) async fn handle(
     // The call borrowed the request; it is built again around the request that now has its script.
     let c = Call::new(shared, route, &req, &peer, &remote, started, ws);
     let field_rules = rules_for_request_path(&route.analysis, &req);
+    let (body, file, room) = match body.into_memory().await {
+        Ok(loaded) => loaded,
+        Err(why) => return answer(no_room(route, &why)),
+    };
     let weight = body.len();
+    let whole = weight >= size;
     let body_read = size > 0;
-    let det = crate::run_detection_async(weight, || {
+    let mut det = crate::run_detection_async(weight, || {
         detect(route, &req, body, size, &field_rules, &remote, &peer)
     })
     .await;
+    // A body in a file goes to the application from there and leaves memory now, unless a rule
+    // of the path rewrites it.
+    // shortcut: a rewritten body is sent from memory and no longer counted; write it back to a
+    // file when apps with such rules get large uploads.
+    let file = file.filter(|_| !rewrites_body(&field_rules));
+    if file.is_some() {
+        det.body = Vec::new();
+    }
+    drop(room);
     let verdict = &det.verdict;
     let mut dec = gate::decide(&c, &det, bad_path, &notes);
     if dec.verdict.action == "block" && c.mode == "block" {
@@ -473,7 +493,7 @@ pub(crate) async fn handle(
     }
 
     // Only the length of a partial body is known to the verdict, so it must not travel on.
-    if det.body.len() < det.size {
+    if !whole {
         return answer(OutboundResponse::error(403, "Forbidden"));
     }
 
@@ -502,9 +522,26 @@ pub(crate) async fn handle(
     if let Some(hit) = serve::take_turn(&c, &dec, &plan, &mut pending).await {
         return answer(hit);
     }
-    let (body, ct_override) =
-        serve::upstream_body(det.body, &det.raw_ct, &det.ct_cat, &field_rules);
+    let (body, ct_override) = match file {
+        Some(file) => (Payload::File(file), None),
+        None => {
+            let (body, ct) = serve::upstream_body(det.body, &det.raw_ct, &det.ct_cat, &field_rules);
+            (Payload::Memory(body), ct)
+        }
+    };
     serve::forward(&c, &dec, &plan, pending, &body, ct_override.as_deref()).await
+}
+
+/// Whether a field rule changes the body: the application then gets other bytes than arrived.
+fn rewrites_body(field_rules: &[RequestFieldRule]) -> bool {
+    !fp::filter_decrypt_rules(field_rules).is_empty()
+        || !fp::filter_encrypt_rules(field_rules).is_empty()
+}
+
+/// The answer when a body in a file cannot be read back.
+fn no_room(route: &Route, why: &Refused) -> OutboundResponse {
+    spool::warn_refused(&route.app_id, why);
+    OutboundResponse::error(503, "No room for the request body")
 }
 
 #[cfg(test)]

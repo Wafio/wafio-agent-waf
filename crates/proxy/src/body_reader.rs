@@ -8,18 +8,19 @@
 //! which one of the others it was.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::head_parser::{self, HeadError};
+use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute};
 
 /// A request body: the bytes and the trailers a chunked body carried.
 #[derive(Default)]
 pub struct Body {
-    pub data: Vec<u8>,
+    pub data: Payload,
     pub trailers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -33,14 +34,14 @@ pub enum Stop {
     TooLong { data: Vec<u8>, size: usize },
     /// There is no memory to hold what arrived.
     NoMemory,
+    /// The body is too long for memory and cannot be written to a file.
+    Spool(Refused),
 }
 
 /// Says that a body could not be held, in one line a minute.
 pub(crate) fn warn_no_memory(app_id: &str) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-        *last = Some(Instant::now());
+    if once_a_minute(&LAST) {
         tracing::warn!("[inline-proxy] app={app_id} no memory for a request body, answered 503");
     }
 }
@@ -131,6 +132,70 @@ impl Drop for Claim {
     }
 }
 
+/// Where a body is read to: memory, and past what one body may hold there, a file, with memory
+/// as the buffer of the next piece.
+struct Sink<'a> {
+    mem: Vec<u8>,
+    spool: Option<&'a Arc<Spool>>,
+    file: Option<SpoolFile>,
+    /// How many bytes of a refused body the decision looks at, and those bytes of a body that is
+    /// in a file.
+    keep: usize,
+    start: Vec<u8>,
+}
+
+impl<'a> Sink<'a> {
+    fn new(spool: Option<&'a Arc<Spool>>, keep: usize) -> Sink<'a> {
+        Sink {
+            mem: Vec::new(),
+            spool,
+            file: None,
+            keep,
+            start: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.file.as_ref().map_or(0, SpoolFile::len) + self.mem.len()
+    }
+
+    /// What memory holds moves to the end of the file.
+    async fn flush(&mut self, spool: &Arc<Spool>) -> Result<(), Stop> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                self.start = self.mem[..self.keep.min(self.mem.len())].to_vec();
+                self.file.insert(spool.file())
+            }
+        };
+        file.append(&mut self.mem).await.map_err(Stop::Spool)?;
+        self.mem.shrink_to(PIECE);
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<Payload, Stop> {
+        if let Some(spool) = self.spool
+            && self.file.is_some()
+            && !self.mem.is_empty()
+        {
+            self.flush(spool).await?;
+        }
+        Ok(match self.file {
+            Some(file) => Payload::File(file),
+            None => Payload::Memory(self.mem),
+        })
+    }
+
+    /// The start of a body that is not read to its end.
+    fn into_start(mut self) -> Vec<u8> {
+        if self.file.is_some() {
+            return self.start;
+        }
+        self.mem.truncate(self.keep);
+        self.mem
+    }
+}
+
 struct Rd<'a, R> {
     io: &'a mut R,
     buffer: &'a mut BytesMut,
@@ -202,6 +267,33 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
                 Ok(n) if n > 0 => claim.filled(n),
                 _ => return Err(Stop::Failed),
             }
+        }
+        Ok(())
+    }
+
+    /// Appends the next `n` body bytes to the sink: [`Rd::append`] in memory, a piece at a
+    /// time past what one body may hold there.
+    async fn take(
+        &mut self,
+        sink: &mut Sink<'_>,
+        mut n: usize,
+        whole: Option<usize>,
+    ) -> Result<(), Stop> {
+        let Some(spool) = sink.spool else {
+            return self.append(&mut sink.mem, n, whole).await;
+        };
+        let hold = spool.memory_per_body().max(sink.keep);
+        // A body that goes to a file claims nothing for its whole length.
+        let whole = whole.filter(|&w| w <= hold);
+        while n > 0 {
+            let most = if sink.file.is_some() { PIECE } else { hold };
+            let step = n.min(most.saturating_sub(sink.mem.len()));
+            if step == 0 {
+                sink.flush(spool).await?;
+                continue;
+            }
+            self.append(&mut sink.mem, step, whole).await?;
+            n -= step;
         }
         Ok(())
     }
@@ -286,8 +378,10 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
 }
 
 /// Reads the body the head declares from `buf` (bytes already read) and then `io`. A body over
-/// `limit` is not read past its first `keep` bytes; `cap` is the read buffer size; `st`
-/// classifies a deadline that cuts the read off and a trailer that is too big.
+/// `limit` is not read past its first `keep` bytes; `cap` is the read buffer size; `spool` takes a
+/// body too long for memory; `st` classifies a deadline that cuts the read off and a trailer that
+/// is too big.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_framed_body<R: AsyncRead + Unpin>(
     io: &mut R,
     buf: &mut BytesMut,
@@ -295,6 +389,7 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
     limit: usize,
     keep: usize,
     cap: usize,
+    spool: Option<&Arc<Spool>>,
     st: &BodyState,
 ) -> Result<Body, Stop> {
     let mut rd = Rd {
@@ -306,24 +401,26 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
         // Neither a length nor chunked: a request has no body.
         -2 => Ok(Body::default()),
         -1 => {
-            let mut data: Vec<u8> = Vec::new();
+            let mut sink = Sink::new(spool, keep);
             loop {
                 let size = rd.read_chunk_length(st).await?;
                 if size == 0 {
                     break;
                 }
                 st.in_raw_read.store(true, Ordering::Relaxed);
-                if data.len() + size > limit {
-                    let total = data.len() + size;
-                    let more = keep.saturating_sub(data.len()).min(size);
-                    rd.append(&mut data, more, None).await?;
-                    data.truncate(keep);
-                    return Err(Stop::TooLong { data, size: total });
+                if sink.len() + size > limit {
+                    let total = sink.len() + size;
+                    let more = keep.saturating_sub(sink.len()).min(size);
+                    rd.take(&mut sink, more, None).await?;
+                    return Err(Stop::TooLong {
+                        data: sink.into_start(),
+                        size: total,
+                    });
                 }
                 if size < SMALL_CHUNK {
                     rd.need(size + 2).await?;
                 }
-                rd.append(&mut data, size, None).await?;
+                rd.take(&mut sink, size, None).await?;
                 rd.need(2).await?;
                 if &rd.buffer[..2] != b"\r\n" {
                     return Err(Stop::Failed);
@@ -332,17 +429,20 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
             }
             st.in_raw_read.store(false, Ordering::Relaxed);
             let trailers = rd.trailer(st).await?;
+            let data = sink.finish().await?;
             Ok(Body { data, trailers })
         }
         n => {
             let n = usize::try_from(n).map_err(|_| ())?;
             st.in_raw_read.store(true, Ordering::Relaxed);
-            let mut data = Vec::new();
             if n > limit {
+                let mut data = Vec::new();
                 rd.append(&mut data, keep.min(n), None).await?;
                 return Err(Stop::TooLong { data, size: n });
             }
-            rd.append(&mut data, n, Some(n)).await?;
+            let mut sink = Sink::new(spool, 0);
+            rd.take(&mut sink, n, Some(n)).await?;
+            let data = sink.finish().await?;
             Ok(Body {
                 data,
                 trailers: Vec::new(),
@@ -355,11 +455,18 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
 mod tests {
     use super::*;
 
+    fn bytes(data: Payload) -> Vec<u8> {
+        match data {
+            Payload::Memory(data) => data,
+            Payload::File(_) => panic!("no file was asked for"),
+        }
+    }
+
     async fn run(input: &[u8], cl: i64, limit: usize) -> (Result<Body, Stop>, Vec<u8>) {
         let mut io = input;
         let mut buf = BytesMut::new();
         let st = BodyState::default();
-        let r = read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, &st).await;
+        let r = read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, None, &st).await;
         // What is left: buffered, then still in the stream.
         (r, [&buf[..], io].concat())
     }
@@ -369,7 +476,7 @@ mod tests {
         let (r, rest) = run(b"3\r\nabc\r\n2;x=1\r\nde\r\n0 \r\n\r\nNEXT", -1, 100).await;
         let b = r.unwrap();
         assert_eq!(
-            (b.data.as_slice(), rest.as_slice()),
+            (bytes(b.data).as_slice(), rest.as_slice()),
             (&b"abcde"[..], &b"NEXT"[..])
         );
         let (r, _) = run(b"3\r\nabc\r\n0\r\nX-Tr: 1\r\nx-b : 2\r\n\r\n", -1, 100).await;
@@ -411,7 +518,7 @@ mod tests {
             let mut io = input;
             let mut buf = BytesMut::new();
             let st = BodyState::default();
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, 16 << 10, &st).await;
+            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, 16 << 10, None, &st).await;
             (r.is_err(), st.closed_silently())
         };
         assert_eq!(silent(b"").await, (true, true));
@@ -432,7 +539,7 @@ mod tests {
             let mut buf = BytesMut::from(&b"0\r\n"[..]);
             buf.extend_from_slice(&tail);
             let mut io: &[u8] = b"";
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, cap, &st).await;
+            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, cap, None, &st).await;
             (r.is_ok(), st.too_big())
         };
         // X-T: <pad>\r\n\r\n is `pad + 9` bytes from the trailer's first byte.
@@ -450,7 +557,10 @@ mod tests {
     #[tokio::test]
     async fn fixed_and_none() {
         let (r, rest) = run(b"abcNEXT", 3, 100).await;
-        assert_eq!((r.unwrap().data, rest), (b"abc".to_vec(), b"NEXT".to_vec()));
+        assert_eq!(
+            (bytes(r.unwrap().data), rest),
+            (b"abc".to_vec(), b"NEXT".to_vec())
+        );
         assert!(matches!(
             run(b"abc", 5000, 100).await.0,
             Err(Stop::TooLong { size: 5000, .. })
@@ -468,7 +578,7 @@ mod tests {
             let mut io = input;
             let mut buf = BytesMut::new();
             let st = BodyState::default();
-            match read_framed_body(&mut io, &mut buf, cl, 4, 3, 16 << 10, &st).await {
+            match read_framed_body(&mut io, &mut buf, cl, 4, 3, 16 << 10, None, &st).await {
                 Err(Stop::TooLong { data, size }) => (data, size),
                 _ => panic!("not too long"),
             }
@@ -496,8 +606,8 @@ mod tests {
             let (start, mut io) = input.split_at(100);
             let mut buf = BytesMut::from(start);
             let st = BodyState::default();
-            let r = read_framed_body(&mut io, &mut buf, cl, 2 << 20, 0, 16 << 10, &st).await;
-            let data = r.unwrap().data;
+            let r = read_framed_body(&mut io, &mut buf, cl, 2 << 20, 0, 16 << 10, None, &st).await;
+            let data = bytes(r.unwrap().data);
             assert!(data == body, "{cl}");
             if cl > 0 {
                 assert_eq!((data.capacity(), io), (body.len(), &b"NEXT"[..]));

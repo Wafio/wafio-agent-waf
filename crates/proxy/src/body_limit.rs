@@ -17,6 +17,7 @@ use crate::pipeline::{self, Done};
 use crate::proxy::Shared;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 
 /// How much of a body the policy refuses is still read: what content sniffing looks at, which
 /// holds the preview of the decision event.
@@ -86,7 +87,7 @@ pub(crate) async fn refuse(
         record_too_large(shared, route, &req, size, peer);
         return Some(OutboundResponse::error(413, "Request body too large"));
     }
-    match pipeline::handle(shared, route, req, data, size, peer).await {
+    match pipeline::handle(shared, route, req, Payload::Memory(data), size, peer).await {
         Ok(Done::Respond(r)) => Some(r),
         _ => None,
     }

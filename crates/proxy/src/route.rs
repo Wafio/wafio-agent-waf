@@ -30,6 +30,7 @@ use crate::pipeline::{self, Done};
 use crate::proxy::Shared;
 use crate::request::{InboundRequest, TlsClient};
 use crate::response::OutboundResponse;
+use crate::spool;
 use crate::upstream::ms;
 
 pub struct RouteApp {
@@ -138,6 +139,7 @@ impl RouteApp {
                 limits.stop,
                 keep,
                 route.header_buffer_size(),
+                self.shared.spool.as_ref(),
                 &st,
             ),
         )
@@ -175,10 +177,16 @@ impl RouteApp {
                     .await
                     .map(|(stream, next)| (stream, shrink_idle_buffer(next, consumed)));
             }
-            Ok(Err(Stop::NoMemory)) => {
-                body_reader::warn_no_memory(&route.app_id);
+            Ok(Err(stop @ (Stop::NoMemory | Stop::Spool(_)))) => {
+                let why = if let Stop::Spool(why) = stop {
+                    spool::warn_refused(&route.app_id, &why);
+                    "No room for the request body"
+                } else {
+                    body_reader::warn_no_memory(&route.app_id);
+                    "Not enough memory for the request body"
+                };
                 drop(buf);
-                let r = OutboundResponse::error(503, "Not enough memory for the request body");
+                let r = OutboundResponse::error(503, why);
                 let wire = wire(&r, &head, true);
                 linger::close_refused(stream, wire, write_ms, linger::DRAIN).await;
                 return None;

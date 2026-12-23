@@ -466,6 +466,8 @@ pub async fn run_waf_agent(
     if let crate::cache::CacheSetup::Ready(host) = &cache {
         opts.cache = Some(host.clone());
     }
+    let spool_limit = std::env::var("WAFIO_BODY_SPOOL_BYTES").unwrap_or_default();
+    opts.body_spool = crate::cache::body_spool(&cache, &spool_limit);
     opts.ip_rep = Some(iprep.clone());
     opts.good_bots = Some(good_bots.clone());
     opts.captcha = Some(Arc::new(Captcha {

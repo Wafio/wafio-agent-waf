@@ -19,6 +19,7 @@ use crate::proxy::Shared;
 use crate::redirect::{upstream_target, without_prefix};
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 use crate::upstream::{Forwarded, Streamed};
 use crate::websocket::Hook;
 
@@ -152,7 +153,7 @@ pub(super) async fn forward(
     dec: &Decision,
     plan: &Plan,
     mut pending: cache::Pending,
-    body: &[u8],
+    body: &Payload,
     ct_override: Option<&[u8]>,
 ) -> pingora::Result<Done> {
     let result = send_upstream(
@@ -323,7 +324,7 @@ pub(crate) async fn send_upstream(
     req: &InboundRequest,
     peer: &IpAddress,
     remote: &str,
-    fbody: &[u8],
+    fbody: &Payload,
     ct_override: Option<&[u8]>,
     validator: Option<&cache::Validator>,
     keep_copy: bool,
@@ -427,7 +428,7 @@ pub(crate) async fn send_upstream(
                 &target,
                 peer,
                 remote,
-                fbody,
+                fbody.len(),
                 ct_override,
             )
             .map_err(|e| ("", e.to_string()))?;
