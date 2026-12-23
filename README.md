@@ -399,11 +399,12 @@ causes (an error, a limit or a panic) may be raised to a block by `on_uninspecte
 (the deadline, the budget) never is. A script that read the JSON of a body over 64 KiB is only logged when it does not
 finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script.
 
-A script rule that does not finish on a JSON body over 64 KiB runs once more with nothing of the body read, in 15 ms of its
-own for all such runs of a request, and a `block` or `log` verdict from that run stands. `waf_json()` of a document over
-64 KiB is converted only while the process holds at most 4 MiB of such documents, counted as sent; past that it returns
-nothing and the decision carries `rule_body_unread`. Nothing a script does changes the request: the variables are copies and
-the `waf_*` builtins only read.
+A script rule that does not finish on a JSON body over 64 KiB runs once more with nothing of the body read, in 15 ms of
+its own for all such runs of a request, and a `block` or `log` verdict from that run stands. `waf_json()` of a document
+of more than 262,144 members and elements returns nothing, since it cannot fit the memory limit of a script. A document
+over 64 KiB is converted only while the process holds at most 4 MiB of such documents, counted as sent; past that
+`waf_json()` returns nothing too. In both cases the decision carries `rule_body_unread`. Nothing a script does changes
+the request: the variables are copies and the `waf_*` builtins only read.
 
 ## Without an engine
 

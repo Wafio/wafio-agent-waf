@@ -27,6 +27,8 @@ pub const FEATURE_SCRIPT_RULES: &str = "script_rules";
 /// Documents over 64 KiB that may be in the interpreter's form at one time, by their length as sent. That form
 /// takes up to about a hundred bytes for a byte of the document.
 const CONVERTED_BYTES_AT_ONCE: usize = 4 << 20;
+/// The least the interpreter's memory limit is charged for a member of a map or an element of a list.
+const CONVERTED_VALUE_BYTES: usize = 16;
 /// How much of [`CONVERTED_BYTES_AT_ONCE`] is taken.
 static CONVERTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -350,16 +352,17 @@ impl RequestContext for View<'_> {
         // Parsed first, so that its time is not counted as part of the conversion.
         body.json()?;
         let mut converting = Duration::ZERO;
-        // None when there is no room for one more long document.
+        // None with too many values, or with no room for one more long document.
         let doc = body.converted(|root| {
             let held = match body.is_large() {
                 true => Some(Held::take(self.converted, body.len())?),
                 false => None,
             };
             let started = Instant::now();
-            let doc = json_of(root);
+            // A document with more values than this never fits the memory limit of a script.
+            let doc = json_of(root, sandbox().1.max_alloc_bytes / CONVERTED_VALUE_BYTES);
             converting = started.elapsed();
-            Some((doc, held))
+            Some((doc?, held))
         });
         self.converting.set(self.converting.get() + converting);
         let doc: &Option<(Json, Option<Held>)> = doc?;
@@ -386,8 +389,9 @@ impl RequestContext for View<'_> {
 }
 
 /// The document the interpreter hands to `waf_json`, where a repeated key has its last value. Built without
-/// recursion: a body may nest ten thousand levels and a request thread's stack is small.
-fn json_of(root: &Value) -> Json {
+/// recursion: a body may nest ten thousand levels and a request thread's stack is small. None for more than
+/// `left` members and elements.
+fn json_of(root: &Value, mut left: usize) -> Option<Json> {
     enum Open<'a> {
         Array(slice::Iter<'a, Value>, Vec<Json>),
         Object(
@@ -408,15 +412,19 @@ fn json_of(root: &Value) -> Json {
                     done = Some(Json::Number(String::from_utf8_lossy(n).into_owned()))
                 }
                 Value::String(s) => done = Some(Json::String(s.clone())),
-                Value::Array(a) => open.push(Open::Array(a.iter(), Vec::with_capacity(a.len()))),
+                Value::Array(a) => {
+                    left = left.checked_sub(a.len())?;
+                    open.push(Open::Array(a.iter(), Vec::with_capacity(a.len())));
+                }
                 Value::Object(m) => {
+                    left = left.checked_sub(m.len())?;
                     open.push(Open::Object(m.iter(), Vec::with_capacity(m.len()), b""));
                 }
             }
         }
         if let Some(value) = done.take() {
             match open.last_mut() {
-                None => return value,
+                None => return Some(value),
                 Some(Open::Array(_, out)) => out.push(value),
                 Some(Open::Object(_, out, key)) => out.push((key.to_vec(), value)),
             }
@@ -647,6 +655,20 @@ end"#;
         }
         // A share is given back with the request's document.
         assert_eq!(FREE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_document_of_too_many_values_is_not_converted() {
+        let most = sandbox().1.max_alloc_bytes / CONVERTED_VALUE_BYTES;
+        let script = "if (waf_json() == null) then:\n    waf_log()\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        for (elements, action) in [(1_000, ""), (most + 1, "log")] {
+            let body = format!("[{}1]", "1,".repeat(elements - 1));
+            let ctx = json_context(body.as_bytes());
+            let r = scripts.run_script_rules(&ctx, budget(5_000));
+            assert_eq!((r.action.as_str(), r.incomplete), (action, false));
+            assert_eq!(ctx.parsed.as_ref().unwrap().unread(), action == "log");
+        }
     }
 
     #[test]
