@@ -120,6 +120,17 @@ fn a_long_body_without_room_is_read_as_one_over_the_limit_and_only_logged() {
     assert_eq!(decide("equals", "admin", &long, "block").action, "block");
     let numbers = format!(r#"{{"n":[{}1],"role":"admin"}}"#, "1,".repeat(100_000));
     unread(&numbers, "block");
+    // 100 KB, as many values as JSON gets into that: read beside them, so nothing gets past a rule
+    // for lack of room and nothing harmless is refused.
+    for (role, action) in [("admin", "block"), ("user", "allow")] {
+        let dense = format!(r#"{{"n":[{}1],"role":"{role}"}}"#, "1,".repeat(50_000));
+        let v = decide("equals", "admin", &dense, "block");
+        assert_eq!(
+            (v.action.as_str(), v.coverage.as_str()),
+            (action, ""),
+            "{role}"
+        );
+    }
     drop(taken);
     // The share is held as long as the body is, not only while it is parsed.
     let body = RuleBody::new(b"application/json", long.as_bytes(), false);
