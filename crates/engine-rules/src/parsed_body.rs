@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,9 @@ pub const JSON_PARSE_LIMIT_BYTES: usize = 1 << 20;
 pub const MULTIPART_PART_LIMIT: usize = 64;
 pub const PART_VALUE_LIMIT_BYTES: usize = 64 * 1024;
 pub const FILE_PREVIEW_LIMIT_BYTES: usize = 4 * 1024;
+/// Of the joined texts of the targets rules name, a request keeps this many and this much.
+const KEPT_TEXTS: usize = 16;
+const KEPT_TEXT_BYTES: usize = 8 << 20;
 
 /// Multipart hook: multipart parsing needs a media-type parser and a multipart reader, which this
 /// crate does not have. The pipeline crate installs it (it must fill multipart, multipart_parts,
@@ -47,9 +50,16 @@ struct Source {
     json_asked: AtomicBool,
     /// Every scalar of the document in tree order, with every or the last value of a name.
     scalars: [OnceLock<Vec<u8>>; 2],
+    texts: [OnceLock<(TextKey, Vec<u8>)>; KEPT_TEXTS],
+    text_bytes: AtomicUsize,
     /// What a script engine made of the document.
     converted: OnceLock<Box<dyn Any + Send + Sync>>,
+    /// A script was not given the document, though it asked for it.
+    withheld: AtomicBool,
 }
+
+/// The field, body scope and reading of names that a joined text is of.
+type TextKey = (String, String, Members);
 
 impl RuleBody {
     /// `cut` says `body` is not all the client sent.
@@ -101,7 +111,23 @@ impl RuleBody {
 
     /// Whether a rule asked for the JSON and did not see all of it.
     pub fn unread(&self) -> bool {
-        self.0.json_asked.load(Ordering::Relaxed) && self.0.parsed.get().is_some_and(|p| p.unread)
+        self.0.withheld.load(Ordering::Relaxed)
+            || self.0.json_asked.load(Ordering::Relaxed)
+                && self.0.parsed.get().is_some_and(|p| p.unread)
+    }
+
+    /// Marks that a script was refused the document.
+    pub fn withhold(&self) {
+        self.0.withheld.store(true, Ordering::Relaxed);
+    }
+
+    /// The length of the body as it is read.
+    pub fn len(&self) -> usize {
+        self.0.raw.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.raw.is_empty()
     }
 
     pub fn has_trailing_data(&self) -> bool {
@@ -120,6 +146,42 @@ impl RuleBody {
         };
         let which = usize::from(members == Members::Last && p.repeats);
         self.0.scalars[which].get_or_init(|| json_pointer_value(Some(p), "", "", members))
+    }
+
+    /// The joined text of the target `(field, body scope, members)` names: made by `make` and kept
+    /// while there is room.
+    pub(crate) fn kept_text(
+        &self,
+        (field, scope, members): (&str, &str, Members),
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> Cow<'_, [u8]> {
+        for slot in &self.0.texts {
+            match slot.get() {
+                Some(((f, s, m), text)) if f == field && s == scope && *m == members => {
+                    return Cow::Borrowed(text);
+                }
+                Some(_) => {}
+                None => {
+                    let text = make();
+                    let held = self.0.text_bytes.load(Ordering::Relaxed);
+                    if held + text.len() > KEPT_TEXT_BYTES {
+                        return Cow::Owned(text);
+                    }
+                    let key = (field.to_owned(), scope.to_owned(), members);
+                    return match slot.set((key, text)) {
+                        Ok(()) => {
+                            let text = &slot.get().expect("set just now").1;
+                            self.0
+                                .text_bytes
+                                .store(held + text.len(), Ordering::Relaxed);
+                            Cow::Borrowed(text)
+                        }
+                        Err((_, text)) => Cow::Owned(text),
+                    };
+                }
+            }
+        }
+        Cow::Owned(make())
     }
 
     /// The document as a script engine holds it, converted once a request by `make`. None without a
@@ -165,9 +227,8 @@ fn is_json(media_type: &str) -> bool {
     media_type == "application/json" || media_type == "text/json" || media_type.ends_with("+json")
 }
 
-/// JSON between binary frame headers (Connect and gRPC streams). Read as every JSON type was before
-/// longer documents were: the whole body up to 64 KiB as one document or nothing, and never marked
-/// unread.
+/// JSON between binary frame headers (Connect and gRPC streams): the whole body up to 64 KiB is read
+/// as one document or not at all, and it is never marked unread.
 fn is_framed_json(media_type: &str) -> bool {
     matches!(
         media_type,

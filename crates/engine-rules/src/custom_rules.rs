@@ -2,16 +2,18 @@
 //! is the agent's (`script_rules.rs` of `wafio-waf-agent`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::custom_rules_v2::{FormValue, ParsedBody};
 use crate::json_decode::{self, DecodeTrace, JsonDecodeError, Value};
+use crate::lazy_dfa::Search;
 use crate::parsed_body::{Members, RuleBody, read_form_pairs};
 use crate::rule_operators::{Operand, Prepared};
 use crate::rule_regex::{
     RegexBudget, RuleRegexEntry, cached_rule_regex, is_regex_condition_operator,
 };
-use crate::rule_values::{BodyBudgets, any_value, leaves_values_out, read_text};
+use crate::rule_values::{BodyBudgets, any_value, read_text};
 use wafio_bytetext::strings;
 
 /// One condition of a GUI rule.
@@ -167,9 +169,6 @@ pub struct RequestRuleContext {
     pub body: Vec<u8>,
     pub host: Vec<u8>,
     pub cookies: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Values a name has beyond the one in `headers` and `cookies`. Only rules that restrict read them.
-    pub other_headers: Vec<(Vec<u8>, Vec<u8>)>,
-    pub other_cookies: Vec<(Vec<u8>, Vec<u8>)>,
     pub uri: Vec<u8>,
     pub path_extension: Vec<u8>,
     pub body_size: i64,
@@ -203,6 +202,20 @@ impl RequestRuleContext {
         self.parsed.as_ref().map_or(&[], |b| b.all_scalars(members))
     }
 
+    /// The text `make` joins for a target, made once a request when the body is JSON.
+    pub(crate) fn kept_text(
+        &self,
+        field: &str,
+        body_scope: &str,
+        members: Members,
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> Cow<'_, [u8]> {
+        match &self.parsed {
+            Some(body) if body.is_json() => body.kept_text((field, body_scope, members), make),
+            _ => Cow::Owned(make()),
+        }
+    }
+
     pub(crate) fn body_repeats_a_name(&self) -> bool {
         (self.parsed.as_ref()).is_some_and(|b| b.is_parsed() && b.get().repeats)
     }
@@ -227,30 +240,18 @@ impl RequestRuleContext {
             .get_or_init(|| read_form_pairs(&self.query))
     }
 
-    fn pays_for_regex(&self, pays: Pays, instructions: usize, n: usize) -> bool {
-        match pays {
-            Pays::Request => self.regex_budget.as_ref().is_none_or(|b| {
-                let mut b = b.lock().unwrap_or_else(|p| p.into_inner());
-                b.charge(instructions, n)
-            }),
-            Pays::Json => {
-                (self.body_budgets.as_ref()).is_none_or(|b| b.regex().charge(instructions, n))
-            }
-            Pays::LongerJson => (self.body_budgets.as_ref())
-                .is_none_or(|b| b.regex().second().charge(instructions, n)),
-            Pays::Nothing => true,
-        }
+    fn pays_for_regex(&self, instructions: usize, n: usize) -> bool {
+        self.regex_budget.as_ref().is_none_or(|b| {
+            let mut b = b.lock().unwrap_or_else(|p| p.into_inner());
+            b.charge(instructions, n)
+        })
     }
 
-    /// Whether some regex condition on text of this kind went unread.
-    fn regex_spent(&self, json: bool) -> bool {
-        if json {
-            (self.body_budgets.as_ref()).is_some_and(|b| b.regex().exhausted())
-        } else {
-            self.regex_budget
-                .as_ref()
-                .is_some_and(|b| b.lock().unwrap_or_else(|p| p.into_inner()).exhausted())
-        }
+    /// Whether the body is JSON that is longer than a form or multipart reader takes.
+    fn has_long_json(&self) -> bool {
+        self.parsed
+            .as_ref()
+            .is_some_and(|b| b.is_json() && b.is_large())
     }
 }
 
@@ -287,8 +288,8 @@ pub fn gui_rule_matches(r: &CustomGuiRule, ctx: &RequestRuleContext) -> bool {
 pub(crate) fn gui_rule_match(r: &CustomGuiRule, ctx: &RequestRuleContext) -> Option<bool> {
     let holds = |ctx: &RequestRuleContext| gui_conditions(r, ctx, |c| rule_condition(r, c, ctx));
     let (mut hit, read) = holds(ctx);
-    // A body with data after its document was read as empty before: a rule that restricts holds on
-    // that reading too.
+    // Some frameworks ignore data after a document and some refuse the body: a rule that restricts
+    // also holds on the reading with nothing of such a body.
     if !hit && read && restricts(r) && ctx.has_trailing_data() {
         hit = holds(&ctx.without_body()).0;
     }
@@ -369,14 +370,14 @@ pub(crate) fn conditions_hold(
 }
 
 /// A rule that blocks, challenges or logs holds a condition when any reading of its target does:
-/// the text of every value, the text a repeated JSON name had when only its last value was kept, and,
-/// for a condition that looks for something, any single value. An allow rule needs both texts and
-/// reads no single value.
+/// the text of every value, the text a repeated JSON name has with only its last value kept, and,
+/// for a condition that looks for something, any single value of a JSON body. An allow rule needs
+/// both texts and reads no single value.
 fn rule_condition(r: &CustomGuiRule, c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
     if !restricts(r) {
         return evaluate_condition(c, ctx);
     }
-    let matcher = Matcher::new(c);
+    let matcher = Matcher::new(c, true);
     let (every, last) = matcher.on_joined_texts(ctx);
     every || last == Some(true) || matcher.on_a_value(ctx)
 }
@@ -384,13 +385,13 @@ fn rule_condition(r: &CustomGuiRule, c: &RuleCondition, ctx: &RequestRuleContext
 /// A condition as an exemption (an allow or a tuning rule) reads it: against the joined text of its
 /// target, and when the body repeats a JSON name, against both readings of it.
 pub fn evaluate_condition(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
-    let matcher = Matcher::new(c);
+    let matcher = Matcher::new(c, false);
     let holds = |ctx: &RequestRuleContext| {
         let (every, last) = matcher.on_joined_texts(ctx);
         every && last != Some(false)
     };
     let held = holds(ctx);
-    // An exemption reads a body with data after its document as empty, as before it was read.
+    // An exemption also reads a body with data after its document as empty, and that reading rules.
     if reads_json(c, ctx) && ctx.has_trailing_data() {
         return holds(&ctx.without_body());
     }
@@ -405,24 +406,27 @@ enum Pays {
     Json,
     /// The longer reading of a repeated JSON name.
     LongerJson,
-    /// The value is inside a text that was paid for.
-    Nothing,
 }
 
 /// A condition ready to be held against values.
 struct Matcher<'a> {
     c: &'a RuleCondition,
-    /// A clone of a compiled pattern has its own match cache, so one serves all the values.
     regex: Option<RuleRegexEntry>,
     operand: Cow<'a, Operand>,
+    /// The regex search of JSON text, kept from value to value.
+    search: RefCell<Option<Search>>,
+    /// The condition is of a rule that blocks, challenges or logs.
+    restricts: bool,
 }
 
 impl<'a> Matcher<'a> {
-    fn new(c: &'a RuleCondition) -> Matcher<'a> {
+    fn new(c: &'a RuleCondition, restricts: bool) -> Matcher<'a> {
         Matcher {
             c,
             regex: is_regex_condition_operator(&c.operator).then(|| cached_rule_regex(&c.value)),
             operand: c.operand(),
+            search: RefCell::default(),
+            restricts,
         }
     }
 
@@ -435,13 +439,26 @@ impl<'a> Matcher<'a> {
         let json = reads_json(c, ctx);
         let pays = if json { Pays::Json } else { Pays::Request };
         if !(json && ctx.body_repeats_a_name()) {
-            return (self.holds(&every, ctx, pays, false), None);
+            return (self.on_text(&every, Members::Every, pays, ctx), None);
         }
         let last = read_text(&c.field, &c.body_scope, Members::Last, ctx);
         (
-            self.holds(&every, ctx, Pays::LongerJson, false),
-            Some(self.holds(&last, ctx, Pays::Json, false)),
+            self.on_text(&every, Members::Every, Pays::LongerJson, ctx),
+            Some(self.on_text(&last, Members::Last, Pays::Json, ctx)),
         )
+    }
+
+    /// The condition against one joined text. When that of a long JSON body cannot be paid for, a
+    /// rule that restricts reads the target as if nothing of the body had been read.
+    fn on_text(&self, text: &[u8], members: Members, pays: Pays, ctx: &RequestRuleContext) -> bool {
+        self.holds(text, ctx, pays, false).unwrap_or_else(|| {
+            if !(self.restricts && ctx.has_long_json()) {
+                return false;
+            }
+            let bare = ctx.without_body();
+            let text = read_text(&self.c.field, &self.c.body_scope, members, &bare);
+            self.holds(&text, &bare, Pays::Request, false) == Some(true)
+        })
     }
 
     /// Whether the condition asks what is in its target. One that says what is missing or short
@@ -470,54 +487,44 @@ impl<'a> Matcher<'a> {
             )
     }
 
-    /// The condition against each value of a target that has more than one.
+    /// The condition against each value of a JSON body by itself. A target outside a JSON body has
+    /// its joined text only.
     fn on_a_value(&self, ctx: &RequestRuleContext) -> bool {
         let c = self.c;
-        // Such a target shows only some of its values, so each one is news and pays its own way.
-        let partial = leaves_values_out(&c.field);
-        // The joined text of another target holds all of its values: none of them can contain or
-        // outgrow what the whole does not, and their regex work is paid for with it.
+        // The joined text holds all of the values: none of them can contain or outgrow what the
+        // whole does not.
         let implied = c.transforms.is_empty()
             && matches!(c.operator.as_str(), "contains" | "contains_word" | "len_gt");
-        let unpaid = self.regex.is_some() && !partial && ctx.regex_spent(reads_json(c, ctx));
-        if !self.looks_for_something() || !partial && (implied || unpaid) {
+        if implied || !self.looks_for_something() || !reads_json(c, ctx) {
             return false;
         }
-        // With one value and nothing left out, the joined text is that value. Not so under a JSON
-        // pointer: a container has its member names or positions in the joined text too.
-        let under_pointer = c
-            .field
-            .split_once(':')
-            .is_some_and(|(base, name)| base.eq_ignore_ascii_case("json") && !name.is_empty());
-        let mut seen = usize::from(partial || under_pointer);
-        if !any_value(&c.field, &c.body_scope, ctx, &mut |_| {
-            seen += 1;
-            seen > 1
-        }) {
-            return false;
-        }
-        let pays = if partial {
-            Pays::Request
-        } else {
-            Pays::Nothing
-        };
+        let joined = read_text(&c.field, &c.body_scope, Members::Every, ctx);
         let mut held = false;
         any_value(&c.field, &c.body_scope, ctx, &mut |v| {
-            // Header and cookie values are few; a body can hold a great many.
-            let out_of_budget = !partial
-                && (ctx.body_budgets.as_ref())
-                    .is_some_and(|b| !b.pays_for_a_value(&c.transforms, v.len()));
+            // A value that is the whole text has been tested.
+            if v == &joined[..] {
+                return false;
+            }
+            let out_of_budget = (ctx.body_budgets.as_ref())
+                .is_some_and(|b| !b.pays_for_a_value(&c.transforms, v.len()));
             if out_of_budget {
                 return true;
             }
-            held = self.holds(v, ctx, pays, true);
+            held = self.holds(v, ctx, Pays::Json, true) == Some(true);
             held
         });
         held
     }
 
-    /// `single` marks one value of several: one with nothing left after the transforms never holds.
-    fn holds(&self, value: &[u8], ctx: &RequestRuleContext, pays: Pays, single: bool) -> bool {
+    /// Whether the condition holds for `value`, or None when its regex cannot be paid for from the
+    /// budget of JSON text. `single` marks one value of several: a blank one never holds.
+    fn holds(
+        &self,
+        value: &[u8],
+        ctx: &RequestRuleContext,
+        pays: Pays,
+        single: bool,
+    ) -> Option<bool> {
         let sent = value.len();
         let mut value = Cow::Borrowed(value);
         if !self.c.transforms.is_empty() {
@@ -526,18 +533,38 @@ impl<'a> Matcher<'a> {
                 .expect("engine-rules: APPLY_TRANSFORMS_SAFE not installed");
             value = Cow::Owned(f(&value, &self.c.transforms));
         }
-        if single && value.is_empty() {
-            return false;
+        if single && strings::trim_whitespace(&value).is_empty() {
+            return Some(false);
         }
-        if let Some(e) = &self.regex {
-            let Some(re) = &e.regex else { return false };
-            // A transform that shortens the text still read all of it.
-            if !ctx.pays_for_regex(pays, e.instruction_count, value.len().max(sent)) {
-                return false;
+        let Some(e) = &self.regex else {
+            return Some(self.operand.holds(&value) != self.c.negate);
+        };
+        let Some(re) = &e.regex else {
+            return Some(false);
+        };
+        // A transform that shortens the text still read all of it.
+        let read = value.len().max(sent);
+        let longer = match pays {
+            Pays::Request => {
+                let hit = ctx.pays_for_regex(e.instruction_count, read)
+                    && re.is_match(&value) != self.c.negate;
+                return Some(hit);
             }
-            return re.is_match(&value) != self.c.negate;
-        }
-        self.operand.holds(&value) != self.c.negate
+            Pays::Json => false,
+            Pays::LongerJson => true,
+        };
+        let Some(budgets) = &ctx.body_budgets else {
+            return Some(re.is_match(&value) != self.c.negate);
+        };
+        let mut budget = budgets.regex();
+        let budget = if longer {
+            budget.second()
+        } else {
+            &mut *budget
+        };
+        let mut search = self.search.borrow_mut();
+        let found = e.matches_json_text(re, &mut search, &value, read, budget);
+        found.map(|hit| hit != self.c.negate)
     }
 }
 

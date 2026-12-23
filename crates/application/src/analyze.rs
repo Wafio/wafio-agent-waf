@@ -475,7 +475,8 @@ fn run_script_rules_on_paths(
         if !ctx.has_trailing_data() {
             return read;
         }
-        // A body with data after its document was read as empty before: scripts decide on that too.
+        // Some frameworks ignore data after a document and some refuse the body: scripts decide on
+        // the reading with nothing of such a body too.
         merge_script_readings(run(&ctx.without_body()), read)
     };
     let sr = on_each_reading(ctx);
@@ -519,25 +520,18 @@ fn rule_context_for_request(
     fwd_path: &[u8],
     cfg: &AnalyzeConfig,
 ) -> RequestRuleContext {
-    // A later equal-fold name overwrites an earlier one; the values left out are kept apart.
+    // A later equal-fold name overwrites an earlier one.
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
-    let mut other_headers = Vec::new();
     // Searching `headers` for each name would take the square of the number of header lines.
     let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
     for (k, vs) in &req.headers {
-        let Some((first, rest)) = vs.split_first() else {
-            continue;
-        };
-        let k = to_lowercase(k);
-        other_headers.extend(rest.iter().map(|v| (k.clone(), v.clone())));
-        match at.entry(k) {
-            Entry::Occupied(e) => {
-                let old = std::mem::replace(&mut headers[*e.get()].1, first.clone());
-                other_headers.push((e.key().clone(), old));
-            }
-            Entry::Vacant(e) => {
-                headers.push((e.key().clone(), first.clone()));
-                e.insert(headers.len() - 1);
+        if let Some(v) = vs.first() {
+            match at.entry(to_lowercase(k)) {
+                Entry::Occupied(e) => headers[*e.get()].1 = v.clone(),
+                Entry::Vacant(e) => {
+                    headers.push((e.key().clone(), v.clone()));
+                    e.insert(headers.len() - 1);
+                }
             }
         }
     }
@@ -572,13 +566,7 @@ fn rule_context_for_request(
     let cut = !req.body_scan_skipped.is_empty() || (original_len as i64) < req.body_size;
     // Also made for a body that did not arrive at all, so that a rule reading it is told.
     let parsed = (body_size > 0 || cut).then(|| RuleBody::new(&req.content_type, &req.body, cut));
-    let mut other_cookies = Vec::new();
-    let cookies = parse_cookie_pairs(&header(b"cookie"), &mut other_cookies).unwrap_or_default();
-    for (_, line) in other_headers.iter().filter(|(k, _)| k == b"cookie") {
-        let mut replaced = Vec::new();
-        let pairs = parse_cookie_pairs(line, &mut replaced).unwrap_or_default();
-        other_cookies.extend(pairs.into_iter().chain(replaced));
-    }
+    let cookies = parse_cookie_pairs(&header(b"cookie")).unwrap_or_default();
     let ext = path_extension(fwd_path);
     RequestRuleContext {
         method: req.method.clone(),
@@ -591,8 +579,6 @@ fn rule_context_for_request(
         body,
         host,
         cookies,
-        other_headers,
-        other_cookies,
         uri,
         path_extension: to_lowercase(ext.strip_prefix(b".").unwrap_or(ext)),
         body_size,
@@ -604,11 +590,8 @@ fn rule_context_for_request(
     }
 }
 
-/// Name → value, best effort; later duplicates win, the values they replace go to `replaced`.
-fn parse_cookie_pairs(
-    raw: &[u8],
-    replaced: &mut Vec<(Vec<u8>, Vec<u8>)>,
-) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+/// Name → value, best effort; later duplicates win.
+fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     if raw.is_empty() {
         return None;
     }
@@ -632,10 +615,7 @@ fn parse_cookie_pairs(
         }
         let c = cookies.get_or_insert_with(Vec::new);
         match at.entry(name) {
-            Entry::Occupied(e) => {
-                let old = std::mem::replace(&mut c[*e.get()].1, value.to_vec());
-                replaced.push((name.to_vec(), old));
-            }
+            Entry::Occupied(e) => c[*e.get()].1 = value.to_vec(),
             Entry::Vacant(e) => {
                 e.insert(c.len());
                 c.push((name.to_vec(), value.to_vec()));

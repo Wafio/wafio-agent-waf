@@ -1,6 +1,6 @@
-//! What custom rules read of a request. For a target with more than one value, a rule that blocks or
-//! logs holds a condition that looks for something for any one of them; everything else reads the
-//! joined text only, and for a repeated JSON name the text with only its last value too.
+//! What custom rules read of a request. For a JSON body with more than one value behind a target, a
+//! rule that blocks or logs holds a condition that looks for something for any one of them; everything
+//! else reads the joined text only, and for a repeated JSON name the text with only its last value too.
 
 use wafio_application::{AnalyzeConfig, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
@@ -73,63 +73,54 @@ fn blocks(field: &str, operator: &str, value: &str, json: &str) -> bool {
 }
 
 #[test]
-fn restricting_rules_test_every_value() {
+fn restricting_rules_test_every_value_of_a_json_body() {
     let admin = |field: &str| [condition(field, "equals", "admin")];
     for (json, query) in [
-        (r#"{"role":"admin","ROLE":"x"}"#, "role=admin&role=x"),
-        (r#"{"ROLE":"x","role":"admin"}"#, "role=x&role=admin"),
-        (r#"{"role":"admin","role":"x"}"#, "role=x&x=1&role=admin"),
+        (r#"{"role":"admin","ROLE":"x"}"#, ""),
+        (r#"{"ROLE":"x","role":"admin"}"#, ""),
+        (r#"{"role":"admin","role":"x"}"#, "role=x"),
     ] {
         let req = request(query, &[], json);
-        for field in ["json:/role", "query:role", "param:role"] {
+        for field in ["json:/role", "param:role"] {
             for action in ["block", "log", "challenge"] {
                 assert!(
                     matches(action, &admin(field), &req),
-                    "{action} {field} {query}"
+                    "{action} {field} {json}"
                 );
             }
             assert!(
                 !matches("allow", &admin(field), &req),
-                "allow {field} {query}"
+                "allow {field} {json}"
             );
         }
     }
 }
 
 #[test]
-fn restricting_rules_test_every_header_and_cookie_value() {
-    let admin = |field: &str| [condition(field, "equals", "admin")];
-    let two_headers: [&[(&str, &str)]; 4] = [
-        &[("X-Role", "admin"), ("X-Role", "x")],
-        &[("X-Role", "x"), ("X-Role", "admin")],
-        &[("X-Role", "admin"), ("x-role", "x")],
-        &[("X-Role", "x"), ("x-role", "admin")],
+fn fields_outside_a_json_body_keep_one_text() {
+    let holds = |field, operator, value, req: &IncomingRequest| {
+        matches("block", &[condition(field, operator, value)], req)
+    };
+    // What a second proxy, a second cookie path and a hidden form field add.
+    let forwarded = [
+        ("X-Forwarded-For", "198.51.100.7"),
+        ("x-forwarded-for", "10.0.0.5"),
     ];
-    for headers in two_headers {
-        let req = request("", headers, "{}");
-        assert!(
-            matches("block", &admin("header:x-role"), &req),
-            "{headers:?}"
-        );
-        let regex = [condition("header:x-role", "matches", "^adm")];
-        assert!(matches("block", &regex, &req), "{headers:?}");
-    }
-    let cookies: [&[(&str, &str)]; 5] = [
-        &[("Cookie", "role=admin; ROLE=x")],
-        &[("Cookie", "ROLE=x; role=admin")],
-        &[("Cookie", "role=admin; role=x")],
-        &[("Cookie", "role=x; role=admin")],
-        &[("Cookie", "id=1"), ("Cookie", "role=admin")],
-    ];
-    for headers in cookies {
-        let req = request("", headers, "{}");
-        assert!(matches("block", &admin("cookie:role"), &req), "{headers:?}");
-    }
-    // An allow rule reads the one value it always has.
-    let second = request("", &[("X-Role", "x"), ("X-Role", "admin")], "{}");
-    assert!(!matches("allow", &admin("header:x-role"), &second));
-    let second = request("", &[("Cookie", "ROLE=x; role=admin")], "{}");
-    assert!(!matches("allow", &admin("cookie:role"), &second));
+    let req = request("", &forwarded[..1], "{}");
+    assert!(!holds("header:x-forwarded-for", "cidr", "10.0.0.0/8", &req));
+    let two_lines = [("X-Forwarded-For", "198.51.100.7"), forwarded[0]];
+    let req = request("", &two_lines, "{}");
+    assert!(!holds("header:x-forwarded-for", "cidr", "10.0.0.0/8", &req));
+    let req = request("", &[("Cookie", "consent=0; consent=1")], "{}");
+    assert!(!holds("cookie:consent", "equals", "0", &req));
+    let req = request("terms=0&terms=1", &[], "{}");
+    assert!(!holds("query:terms", "equals", "0", &req));
+    assert!(!holds("param:terms", "equals", "0", &req));
+    assert!(holds("query:terms", "equals", "0,1", &req));
+    let mut form = request("", &[], "terms=0&terms=1");
+    form.content_type = b"application/x-www-form-urlencoded".to_vec();
+    assert!(!holds("form:terms", "equals", "0", &form));
+    assert!(holds("form:terms", "equals", "0,1", &form));
 }
 
 #[test]
@@ -141,10 +132,12 @@ fn values_are_the_parsed_ones_and_conditions_pick_their_own() {
     let whole = condition("json:/role", "equals", "admin\nx");
     assert!(matches("block", &[whole], &req));
 
-    let both = [admin.clone(), condition("query:dry", "num_lt", "1")];
-    let json = r#"{"role":"admin","ROLE":"x"}"#;
-    assert!(matches("block", &both, &request("dry=1&dry=0", &[], json)));
-    assert!(!matches("block", &both, &request("dry=1&dry=2", &[], json)));
+    let both = [admin, condition("json:/dry", "num_lt", "1")];
+    let req = |json| request("", &[], json);
+    let one_low = r#"{"role":"admin","ROLE":"x","dry":1,"DRY":0}"#;
+    assert!(matches("block", &both, &req(one_low)));
+    let none_low = r#"{"role":"admin","ROLE":"x","dry":1,"DRY":2}"#;
+    assert!(!matches("block", &both, &req(none_low)));
 }
 
 #[test]
@@ -155,10 +148,6 @@ fn negated_and_length_conditions_read_the_joined_text() {
     let mut negated = condition("json", "contains", "tenant-42");
     negated.negate = true;
     assert!(!matches("block", &[negated], &tenant));
-
-    let encodings = [("Accept-Encoding", "gzip"), ("Accept-Encoding", "br")];
-    let lacks = condition("header:accept-encoding", "not_contains", "gzip");
-    assert!(!matches("block", &[lacks], &request("", &encodings, "{}")));
 
     let long = request("", &[], r#"{"comment":"long enough on its own","qty":1}"#);
     for operator in ["len_lt", "len_eq"] {
@@ -336,31 +325,94 @@ fn past_the_value_budget_the_decision_is_logged() {
     assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
 }
 
+/// `n` letters of `a` and `b` in no order.
+fn noise(n: usize) -> String {
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x & 64 == 0 { 'a' } else { 'b' }
+        })
+        .collect()
+}
+
+/// A pattern whose lazy DFA needs more states for [`noise`] than it keeps.
+const STOPS: &str = "a[ab]{100}c";
+
 #[test]
-fn a_json_body_has_a_regex_purse_that_takes_from_no_other_condition() {
+fn a_json_body_has_a_regex_budget_that_takes_from_no_other_condition() {
     let text = format!(
         r#"{{"text":"{}drop table"}}"#,
-        "lorem ipsum ".repeat(20_000)
+        "lorem ipsum ".repeat(80_000)
     );
     let req = request("", &[], &text);
     let path = condition("path", "matches", "^/p");
     let found = condition("json", "matches", r"(?i)\b(drop|truncate)\s+table\b");
+    // Many patterns read a body of nearly 1 MiB.
+    let others = (0..20).map(|i| condition("json", "matches", &format!("(?i)absent{i}\\d+x")));
+    let mut rules: Vec<_> = others.map(|c| rule("o", "block", &[c])).collect();
+    rules.push(rule("r", "block", &[found]));
+    let v = decide(rules, &req);
+    assert_eq!((v.action.as_str(), v.coverage.as_str()), ("block", ""));
+
+    // A pattern that stops the DFA on a long text only logs, and leaves the rules after it whole.
+    let text = format!(r#"{{"text":"{}"}}"#, noise(200_000));
+    let req = request("", &[], &text);
+    let stops = condition("json", "matches", STOPS);
+    let alone = decide(vec![rule("r", "block", std::slice::from_ref(&stops))], &req);
     assert_eq!(
-        decide(vec![rule("r", "block", &[found])], &req).action,
-        "block"
+        (alone.action.as_str(), alone.coverage.as_str()),
+        ("log", "regex_budget")
     );
-    // A pattern too large for the purse on this body only logs, and leaves the rules after it whole.
-    let large = condition("json", "matches", "[ab]*a[ab]{100}c");
-    let rules = vec![
-        rule("r", "log", &[large]),
-        rule("p", "block", std::slice::from_ref(&path)),
-    ];
-    assert_eq!(decide(rules, &req).action, "block");
-    let text = format!(r#"{{"text":"{}"}}"#, "lorem ipsum ".repeat(80_000));
-    let large = condition("json", "matches", "[ab]*a[ab]{100}c");
-    let v = decide(vec![rule("r", "block", &[large])], &request("", &[], &text));
+    let letters = condition("json", "matches", "^[ab]+$");
+    for next in [path, letters] {
+        let mut rules: Vec<_> = (0..12)
+            .map(|_| rule("s", "log", std::slice::from_ref(&stops)))
+            .collect();
+        rules.push(rule("p", "block", &[next]));
+        assert_eq!(decide(rules, &req).action, "block");
+    }
+}
+
+#[test]
+fn a_long_body_that_cannot_be_paid_for_reads_as_nothing_to_a_rule_that_restricts() {
+    let mut unknown = condition("json:/type", "matches", "^(order|refund)$");
+    unknown.negate = true;
+    let long = format!(r#"{{"type":"{}"}}"#, noise(200_000));
+    let mut stops = condition("json:/type", "matches", STOPS);
+    stops.negate = true;
+    let req = request("", &[], &long);
+    for c in [&unknown, &stops] {
+        for action in ["block", "challenge"] {
+            let v = decide(vec![rule("r", action, std::slice::from_ref(c))], &req);
+            assert_eq!(v.action, action, "{}", c.value);
+        }
+    }
+    // An exemption does not rest on text that was not read.
+    assert!(matches("allow", std::slice::from_ref(&unknown), &req));
+    assert!(!matches("allow", std::slice::from_ref(&stops), &req));
+    // On a body up to 64 KiB the condition only logs.
+    let short = format!(r#"{{"type":"{}"}}"#, noise(60_000));
+    let v = decide(
+        vec![rule("r", "block", &[stops])],
+        &request("", &[], &short),
+    );
     assert_eq!(
         (v.action.as_str(), v.coverage.as_str()),
         ("log", "regex_budget")
     );
+}
+
+#[test]
+fn blank_values_and_members_sent_twice_are_not_news() {
+    let empty = |json| blocks("json", "matches", r"^\s*$", json);
+    assert!(!empty(r#"{"text":" ","more":"\n\t","name":"x"}"#));
+    assert!(empty(r#"{"text":" "}"#));
+    let twice = r#"{"role":"user","id":1,"role":"user"}"#;
+    assert!(!blocks("json:/role", "not_in", "user,guest", twice));
+    assert!(!blocks("json:/role", "len_gt", "4", twice));
+    let other = r#"{"role":"admin","role":"user"}"#;
+    assert!(blocks("json:/role", "not_in", "user,guest", other));
 }

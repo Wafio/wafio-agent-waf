@@ -1,4 +1,4 @@
-//! The text and the single values that the field of a condition or a script names.
+//! The text that the field of a condition or a script names, and the single values of a JSON body.
 
 use std::borrow::Cow;
 use std::sync::Mutex;
@@ -117,7 +117,9 @@ pub(crate) fn read_text<'a>(
         }
         b"json" if name.is_empty() => ctx.all_json_scalars(members),
         b"json" => {
-            return json_pointer_value(ctx.json_body(), name, body_scope, members).into();
+            return ctx.kept_text(field, body_scope, members, || {
+                json_pointer_value(ctx.json_body(), name, body_scope, members)
+            });
         }
         b"header" if has_name => header_lookup(&ctx.headers, name_b),
         b"cookie" if has_name => header_lookup(&ctx.cookies, name_b),
@@ -136,7 +138,9 @@ pub(crate) fn read_text<'a>(
                 .map_or_else(Cow::default, |p| multipart_first_value(p, name).into());
         }
         b"param" if has_name => {
-            return strings::join(&param_values(ctx, name, members), b"\n").into();
+            return ctx.kept_text(field, "", members, || {
+                strings::join(&param_values(ctx, name, members), b"\n")
+            });
         }
         _ => &[],
     };
@@ -271,18 +275,8 @@ pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
     })
 }
 
-/// Whether the joined text of a target leaves values out: a header or cookie shows one of them, a
-/// multipart file name or content type only that of the last part with each field name.
-pub(crate) fn leaves_values_out(field: &str) -> bool {
-    field.split_once(':').is_some_and(|(base, name)| {
-        base.eq_ignore_ascii_case("header")
-            || base.eq_ignore_ascii_case("cookie")
-            || base.eq_ignore_ascii_case("multipart") && matches!(name, "filename" | "content_type")
-    })
-}
-
-/// Feeds `f` every single value behind a field until it says to stop, and returns whether it did.
-/// For `header` and `cookie` these are the values [`read_field_value`] does not show.
+/// Feeds `f` every single value a JSON body has behind a `json` or `param` field until it says to
+/// stop, and returns whether it did.
 pub(crate) fn any_value(
     field: &str,
     body_scope: &str,
@@ -290,94 +284,21 @@ pub(crate) fn any_value(
     f: &mut dyn FnMut(&[u8]) -> bool,
 ) -> bool {
     let (base, name) = field.split_once(':').unwrap_or((field, ""));
-    let named = !name.is_empty();
+    let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) else {
+        return false;
+    };
     match lower(base.as_bytes()).as_slice() {
-        b"header" if named => ctx
-            .other_headers
-            .iter()
-            .any(|(k, v)| eq_ignore_case(k, name.as_bytes()) && f(v)),
-        b"cookie" if named => ctx
-            .cookies
-            .iter()
-            .filter(|(k, _)| eq_ignore_case(k, name.as_bytes()))
-            .skip(1)
-            .chain(
-                ctx.other_cookies
-                    .iter()
-                    .filter(|(k, _)| eq_ignore_case(k, name.as_bytes())),
-            )
-            .any(|(_, v)| f(v)),
-        b"query" if named => any_form_value(ctx.query_pairs(), name, f),
-        b"form" if named => ctx
-            .parsed_body()
-            .is_some_and(|p| any_form_value(&p.form_pairs, name, f)),
-        b"multipart" if named => ctx
-            .parsed_body()
-            .is_some_and(|p| any_multipart_value(p, name, f)),
-        b"param" if named => {
-            if any_form_value(ctx.query_pairs(), name, f)
-                || ctx.parsed_body().is_some_and(|p| {
-                    any_form_value(&p.form_pairs, name, f) || any_part_value(p, name, false, f)
-                })
-            {
-                return true;
-            }
+        b"param" if !name.is_empty() => {
             let mut stop = false;
-            if let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) {
-                follow_json_path(root, name, Members::Every, &mut |v| {
-                    stop = stop || any_scalar(v, Members::Every, f);
-                });
-            }
+            follow_json_path(root, name, Members::Every, &mut |v| {
+                stop = stop || any_scalar(v, Members::Every, f);
+            });
             stop
         }
-        b"json" => {
-            let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) else {
-                return false;
-            };
-            if name.is_empty() {
-                return any_scalar(root, Members::Every, f);
-            }
-            resolve_pointer_nodes(root, name, Members::Every)
-                .into_iter()
-                .any(|node| any_single(node, body_scope, Members::Every, f))
-        }
+        b"json" if name.is_empty() => any_scalar(root, Members::Every, f),
+        b"json" => resolve_pointer_nodes(root, name, Members::Every)
+            .into_iter()
+            .any(|node| any_single(node, body_scope, Members::Every, f)),
         _ => false,
-    }
-}
-
-fn any_form_value(pairs: &[FormValue], field: &str, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-    let name = FormField::new(field);
-    pairs
-        .iter()
-        .any(|kv| name.matches(&kv.name, &split_form_name(&kv.name)) && f(&kv.value))
-}
-
-/// The values, or with `filename` the file names, of the multipart parts called `field`.
-fn any_part_value(
-    p: &ParsedBody,
-    field: &str,
-    filename: bool,
-    f: &mut dyn FnMut(&[u8]) -> bool,
-) -> bool {
-    let name = FormField::new(field);
-    p.multipart_parts.iter().any(|part| {
-        part_has_name(&name, part)
-            && if filename {
-                !part.filename.is_empty() && f(&part.filename)
-            } else {
-                f(&part.value)
-            }
-    })
-}
-
-fn any_multipart_value(p: &ParsedBody, name: &str, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-    let mut parts = p.multipart_parts.iter();
-    match name {
-        "filename" => parts.any(|x| !x.filename.is_empty() && f(&x.filename)),
-        "content_type" => parts.any(|x| !x.content_type.is_empty() && f(&x.content_type)),
-        _ => match name.strip_prefix("filename:") {
-            Some(field) => any_part_value(p, field, true, f),
-            None => any_part_value(p, name, false, f),
-        },
     }
 }

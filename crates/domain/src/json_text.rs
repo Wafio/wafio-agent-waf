@@ -468,6 +468,8 @@ impl TreeParser<'_> {
                             if !m.is_sorted_by(|a: &(Vec<u8>, Value), b| a.0 <= b.0) {
                                 m.sort_by(|a, b| a.0.cmp(&b.0));
                             }
+                            // A member sent twice with the same value says nothing twice.
+                            m.dedup();
                             self.repeats |= m.windows(2).any(|w| w[0].0 == w[1].0);
                         }
                         return Value::Object(m);

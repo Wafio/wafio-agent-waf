@@ -14,6 +14,7 @@ pub mod field_names;
 pub mod forwarded_path;
 pub mod ip_network;
 pub mod json_decode;
+mod lazy_dfa;
 pub mod login_protection;
 pub mod parsed_body;
 pub mod path_rules;

@@ -119,9 +119,7 @@ fn small_helpers() {
     assert_eq!(raw_query_of_uri(b"/a#f?b=1"), b"");
     assert_eq!(path_extension(b"/a/b.PHP"), b".PHP");
     assert_eq!(path_extension(b"/a.d/b"), b"");
-    let mut replaced = Vec::new();
-    let c = parse_cookie_pairs(br#"a=1; b="two words"; =x; c ; a=3"#, &mut replaced).unwrap();
-    assert_eq!(replaced, vec![(b"a".to_vec(), b"1".to_vec())]);
+    let c = parse_cookie_pairs(br#"a=1; b="two words"; =x; c ; a=3"#).unwrap();
     assert_eq!(
         c,
         vec![
@@ -129,7 +127,7 @@ fn small_helpers() {
             (b"b".to_vec(), b"two words".to_vec())
         ]
     );
-    assert!(parse_cookie_pairs(b"", &mut replaced).is_none());
+    assert!(parse_cookie_pairs(b"").is_none());
     assert_eq!(message_for_categories(&[]), "Request blocked by rules.");
     assert_eq!(
         message_for_categories(&["LFI".into(), "RCE".into()]),

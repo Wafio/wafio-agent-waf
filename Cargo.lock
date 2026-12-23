@@ -3463,6 +3463,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "memchr",
+ "regex-automata",
  "serde_json",
  "tracing",
  "wafio-bytetext",
