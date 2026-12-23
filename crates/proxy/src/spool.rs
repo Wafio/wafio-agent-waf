@@ -1,7 +1,8 @@
 //! Temporary files for request bodies too long to keep in memory while they arrive. A file has no
 //! name, so nothing is left when the agent stops, and its bytes count against a limit that all
 //! bodies share. For inspection a body is read back into memory, under a second limit. All file
-//! work runs on blocking threads.
+//! work runs on blocking threads. Files only save memory: where one cannot be written, the body
+//! stays in memory.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -48,6 +49,8 @@ pub struct BodySpool {
     /// The bytes of bodies in files that are in memory for inspection at once. A longer body is
     /// inspected alone.
     pub inspect_bytes: usize,
+    /// The free and the whole bytes of the file system of an open file, read before each write.
+    pub free_space: fn(&File) -> io::Result<(u64, u64)>,
 }
 
 impl BodySpool {
@@ -59,8 +62,26 @@ impl BodySpool {
             disk_bytes: 4 << 30,
             disk_margin: 1 << 30,
             inspect_bytes: 128 << 20,
+            free_space,
         }
     }
+
+    /// Whether a file can be made in `dir`. A directory that looks right may lie on a read-only
+    /// file system.
+    pub fn writable(&self) -> io::Result<()> {
+        unnamed_file(&self.dir).map(drop)
+    }
+}
+
+fn free_space(file: &File) -> io::Result<(u64, u64)> {
+    let stat = nix::sys::statvfs::fstatvfs(file)?;
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    let (unit, free, size) = (
+        stat.fragment_size() as u64,
+        stat.blocks_available() as u64,
+        stat.blocks() as u64,
+    );
+    Ok((free.saturating_mul(unit), size.saturating_mul(unit)))
 }
 
 pub(crate) struct Spool {
@@ -76,6 +97,9 @@ pub(crate) struct Spool {
     /// return a large freed block, so a burst of uploads would hold many of them.
     buffers: Mutex<Vec<Vec<u8>>>,
     gate: DiskGate,
+    /// One permit for each blocking thread that closes a file. Of their own, so that the files of
+    /// bodies that are done take no thread from those still being written.
+    closes: Arc<Semaphore>,
 }
 
 /// Why a body cannot be written to a file or read back.
@@ -116,6 +140,14 @@ pub(crate) fn once_a_minute(last: &Mutex<Option<Instant>>) -> bool {
     due
 }
 
+/// The log line of a body that stays in memory for a [`Refused`].
+pub(crate) fn warn_kept(why: &Refused) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if once_a_minute(&LAST) {
+        tracing::warn!("[inline-proxy] request body kept in memory: {why}");
+    }
+}
+
 /// The log line of a body answered `503` for a [`Refused`].
 pub(crate) fn warn_refused(app_id: &str, why: &Refused) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -138,11 +170,18 @@ impl Spool {
             inspect_kib,
             buffers: Mutex::default(),
             gate: DiskGate::new(DiskGate::default_slots(), SPOOL_DEADLINE),
+            closes: Arc::new(Semaphore::new(DiskGate::default_slots())),
         })
     }
 
     pub fn memory_per_body(&self) -> usize {
         self.settings.memory_per_body
+    }
+
+    /// Whether a body of `len` bytes is one that the shared room could keep in memory now.
+    pub fn may_keep(&self, len: usize) -> bool {
+        len > self.settings.memory_per_body
+            && len.div_ceil(1024) <= self.resident.available_permits()
     }
 
     /// Room to keep a body of `len` bytes in memory, when the shared room still has it. Nothing
@@ -152,13 +191,26 @@ impl Spool {
         self.resident.clone().try_acquire_many_owned(kib).ok()
     }
 
+    /// The permits of `inspect` that `len` bytes take.
+    fn inspect_kib_of(&self, len: usize) -> u32 {
+        u32::try_from(len.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.inspect_kib)
+    }
+
     /// An empty buffer for `len` bytes: one of an inspected body where one of about that size is
-    /// kept, else a new one, and the others go.
-    fn buffer(&self, len: usize) -> Result<Vec<u8>, Refused> {
+    /// kept, else a new one, and the others go. A kept one may be longer than the body: all of it
+    /// counts, so `room` takes the rest of it, or a new one is made.
+    fn buffer(&self, len: usize, room: &mut OwnedSemaphorePermit) -> Result<Vec<u8>, Refused> {
         let mut kept = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         let fits = |b: &Vec<u8>| b.capacity() >= len && b.capacity() / 2 <= len;
         if let Some(i) = kept.iter().position(fits) {
-            return Ok(kept.swap_remove(i));
+            let data = kept.swap_remove(i);
+            let rest = self.inspect_kib_of(data.capacity()) as usize - room.num_permits();
+            if let Ok(more) = self.inspect.clone().try_acquire_many_owned(rest as u32) {
+                room.merge(more);
+                return Ok(data);
+            }
         }
         kept.clear();
         drop(kept);
@@ -210,15 +262,17 @@ impl SpoolFile {
             return Err(Refused::Full);
         }
         let (spool, file, at) = (self.spool.clone(), self.file.clone(), self.len as u64);
-        let data = std::mem::take(buf);
-        let (written, mut data) = self
+        // Shared, so that the bytes are still here when the write fails or does not end.
+        let data = Arc::new(std::mem::take(buf));
+        let theirs = data.clone();
+        let written = self
             .spool
-            .run(move || (write_at(&spool.settings, file, at, &data), data))
-            .await?;
-        self.file = Some(written?);
-        self.len += data.len();
-        data.clear();
-        *buf = data;
+            .run(move || write_at(&spool.settings, file, at, &theirs))
+            .await;
+        *buf = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
+        self.file = Some(written??);
+        self.len += buf.len();
+        buf.clear();
         Ok(())
     }
 
@@ -241,17 +295,26 @@ impl SpoolFile {
     /// The whole body in memory, once the budget for inspection has room for it. The room is
     /// taken for as long as the returned permit lives.
     async fn load(&self) -> Result<(Vec<u8>, OwnedSemaphorePermit), Refused> {
-        let kib = u32::try_from(self.len.div_ceil(1024))
-            .unwrap_or(u32::MAX)
-            .clamp(1, self.spool.inspect_kib);
-        let permit = self
+        let mut permit = self
             .spool
             .inspect
             .clone()
-            .acquire_many_owned(kib)
+            .acquire_many_owned(self.spool.inspect_kib_of(self.len))
             .await
             .expect("never closed");
-        let mut data = self.spool.buffer(self.len)?;
+        let data = self.spool.buffer(self.len, &mut permit)?;
+        Ok((self.read_into(data).await?, permit))
+    }
+
+    /// What was written, back in memory, in a vector with room for `more` bytes after it.
+    pub async fn read_back(&self, more: usize) -> Result<Vec<u8>, Refused> {
+        let mut data = Vec::new();
+        data.try_reserve(self.len + more)
+            .map_err(|_| Refused::NoMemory)?;
+        self.read_into(data).await
+    }
+
+    async fn read_into(&self, mut data: Vec<u8>) -> Result<Vec<u8>, Refused> {
         while data.len() < self.len {
             let (file, from) = (self.file()?, data.len());
             let to = from + LOAD_PIECE.min(self.len - from);
@@ -262,7 +325,7 @@ impl SpoolFile {
             };
             data = self.spool.run(read).await??;
         }
-        Ok((data, permit))
+        Ok(data)
     }
 
     /// Takes back the buffer [`SpoolFile::load`] filled and gives up its room, in that order, so
@@ -277,7 +340,10 @@ impl SpoolFile {
             .buffers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        kept.push(data);
+        // Never one that is longer than the budget, which a body alone may be.
+        if data.capacity() <= self.spool.settings.inspect_bytes {
+            kept.push(data);
+        }
         drop(room);
     }
 }
@@ -285,17 +351,23 @@ impl SpoolFile {
 impl Drop for SpoolFile {
     fn drop(&mut self) {
         if self.spool.used.fetch_sub(self.taken, Ordering::Relaxed) == self.taken {
+            // A body that did not give its buffer back may have left another one here.
             self.spool
                 .buffers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
-        // Closing a large file that has no name frees its blocks: not on a worker thread.
+        // Closing a large file that has no name frees its blocks: not on a worker thread, and on
+        // a disk that stopped answering not on more threads than the slots.
         if let Some(file) = self.file.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn_blocking(move || drop(file));
+            let closes = self.spool.closes.clone();
+            runtime.spawn(async move {
+                let slot = closes.acquire_owned().await;
+                tokio::task::spawn_blocking(move || drop((file, slot)));
+            });
         }
     }
 }
@@ -310,19 +382,8 @@ fn write_at(
         Some(file) => file,
         None => Arc::new(unnamed_file(&settings.dir)?),
     };
-    let stat = nix::sys::statvfs::fstatvfs(&*file).map_err(io::Error::from)?;
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-    let (unit, free, size) = (
-        stat.fragment_size() as u64,
-        stat.blocks_available() as u64,
-        stat.blocks() as u64,
-    );
-    if short_of_space(
-        free.saturating_mul(unit),
-        size.saturating_mul(unit),
-        settings.disk_margin,
-        data.len() as u64,
-    ) {
+    let (free, size) = (settings.free_space)(&file)?;
+    if short_of_space(free, size, settings.disk_margin, data.len() as u64) {
         return Err(Refused::Full);
     }
     file.write_all_at(data, at)?;
@@ -496,6 +557,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_write_takes_the_file_system_below_what_it_keeps_free() {
+        let dir = Dir::new("free");
+        // 100 KiB free of 1000 KiB: what it keeps free is 5 % of it, which is less than the margin.
+        let spool = dir.spool(|s| s.free_space = |_| Ok((100 << 10, 1000 << 10)));
+        let mut file = spool.file();
+        assert!(file.append(&mut pattern(40 << 10)).await.is_ok());
+        let mut more = pattern(60 << 10);
+        assert!(matches!(file.append(&mut more).await, Err(Refused::Full)));
+        assert!(more == pattern(60 << 10), "the bytes are still here");
+        assert!(file.read_back(0).await.unwrap() == pattern(40 << 10));
+    }
+
+    #[tokio::test]
     async fn an_inspected_buffer_serves_the_body_that_waits_for_its_room() {
         let dir = Dir::new("buffer");
         let spool = dir.spool(|s| s.inspect_bytes = 200 << 10);
@@ -523,6 +597,65 @@ mod tests {
         assert_eq!(kept(), 1, "another body is still in a file");
         drop(other);
         assert_eq!(kept(), 0, "nothing is kept once no body is in a file");
+    }
+
+    #[tokio::test]
+    async fn a_kept_buffer_counts_all_of_its_length() {
+        let dir = Dir::new("budget");
+        let spool = dir.spool(|s| s.inspect_bytes = 256 << 10);
+        let a = written(&spool, &pattern(128 << 10)).await;
+        let b = written(&spool, &pattern(64 << 10)).await;
+        let c = written(&spool, &pattern(80 << 10)).await;
+        let (first, room) = a.load().await.unwrap();
+        let _held = b.load().await.unwrap();
+        a.recycle(first, room);
+        // The buffer of `a` is long enough for `c`, and is counted in full.
+        let (data, _room) = c.load().await.unwrap();
+        assert!(data.capacity() >= 128 << 10, "the kept one");
+        assert_eq!(spool.inspect.available_permits(), 256 - 64 - 128);
+    }
+
+    #[tokio::test]
+    async fn nothing_stays_kept_once_no_body_is_in_a_file() {
+        let dir = Dir::new("idle");
+        let spool = dir.spool(|_| {});
+        let a = written(&spool, &pattern(64 << 10)).await;
+        let b = written(&spool, &pattern(64 << 10)).await;
+        let (data, room) = a.load().await.unwrap();
+        let (_, rewritten) = b.load().await.unwrap();
+        a.recycle(data, room);
+        // A body that is sent from memory gives up its room and no buffer.
+        drop(rewritten);
+        assert_eq!(spool.buffers.lock().unwrap().len(), 1);
+        drop((a, b));
+        assert_eq!(spool.buffers.lock().unwrap().len(), 0);
+    }
+
+    /// A close that hangs holds its thread, so the closes share a bound.
+    #[tokio::test]
+    async fn files_close_on_no_more_threads_than_their_slots() {
+        let dir = Dir::new("close");
+        let spool = dir.spool(|_| {});
+        let open = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|to| to.starts_with(&dir.0))
+                .count()
+        };
+        let slots = spool.closes.available_permits() as u32;
+        let taken = spool.closes.clone().acquire_many_owned(slots).await;
+        drop(written(&spool, b"body").await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(open(), 1, "it waits for a slot");
+        drop(taken);
+        for _ in 0..100 {
+            if open() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(open(), 0);
     }
 
     #[tokio::test]
