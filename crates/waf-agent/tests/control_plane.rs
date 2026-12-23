@@ -1,7 +1,7 @@
 //! Black-box test with the real binary: an in-test fake control plane (tonic, mTLS with the
 //! control crate's fixture CA) checks what `wafio-waf-agent` sends: Hello (kind, version,
 //! the features `script_rules`, `maintenance_mode`, `edge_redirects`, `edge_compression`, `edge_static_files`, `edge_cache`, `path_upstreams`,
-//! `body_spool`, `tls_certificates` and
+//! `body_spool`, `rule_each_value`, `tls_certificates` and
 //! `no_semantic_engine`), the first heartbeat with host info and counters, the edge status of an app after its bundle, the
 //! answer to a cache purge, the malware sync
 //! into the security-data dir given by `--security-data-dir`, the bundle ack, READY after the
@@ -298,6 +298,7 @@ async fn agent_talks_to_the_control_plane() {
             "edge_cache",
             "path_upstreams",
             "body_spool",
+            "rule_each_value",
             "tls_certificates",
             "no_semantic_engine"
         ],

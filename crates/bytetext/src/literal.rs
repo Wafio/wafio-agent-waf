@@ -3,6 +3,7 @@
 use crate::CodePoint;
 use crate::unicode;
 use crate::utf8::{self, REPLACEMENT_CODE_POINT, decode_code_point, push_code_point};
+use std::borrow::Cow;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -611,12 +612,14 @@ pub fn parse_float(b: &[u8]) -> Option<f64> {
     if rf.hex {
         return parse_hex_float(rf.mantissa, rf.exp, rf.neg, rf.trunc);
     }
-    // Decimal: Rust rounds correctly; underscores were checked by read_float.
-    let digits: String = b
-        .iter()
-        .filter(|&&c| c != b'_')
-        .map(|&c| c as char)
-        .collect();
+    // Decimal: Rust rounds correctly; underscores were checked by read_float, which also leaves only
+    // ASCII. Without one the text is parsed where it is.
+    let digits = std::str::from_utf8(b).ok()?;
+    let digits = if b.contains(&b'_') {
+        Cow::Owned(digits.replace('_', ""))
+    } else {
+        Cow::Borrowed(digits)
+    };
     digits.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 

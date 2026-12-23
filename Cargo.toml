@@ -65,6 +65,8 @@ pingora = { version = "0.9", default-features = false, features = ["rustls"] }
 prost = "0.14"
 protox = "0.10"
 regex = "1.12"
+# The lazy DFA under `regex`, used directly to match long text at one step a byte.
+regex-automata = { version = "0.4", default-features = false, features = ["hybrid", "perf", "std", "syntax", "unicode"] }
 regex-syntax = "0.8"
 # Makes the keys and requests of ACME orders, the TLS-ALPN-01 certificate and the placeholder certificate, with the ring provider only.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "zeroize"] }

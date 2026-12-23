@@ -10,6 +10,7 @@ use wafio_agent_io::metrics::{Label, Registry, Sample, micros};
 use wafio_application::{PARTIAL_COVERAGE_REQUESTS, RECOVERED_ANALYZE_PANICS};
 use wafio_control::{ControlLink, HeartbeatCounters};
 use wafio_engine_api::engine;
+use wafio_engine_rules::JSON_LINES_BODIES;
 use wafio_proxy::CacheHost;
 use wafio_proxy::metrics::{
     ANALYZE_LATENCY_HISTOGRAM, CACHE_CORRUPT_FILES, COMPRESSED_BROTLI, COMPRESSED_GZIP,
@@ -200,6 +201,11 @@ pub fn register_agent_metrics(
         "wafio_waf_maintenance_responses",
         "Requests answered with the maintenance page of an app in maintenance mode.",
         || u(MAINTENANCE_RESPONSES.load(Ordering::Relaxed)),
+    );
+    reg.counter(
+        "wafio_waf_rule_bodies_json_lines",
+        "Bodies of newline-delimited JSON, sent as JSON, that custom rules asked for. No decision is marked for them.",
+        || u(JSON_LINES_BODIES.load(Ordering::Relaxed)),
     );
     // One label value of a sample: `name="value"`.
     let sample = |name: &str, value: &str, n: u64| Sample {

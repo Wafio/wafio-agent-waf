@@ -177,10 +177,7 @@ fn context(v: &Value) -> RequestRuleContext {
         ..Default::default()
     };
     if v["parse"].as_bool() == Some(true) {
-        c.parsed = Some(parse_body_for_rules(
-            &text(v, "parse_ct"),
-            &text(v, "parse_body"),
-        ));
+        c.parsed = Some(parse_body_for_rules(&text(v, "parse_ct"), &text(v, "parse_body")).into());
     }
     for (field, b64) in v["raw_b64"].as_object().into_iter().flatten() {
         let raw = wafio_bytetext::base64::STANDARD

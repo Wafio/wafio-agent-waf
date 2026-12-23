@@ -907,6 +907,60 @@ fn rules_stage(out: &mut Vec<String>) {
     );
 }
 
+/// A rule that asks for a body it cannot read in full leaves no clean allow behind, and no GUI allow.
+fn unread_body_stage(out: &mut Vec<String>) {
+    let json = |uri: &str, body: &str| IncomingRequest {
+        content_type: b"application/json".to_vec(),
+        ..post(uri, body)
+    };
+    let rules = |rules: &str| {
+        let mut block = gui_rule("g-role", "block", "");
+        block.conditions = vec![RuleCondition {
+            field: "json:/role".into(),
+            operator: "equals".into(),
+            value: "admin".into(),
+            ..Default::default()
+        }];
+        let mut allow = gui_rule("g-trusted", "allow", "/trusted");
+        allow.priority = 1;
+        let mut cfg = config(rules);
+        cfg.custom_gui_rules = vec![block, allow];
+        rebuilt(cfg)
+    };
+    let (log, block) = (
+        rules("{}"),
+        rules(r#"{"semantic_policies":{"on_uninspected":"block"}}"#),
+    );
+    let (whole, more) = (r#"{"role":"user"}"#, r#"{"role":"user"} x"#);
+    run(out, "body read", &log, &json("/trusted", whole));
+    run(out, "body unread", &log, &json("/trusted", more));
+    run(
+        out,
+        "body unread, block policy",
+        &block,
+        &json("/trusted", more),
+    );
+    run(
+        out,
+        "body unread, a rule matches",
+        &log,
+        &json("/", r#"{"role":"admin"} x"#),
+    );
+    let form = IncomingRequest {
+        content_type: b"application/x-www-form-urlencoded".to_vec(),
+        ..post("/trusted", &format!("p={}", "x".repeat(70 << 10)))
+    };
+    run(out, "long form, block policy", &block, &form);
+    let mut cfg = config("{}");
+    cfg.custom_gui_rules = vec![gui_rule("g-trusted", "allow", "/trusted")];
+    run(
+        out,
+        "body no rule reads",
+        &rebuilt(cfg),
+        &json("/trusted", more),
+    );
+}
+
 fn upload_stage(out: &mut Vec<String>) {
     let scan = |mode: &str, on_incomplete: &str| {
         config(&format!(
@@ -1138,6 +1192,7 @@ fn the_stages_of_the_pipeline_answer_in_their_order() {
     graphql_stage(&mut out);
     coverage_stage(&mut out);
     rules_stage(&mut out);
+    unread_body_stage(&mut out);
     upload_stage(&mut out);
     script_stage(&mut out);
     let got = out.join("\n");
@@ -1255,6 +1310,12 @@ path tuning skips sql: allow/semantic msg="semantic clean" detail="" source="" o
 path inspection off: allow/policy msg="inspection off: path exception" detail="" source=""
 path semantic override: log/semantic score=180 cats=["SQLi"] msg="Request allowed; logged (engine is log only)." detail="sql:test_marker" source="query" exact=true value="" cwe=CWE-89 logonly=["sql"]
 path semantic override xss: block/semantic score=150 cats=["XSS"] msg="Request blocked: potential XSS detected." detail="xss:test_marker" source="query" exact=true value="" cwe=CWE-79
+body read: allow/custom_rule cats=["CustomRule"] msg="custom_gui_rule:g-trusted" detail="" source=""
+body unread: log/custom_rule cats=["CustomRule"] msg="custom_rule_incomplete:rule_body_unread" detail="coverage:rule_body_unread" source="" coverage=rule_body_unread
+body unread, block policy: log/custom_rule cats=["CustomRule"] msg="custom_rule_incomplete:rule_body_unread" detail="coverage:rule_body_unread" source="" coverage=rule_body_unread
+body unread, a rule matches: block/custom_rule cats=["CustomRule"] msg="custom_gui_rule:g-role" detail="coverage:rule_body_unread" source="" coverage=rule_body_unread
+long form, block policy: allow/custom_rule cats=["CustomRule"] msg="custom_gui_rule:g-trusted" detail="" source=""
+body no rule reads: allow/custom_rule cats=["CustomRule"] msg="custom_gui_rule:g-trusted" detail="" source=""
 gap block: block/content_scan cats=["ContentScanIncomplete"] msg="Request body inspection incomplete" detail="body_scan_incomplete:decompress_limit" source="body" coverage=body_decompress_limit
 gap default: log/content_scan cats=["ContentScanIncomplete"] msg="Request body inspection incomplete" detail="body_scan_incomplete:decompress_limit" source="body" coverage=body_decompress_limit
 gap in log mode: log/content_scan cats=["ContentScanIncomplete"] msg="Request body inspection incomplete" detail="body_scan_incomplete:decompress_limit" source="body" coverage=body_decompress_limit

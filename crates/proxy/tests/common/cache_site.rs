@@ -202,13 +202,22 @@ pub fn answer_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(apps) = std::fs::read_dir(dir) else {
         return out;
     };
+    // The proxy may be removing a directory while it is walked here.
     for app in apps.flatten().filter(|a| a.path().is_dir()) {
-        for shard in std::fs::read_dir(app.path()).unwrap().flatten() {
+        for shard in std::fs::read_dir(app.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = shard.file_name();
             if name == "tmp" || !shard.path().is_dir() {
                 continue;
             }
-            for file in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            for file in std::fs::read_dir(shard.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 out.push(file.path());
             }
         }

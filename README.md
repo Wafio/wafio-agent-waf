@@ -385,6 +385,77 @@ pooled or reused. These checks narrow the risk. They do not replace the PHP upda
 With the option on or off, the agent never sends a request again after a write to PHP-FPM failed: the script may already be running,
 and a second copy could run a POST twice.
 
+## What custom rules read of a body
+
+A body is parsed when the first GUI rule, tuning rule or script rule asks for it: JSON up to 1 MiB, urlencoded and multipart
+up to 64 KiB (the first 64 KiB of a longer one). The `body` field stays the first 4 KiB. Of a JSON body over 1 MiB the
+rules read only a document that ends within the first 64 KiB and has nothing but blank space after it there. A byte order
+mark before a JSON document is skipped.
+
+The JSON bodies over 64 KiB that are read share 192 MiB of memory for the whole agent, counted as six times the length of
+a body and 64 bytes for each of its values and names. A request that finds no room waits up to 200 ms. Then its rules
+read the body as one over the limit, so only a document that ends within the first 64 KiB, and the decision carries
+`rule_body_unread`. It is logged, not blocked, also under `on_uninspected: block`, since the cause is load. A tuning
+rule that asked for such a body does not apply, nor does the `allow` of a script that asked for it. A body that is alone
+is always read. A third of the memory is left to bodies that count for at most 4 MiB, so that a few very long ones cannot
+take it all. Newline-delimited JSON whose first document is at most 64 KiB takes none of that memory, since only that
+document is read.
+
+When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
+the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
+`on_uninspected: block`. A GUI `allow` rule does not apply when one of its own conditions asked for such a body. A rule
+asks only when its other conditions leave the outcome open. An empty or blank body is not marked, nor is a form or
+multipart body over its limit, nor a withheld body that content scanning answers for.
+
+Newline-delimited JSON sent with a JSON type (every line that is not blank is a whole document) is never marked, and
+`wafio_waf_rule_bodies_json_lines_total` counts it. Up to 64 KiB, and over 1 MiB, the rules see no JSON in it, as when
+the body is not JSON. In between they read its first document and treat the other lines as data after it (next
+paragraph). Over 1 MiB the agent tells the format from the first 64 KiB.
+
+When other data follows a JSON document, the decision is marked, except for newline-delimited JSON. A rule that blocks,
+challenges or logs, and a script rule, holds when it holds with the first document read or with nothing of the body read,
+since some frameworks ignore what follows. A tuning rule reads such a body as empty. `application/connect+json`,
+`application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
+they are read up to 64 KiB, as one document, and never marked.
+
+A condition reads its target as one text. In a JSON body the members of an object are read sorted by name, and of a
+repeated name the last value counts. `json` without a pointer joins every value of the document in the order of their
+dotted names (`a.10` comes before `a.2`). Where two paths have one dotted name, such as a key `a.b` and `b` inside `a`,
+that text has both values, a second text has only the later one, a rule that blocks, challenges or logs holds on either,
+and an allow rule needs both. Names that differ only in case are different names, and a `json:` pointer reads all of them.
+A query parameter or form field with more than one value is its values joined with commas, a header or cookie is one of
+its values, and `multipart:filename` and `multipart:content_type` show the last part of each field.
+
+A condition with `each_value` set to true also reads each value by itself. In a GUI rule that blocks, challenges or logs,
+such a condition that looks for something (`contains`, `starts_with`, `ends_with`, `equals`, `matches`, `wildcard`,
+`contains_word`, `cidr`, `in`, `len_gt` and the `num_` comparisons, not negated and without the `length` transform) holds
+when it holds for the text or for any one value behind `json`, `json:`, `param:`, `query:`, `form:`, `multipart:`,
+`header:` or `cookie:`, of every repeated name. A position in an array is not a value, the member names of an object are
+values only with the body scope `key`, and a blank value never holds. The flag is off in a rule that does not set it.
+
+Negated conditions, `len_eq`, `len_lt` and `exists` never read single values. When a JSON body repeats a name, such a
+condition of a rule that blocks, challenges or logs holds if it holds with the last value of each name or with every
+value, and a condition of an `allow` or tuning rule, of any kind, must hold for both. None of this applies to script
+rules: `waf_field()` and `waf_json()` have the last value of a repeated name, and `waf_values()` lists the values that
+reader has first and then the others.
+
+Regex conditions have two budgets for one request. Text of a JSON body is matched by a lazy DFA and has its own, 128 Mi,
+about one unit a byte of each text it reads. A condition that also tests the single values reads their bytes too, so 64 to
+128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more, and its own matcher
+then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A condition on JSON text
+that cannot be paid for does not hold and the decision carries `regex_budget`. On a body up to 64 KiB this counts as any
+other text that could not be paid for: a GUI `allow` rule does not apply and `on_uninspected: block` may block. On a body
+over 64 KiB it only logs, and a rule that blocks, challenges or logs reads such a target as if nothing of the body had
+been read, so a condition that says what a value is not still holds. On such a body a `wildcard` with `?`, `[` or `\`
+after a `*` is paid for from the same budget, the length of that part times the bytes read. All other text has 512 Ki,
+counted as compiled instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does
+not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two million short values
+for one request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only
+logs. The transforms of conditions on the text of a JSON body over 64 KiB may read 192 Mi bytes for one request, a
+`sha256` counting as four of the others. Past that such a condition is taken like one whose regex cannot be paid for, and
+the decision carries `rule_value_limit`. After any of these budgets ran out a GUI `allow` rule does not apply, whatever the
+length of the body: a rule before it may have gone without its test.
+
 ## Script rules
 
 The agent runs the script rules of a bundle with the uddin interpreter (crate `uddin-waf`), in its own process. There is no
@@ -397,9 +468,21 @@ under the sandbox limits of the profile and the script deadline (5 ms) and all u
 first `block` or `log` ends the run, so does an `allow` unless a rule before it did not finish. A rule that fails with a
 runtime error, hits a limit, passes the deadline, panics or finds the budget spent did not finish: the verdict is LOG at
 worst, the coverage says `script_error` (a runtime error) or `script_timeout` (anything else), and a gap the request itself
-causes (an error, a limit, a panic) may be raised to a block by `on_uninspected: block`, while a gap that load causes (the
-deadline, the budget) never is. Nothing a script does changes the request: the variables are copies and the `waf_*`
-builtins only read.
+causes (an error, a limit or a panic) may be raised to a block by `on_uninspected: block`, while a gap that load causes
+(the deadline, the budget) never is. A script that read the JSON of a body over 64 KiB is only logged when it does not
+finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script.
+
+`waf_json()` of a document of more than 262,144 members and elements returns nothing, since it cannot fit the memory
+limit of a script. In that case the decision carries `rule_body_unread`, and
+`on_uninspected: block` blocks it. A document over 64 KiB is converted only while the process holds at most 4 MiB of such
+documents, counted as sent (of newline-delimited JSON the first document alone); past that `waf_json()` returns nothing
+too. That is load: the decision carries `rule_body_unread` and is only logged, and the `allow` of the script that asked
+does not apply.
+
+A script rule that was not given the document, or that does not finish on a JSON body over 64 KiB, runs once more with
+nothing of the body read, in 15 ms of its own for all such runs of a request. The stronger verdict of the two runs counts,
+an `allow` only when both allow. A second run that does not finish counts as any script that did not finish. Nothing a
+script does changes the request: the variables are copies and the `waf_*` builtins only read.
 
 ## Without an engine
 

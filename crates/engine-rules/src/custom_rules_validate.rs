@@ -311,7 +311,7 @@ pub fn check_condition(c: &RuleCondition) -> Result<(), String> {
                 return Err(format!("invalid regex {}: {e}", quote(c.value.as_bytes())));
             }
         }
-        "wildcard" if crate::custom_rules::glob_match(c.value.as_bytes(), b"").is_none() => {
+        "wildcard" if crate::rule_operators::glob_match(c.value.as_bytes(), b"").is_none() => {
             return Err(format!(
                 "invalid wildcard pattern {}",
                 quote(c.value.as_bytes())

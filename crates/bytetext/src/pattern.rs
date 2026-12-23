@@ -651,6 +651,11 @@ impl<'a> Text<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.source
     }
+
+    /// The bytes a pattern is matched against: the original, with each invalid byte read as U+FFFD.
+    pub fn haystack(&self) -> &[u8] {
+        self.hay.bytes()
+    }
 }
 
 /// First character boundary after `ms` (a continuation byte starts no character).

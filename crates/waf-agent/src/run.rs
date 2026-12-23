@@ -63,6 +63,8 @@ const FEATURE_PATH_UPSTREAMS: &str = "path_upstreams";
 /// The agent writes long request bodies to temporary files and leaves those of an app with
 /// `proxy_config.body_spool: false` in memory.
 const FEATURE_BODY_SPOOL: &str = "body_spool";
+/// Hello.features: a condition of a custom rule with `each_value` is applied.
+const FEATURE_RULE_EACH_VALUE: &str = "rule_each_value";
 
 struct Stats;
 
@@ -355,6 +357,7 @@ pub async fn run_waf_agent(
         FEATURE_EDGE_CACHE.into(),
         FEATURE_PATH_UPSTREAMS.into(),
         FEATURE_BODY_SPOOL.into(),
+        FEATURE_RULE_EACH_VALUE.into(),
     ];
     // Only an agent that could use its key directory at start takes certificates: without one the
     // `tls` objects of its bundles are ignored, and the control plane must not send a key.

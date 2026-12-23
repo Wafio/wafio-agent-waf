@@ -1,6 +1,7 @@
 //! How apps read form, multipart and JSON field names.
 
-use crate::custom_rules_v2::DynamicJson;
+use crate::parsed_body::Members;
+use wafio_domain::json_text::Value;
 use wafio_domain::text_helpers::eq_ignore_case;
 
 /// '+' is a space, valid %XX escapes decoded, invalid kept.
@@ -178,8 +179,8 @@ pub fn collect_multipart_part_names(
     names
 }
 
-fn field_step<'a>(key: &str, field: &'a str) -> Option<&'a str> {
-    let (k, f) = (key.as_bytes(), field.as_bytes());
+fn field_step<'a>(k: &[u8], field: &'a str) -> Option<&'a str> {
+    let f = field.as_bytes();
     if f.len() > k.len() && f[k.len()] == b'.' && eq_ignore_case(&f[..k.len()], k) {
         field.get(k.len() + 1..)
     } else {
@@ -187,68 +188,30 @@ fn field_step<'a>(key: &str, field: &'a str) -> Option<&'a str> {
     }
 }
 
-/// Visits every node a dot path names (keys case-insensitive, arrays walked; map keys in
-/// sorted order).
-pub fn follow_json_path(node: &DynamicJson, field: &str, visit: &mut dyn FnMut(&DynamicJson)) {
-    match node {
-        DynamicJson::Object(m) => {
-            for (key, child) in m {
-                if eq_ignore_case(key.as_bytes(), field.as_bytes()) {
-                    visit(child);
-                } else if let Some(rest) = field_step(key, field) {
-                    follow_json_path(child, rest, visit);
-                }
-            }
-        }
-        DynamicJson::Array(a) => {
-            for e in a {
-                follow_json_path(e, field, visit);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Replaces every node a dot path names with fn(node); with whole false
-/// an array is rewritten element by element.
-pub fn remap_json_path(
-    node: &mut DynamicJson,
+/// Visits every node a dot path names (keys case-insensitive, arrays walked; members in
+/// sorted order, every value of a repeated name).
+pub fn follow_json_path<'a>(
+    node: &'a Value,
     field: &str,
-    whole: bool,
-    f: &mut dyn FnMut(DynamicJson) -> DynamicJson,
+    members: Members,
+    visit: &mut dyn FnMut(&'a Value),
 ) {
     match node {
-        DynamicJson::Object(m) => {
-            for (key, child) in m.iter_mut() {
-                if eq_ignore_case(key.as_bytes(), field.as_bytes()) {
-                    let v = std::mem::replace(child, DynamicJson::Null);
-                    *child = remap_json_leaf(v, whole, f);
+        Value::Object(m) => {
+            for (key, child) in members.of(m) {
+                if eq_ignore_case(key, field.as_bytes()) {
+                    visit(child);
                 } else if let Some(rest) = field_step(key, field) {
-                    remap_json_path(child, rest, whole, f);
+                    follow_json_path(child, rest, members, visit);
                 }
             }
         }
-        DynamicJson::Array(a) => {
+        Value::Array(a) => {
             for e in a {
-                remap_json_path(e, field, whole, f);
+                follow_json_path(e, field, members, visit);
             }
         }
         _ => {}
-    }
-}
-
-fn remap_json_leaf(
-    v: DynamicJson,
-    whole: bool,
-    f: &mut dyn FnMut(DynamicJson) -> DynamicJson,
-) -> DynamicJson {
-    match v {
-        DynamicJson::Array(list) if !whole => DynamicJson::Array(
-            list.into_iter()
-                .map(|x| remap_json_leaf(x, whole, f))
-                .collect(),
-        ),
-        v => f(v),
     }
 }
 
