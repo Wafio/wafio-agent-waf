@@ -42,7 +42,16 @@ impl RuleMemory {
     /// what it asks: the body limit bounds that.
     pub fn take(&'static self, bytes: usize) -> Option<Room> {
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = |held: &mut usize| *held > 0 && held.saturating_add(bytes) > self.limit;
+        // A share this small may use all of the room. A larger one leaves a third to them, so that a
+        // few senders of long bodies do not take what the requests with shorter ones need.
+        // shortcut: a small share is sure of room with up to 16 requests read at once (the agent
+        // reads as many as it has worker threads); past that it is likely. A share per worker when
+        // machines with more of them see bodies without room.
+        let most = match bytes > self.limit / 48 {
+            true => self.limit - self.limit / 3,
+            false => self.limit,
+        };
+        let full = |held: &mut usize| *held > 0 && held.saturating_add(bytes) > most;
         let (mut held, waited) = self
             .freed
             .wait_timeout_while(held, self.wait, full)
@@ -97,23 +106,30 @@ mod tests {
 
     #[test]
     fn room_is_shared_and_given_back() {
+        // Shares of up to 10 are small; larger ones have 320 of the 480.
         let memory: &'static RuleMemory =
-            Box::leak(Box::new(RuleMemory::new(100, Duration::from_millis(20))));
+            Box::leak(Box::new(RuleMemory::new(480, Duration::from_millis(20))));
         // Alone, more than the whole room.
         drop(memory.take(1000).unwrap());
-        let first = memory.take(60).unwrap();
-        assert!(memory.take(50).is_none());
-        let second = memory.take(40).unwrap();
+        let large = memory.take(300).unwrap();
+        assert!(memory.take(30).is_none());
+        // Small ones have the third that large ones leave.
+        let small: Vec<Room> = (0..18).map(|_| memory.take(10).unwrap()).collect();
         assert!(memory.take(1).is_none());
-        drop(second);
+        drop((large, small));
         // A wait ends when the room is given back.
         let patient: &'static RuleMemory =
             Box::leak(Box::new(RuleMemory::new(100, Duration::from_secs(30))));
         let held = patient.take(100).unwrap();
-        let freer = std::thread::spawn(move || drop(held));
+        let freer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
         assert!(patient.take(100).is_some());
+        // Woken then, not found free when the wait runs out.
+        assert!(started.elapsed() < Duration::from_secs(10));
         freer.join().unwrap();
-        drop(first);
     }
 
     #[test]
