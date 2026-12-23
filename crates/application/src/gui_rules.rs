@@ -16,6 +16,9 @@ fn rule_note(id: &str) -> Vec<u8> {
     [b"custom_gui_rule:".as_slice(), id.as_bytes()].concat()
 }
 
+/// How the message of a verdict that is only a mark of [`mark_rules_incomplete`] begins.
+const INCOMPLETE: &[u8] = b"custom_rule_incomplete:";
+
 /// The verdict of a terminal (allow/block) GUI rule.
 pub fn verdict_for_gui_rule(gui: &GuiRuleOutcome) -> AnalysisResult {
     AnalysisResult {
@@ -33,6 +36,15 @@ pub fn verdict_for_gui_rule(gui: &GuiRuleOutcome) -> AnalysisResult {
 pub fn run_gui_record_rules(r: &mut AnalysisResult, gui: &GuiRuleOutcome) {
     if r.analyze_method == ANALYZE_METHOD_ERROR {
         return;
+    }
+    // A log that only says that rules were not all evaluated is the matched rule's, and keeps that note.
+    if r.action == "log" && r.message.starts_with(INCOMPLETE) {
+        let challenge = !gui.challenge_rule_id.is_empty();
+        r.message = rule_note(match challenge {
+            true => &gui.challenge_rule_id,
+            false => &gui.log_rule_id,
+        });
+        r.match_detail = [&r.message[..], b"; ", &r.match_detail].concat();
     }
     match r.action.as_str() {
         "allow" => {
@@ -96,7 +108,7 @@ pub fn mark_rules_incomplete(r: &mut AnalysisResult, flag: &str) {
     if r.action != "block" && r.action != "log" {
         r.action = "log".into();
         r.analyze_method = ANALYZE_METHOD_CUSTOM_RULE.into();
-        r.message = [b"custom_rule_incomplete:".as_slice(), flag.as_bytes()].concat();
+        r.message = [INCOMPLETE, flag.as_bytes()].concat();
         r.categories = vec!["CustomRule".into()];
         converted = true;
     }
@@ -167,6 +179,35 @@ mod tests {
             (r.action.as_str(), r.challenge_fallback.as_str()),
             ("challenge", "allow")
         );
+    }
+
+    #[test]
+    fn a_matched_rule_is_named_when_rules_were_not_all_evaluated() {
+        for (log, challenge, action, id) in [
+            ("l1", "", "log", "l1"),
+            ("", "c1", "challenge", "c1"),
+            ("l1", "c1", "challenge", "c1"),
+        ] {
+            let mut r = AnalysisResult {
+                action: "allow".into(),
+                ..Default::default()
+            };
+            mark_rules_incomplete(&mut r, "rule_body_unread");
+            run_gui_record_rules(&mut r, &outcome(log, challenge));
+            let note = format!("custom_gui_rule:{id}");
+            assert_eq!(
+                (r.action.as_str(), r.message.as_slice()),
+                (action, note.as_bytes())
+            );
+            assert_eq!(
+                r.match_detail,
+                format!("{note}; coverage:rule_body_unread").into_bytes()
+            );
+            assert_eq!(r.coverage, "rule_body_unread");
+            if action == "challenge" {
+                assert_eq!(r.challenge_fallback, "log");
+            }
+        }
     }
 
     #[test]
