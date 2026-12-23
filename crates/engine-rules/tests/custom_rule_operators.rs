@@ -107,6 +107,34 @@ fn wildcard_follows_glob_match() {
     assert_eq!(glob_match(b"*needle*", b"a needlx, a needle"), Some(true));
     assert_eq!(glob_match(b"*needle", b"needle, needl"), Some(false));
     assert_eq!(glob_match(b"a[", b"x"), None); // the whole chunk is read after a mismatch
+
+    // A plain part at the end of the pattern is the end of the name; `*` does not cross a `/`.
+    for (pattern, name, want) in [
+        ("*ab", "xabab", true),
+        ("*ab", "ab/ab", false),
+        ("*ab*", "x/ab", false),
+        ("x*ab*", "xaab/", false),
+        ("*aa?", "aaaab", true),
+        ("*ab*ab", "ababab", true),
+    ] {
+        assert_eq!(
+            glob_match(pattern.as_bytes(), name.as_bytes()),
+            Some(want),
+            "{pattern} {name}"
+        );
+    }
+    // A long run of the byte a part is made of.
+    let name = vec![b'p'; 1 << 20];
+    let pattern = [b"*".as_slice(), &[b'p'; 100], b"7*"].concat();
+    assert_eq!(glob_match(&pattern, &name), Some(false));
+}
+
+#[test]
+fn whole_words_are_found_past_hits_inside_a_word() {
+    assert!(contains_whole_word(b"xab abx ab", b"ab"));
+    assert!(contains_whole_word(b"ab_ab.ab", b"ab"));
+    assert!(!contains_whole_word(b"ababab_ab", b"ab"));
+    assert!(!contains_whole_word(&vec![b'p'; 1 << 20], &[b'p'; 100]));
 }
 
 #[test]

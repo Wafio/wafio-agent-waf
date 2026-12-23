@@ -215,7 +215,11 @@ pub fn contains_whole_word(hay: &[u8], needle: &[u8]) -> bool {
         {
             return true;
         }
+        // No word starts after a word byte.
         i = pos + 1;
+        while i < hay.len() && is_word_byte(hay[i - 1]) {
+            i += 1;
+        }
     }
     false
 }
@@ -237,27 +241,35 @@ pub fn glob_match(mut pattern: &[u8], mut name: &[u8]) -> Option<bool> {
         }
         t.ok()?;
         if star {
-            // A chunk that starts with a plain byte matches only where that byte is.
-            let plain = chunk.first().filter(|b| !matches!(b, b'[' | b'?' | b'\\'));
-            let mut i = 0;
-            while i < name.len() && name[i] != b'/' {
-                if plain.is_some_and(|b| name.get(i + 1) != Some(b)) {
-                    i += 1;
-                    continue;
-                }
-                match match_glob_chunk(chunk, &name[i + 1..]) {
-                    Ok(Some(t)) => {
-                        if pattern.is_empty() && !t.is_empty() {
-                            i += 1;
-                            continue;
-                        }
+            // The star takes one byte or more and never a '/', so the chunk starts in 1..=last.
+            let last = memchr::memchr(b'/', name).unwrap_or(name.len());
+            let special = |b: &u8| matches!(b, b'[' | b'?' | b'\\');
+            let plain = &chunk[..chunk.iter().position(special).unwrap_or(chunk.len())];
+            // A plain chunk at the end of the pattern is the end of the name.
+            if pattern.is_empty() && plain.len() == chunk.len() {
+                let at = name.len().saturating_sub(chunk.len());
+                return Some((1..=last).contains(&at) && name.ends_with(chunk));
+            }
+            // A chunk that starts with plain bytes matches only where they are.
+            // shortcut: what follows them is tried at each of those places; a long run before a `?`
+            // or `[` in a body full of it costs length times run.
+            let places = memchr::memmem::Finder::new(plain);
+            let mut from = 1;
+            while from <= last && from < name.len() {
+                let end = name.len().min(last + plain.len());
+                let Some(found) = name.get(from..end).and_then(|n| places.find(n)) else {
+                    break;
+                };
+                let at = from + found;
+                match match_glob_chunk(chunk, &name[at..]) {
+                    Ok(Some(t)) if !pattern.is_empty() || t.is_empty() => {
                         name = t;
                         continue 'pattern;
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(()) => return None,
                 }
-                i += 1;
+                from = at + 1;
             }
         }
         return Some(false);
