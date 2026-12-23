@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,9 @@ pub const FILE_PREVIEW_LIMIT_BYTES: usize = 4 * 1024;
 /// Of the joined texts of the targets rules name, a request keeps this many and this much.
 const KEPT_TEXTS: usize = 16;
 const KEPT_TEXT_BYTES: usize = 8 << 20;
+
+/// Bodies of newline-delimited JSON that the rules did not read, since the agent started.
+pub static JSON_LINES_BODIES: AtomicU64 = AtomicU64::new(0);
 
 /// Multipart hook: multipart parsing needs a media-type parser and a multipart reader, which this
 /// crate does not have. The pipeline crate installs it (it must fill multipart, multipart_parts,
@@ -361,6 +364,13 @@ fn read_json_body(mut raw: &[u8], over: bool, p: &mut ParsedBody) {
     // body still counts as unread: it is not the JSON its type says.
     match json_text::parse_for_search(raw) {
         Ok(found) if !(whole_only && found.trailing) => {
+            // Documents one to a line (bulk requests, log shipping) are a format of their own and
+            // not a document with data after it: up to 64 KiB the rules read none and mark nothing.
+            if found.trailing && is_json_lines(raw) {
+                JSON_LINES_BODIES.fetch_add(1, Ordering::Relaxed);
+                p.parse_error = "invalid json body".into();
+                return;
+            }
             p.json = Some(found.value);
             p.repeats = found.repeats;
             p.trailing = found.trailing;
@@ -375,6 +385,14 @@ fn read_json_body(mut raw: &[u8], over: bool, p: &mut ParsedBody) {
     if !over {
         p.parse_error = "invalid json body".into();
     }
+}
+
+/// Whether each line of `raw` that is not blank is a whole document.
+fn is_json_lines(raw: &[u8]) -> bool {
+    raw.len() <= BODY_PARSE_LIMIT_BYTES
+        && raw.split(|&c| c == b'\n').all(|line| {
+            line.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r')) || json_text::is_valid_json(line)
+        })
 }
 
 fn read_form_body(raw: &[u8], p: &mut ParsedBody) {
@@ -969,7 +987,15 @@ mod tests {
             (b"\xEF\xBB\xBF{\"a\":1}".to_vec(), false, 1),
             (b"{\"a\":1}\r\n".to_vec(), false, 1),
             (b"{\"a\":1}x".to_vec(), true, 1),
-            (b"{\"a\":1}\n{\"a\":2}\n".to_vec(), true, 1),
+            (b"{\"a\":1}\n{\"a\":2}x".to_vec(), true, 1),
+            (b"{\"a\":1} {\"a\":2}".to_vec(), true, 1),
+            // A document to a line is read only when it is longer than 64 KiB.
+            (b"{\"a\":1}\r\n\n{\"a\":2}\n".to_vec(), false, 0),
+            (
+                [json(BODY_PARSE_LIMIT_BYTES), b"\n{}".to_vec()].concat(),
+                true,
+                BODY_PARSE_LIMIT_BYTES - 8,
+            ),
             (b"{\"a\":1".to_vec(), true, 0),
             (Vec::new(), false, 0),
             (b" \r\n\t".to_vec(), false, 0),

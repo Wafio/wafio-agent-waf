@@ -3,6 +3,7 @@
 //! something for any one value. What says that a value is missing or short reads every value too.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use wafio_application::{AnalyzeConfig, ScriptRunner, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
@@ -272,13 +273,13 @@ fn the_only_value_of_a_json_container_is_a_value() {
 
 #[test]
 fn a_body_the_rules_cannot_read_only_logs() {
-    let lines = "{\"a\":1}\n{\"a\":2}\n";
+    let broken = "{\"a\":1}x";
     let role = condition("json:/role", "equals", "admin");
     let path = |p| condition("path", "starts_with", p);
     let verdict = |conditions: &[RuleCondition]| {
         let v = decide(
             vec![rule("r", "block", conditions)],
-            &request("", &[], lines),
+            &request("", &[], broken),
         );
         (v.action, v.coverage)
     };
@@ -300,7 +301,7 @@ fn a_body_the_rules_cannot_read_only_logs() {
 #[test]
 fn an_allow_rule_is_dropped_only_for_a_body_it_read() {
     wafio_engine_api::install(&FakeEngine);
-    let req = request("", &[], "{\"a\":1}\n{\"q\":\"wafio-test-sql\"}\n");
+    let req = request("", &[], "{\"a\":1} {\"q\":\"wafio-test-sql\"}");
     let role = condition("json:/role", "equals", "admin");
     let log = rule("l", "log", std::slice::from_ref(&role));
     // The allow rule reads the path alone: the engines do not run.
@@ -310,6 +311,28 @@ fn an_allow_rule_is_dropped_only_for_a_body_it_read() {
     lacking.negate = true;
     let allow = rule("a", "allow", &[lacking]);
     assert_eq!(decide(vec![allow], &req).action, "block");
+}
+
+#[test]
+fn lines_of_documents_are_not_read_and_not_marked() {
+    let lines = "{\"a\":1}\n{\"a\":2}\n";
+    let req = request("", &[], lines);
+    let equals = condition("json:/a", "equals", "1");
+    let mut lacking = equals.clone();
+    lacking.negate = true;
+    let one = |action, c: &RuleCondition| rule(action, action, std::slice::from_ref(c));
+    for (rules, want) in [
+        (vec![one("block", &equals)], "allow"),
+        (vec![one("block", &lacking)], "block"),
+        (
+            vec![one("allow", &lacking), one("block", &lacking)],
+            "allow",
+        ),
+    ] {
+        let v = decide(rules, &req);
+        assert_eq!((v.action.as_str(), v.coverage.as_str()), (want, ""));
+    }
+    assert!(wafio_engine_rules::JSON_LINES_BODIES.load(Ordering::Relaxed) >= 3);
 }
 
 #[test]
