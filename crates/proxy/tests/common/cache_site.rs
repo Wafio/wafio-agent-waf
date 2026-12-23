@@ -74,6 +74,23 @@ pub async fn counting(status: &'static str, headers: &'static str) -> TestUpstre
     .await
 }
 
+/// [`counting`] whose first answer says `first` of its life and whose later ones ten minutes. A
+/// life is counted in whole seconds from before the copy is written, which a busy disk can take a
+/// second over: a test that expects the copy of a later answer does not race its end.
+pub async fn then_long(first: &'static str) -> TestUpstream {
+    let n = Arc::new(AtomicUsize::new(0));
+    raw_upstream(move |seen| {
+        let i = n.fetch_add(1, Ordering::SeqCst) + 1;
+        let control = if i == 1 { first } else { "public, max-age=600" };
+        let headers = format!("Content-Type: text/html\r\nCache-Control: {control}\r\n");
+        (
+            reply_to(seen, "200 OK", &headers, format!("answer {i}").as_bytes()),
+            false,
+        )
+    })
+    .await
+}
+
 /// The answer of a page that every visitor gets and that may be kept ten minutes.
 pub const PUBLIC: &str =
     "Content-Type: text/html\r\nCache-Control: public, max-age=600\r\nX-Up: 1\r\n";
@@ -198,6 +215,13 @@ pub fn answer_files(dir: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Waits until the copy that ends in `body` is on disk. A refresh in the background queues its
+/// copy some time after the application was asked, where [`copies_written`] does not see it yet.
+pub async fn copy_of(dir: &Path, body: &[u8]) -> bool {
+    let ends = |f: &PathBuf| std::fs::read(f).is_ok_and(|kept| kept.ends_with(body));
+    until(|| answer_files(dir).iter().any(ends)).await
 }
 
 pub fn x_cache(r: &ReplyParts) -> &str {
