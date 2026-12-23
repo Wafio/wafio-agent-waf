@@ -60,6 +60,9 @@ const FEATURE_EDGE_CACHE: &str = "edge_cache";
 /// The agent sends the paths in `proxy_config.path_upstreams` to their own backends. An older one
 /// would send them to the app's upstream.
 const FEATURE_PATH_UPSTREAMS: &str = "path_upstreams";
+/// The agent writes long request bodies to temporary files and leaves those of an app with
+/// `proxy_config.body_spool: false` in memory.
+const FEATURE_BODY_SPOOL: &str = "body_spool";
 
 struct Stats;
 
@@ -351,6 +354,7 @@ pub async fn run_waf_agent(
         FEATURE_EDGE_STATIC_FILES.into(),
         FEATURE_EDGE_CACHE.into(),
         FEATURE_PATH_UPSTREAMS.into(),
+        FEATURE_BODY_SPOOL.into(),
     ];
     // Only an agent that could use its key directory at start takes certificates: without one the
     // `tls` objects of its bundles are ignored, and the control plane must not send a key.

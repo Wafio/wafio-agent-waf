@@ -199,7 +199,8 @@ main host name and the path prefix of an app, compresses its answers, serves fil
 reports them in `EdgeStatus`, see "Main host name and path prefix", "Compression", "Static files" and "Response cache"; a build
 sends `edge_cache` even when its cache directory cannot be used, because the control plane reads a missing feature as an agent that
 is too old and the refusal reaches it through `EdgeStatus`), `path_upstreams` (it sends some paths of an app to a backend of their
-own, see "Backends by path"), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
+own, see "Backends by path"), `body_spool` (it writes long request bodies to files and keeps those of an app with
+`proxy_config.body_spool: false` in memory), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
 "HTTPS from the agent") and, only when no engine is installed, `no_semantic_engine`. The official agent never sends the last
 one. `tls_certificates` goes in every Hello of an agent that could use its key directory at start; without one the start logs a
 warning that names the directory and the cause, the feature is left out, and the `tls` objects of the bundles are ignored. The
@@ -318,6 +319,12 @@ decrypt or encrypt field rule rewrites is sent from memory. The files together t
 bytes; `0` keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Past a limit, or when a
 file cannot be written or read, the request gets 503 and the agent logs one line a minute. An agent that cannot use the cache
 directory keeps bodies in memory.
+
+An app can turn the files off with `proxy_config.body_spool: false`; absent or `null` means on. Its bodies then stay in memory and
+are never written to a file, whatever their number, with the same limits as before. The price is memory: every body that is
+arriving or being sent takes its full length, so twenty uploads of 64 MiB at once take more than 1 GiB. When the system refuses
+the agent that memory the request gets 503, and on a small machine Linux may end the agent before that. Turn it off when request
+bodies must not reach the disk and the machine has memory for the uploads that can arrive at once.
 
 ## FastCGI upstreams
 

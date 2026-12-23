@@ -317,3 +317,26 @@ async fn a_body_a_rule_decrypts_reaches_the_application_as_plaintext() {
         up.last().body.len()
     );
 }
+
+#[tokio::test]
+async fn an_app_can_keep_its_bodies_off_the_disk() {
+    // A spool that refuses every write: a body that goes to a file gets 503.
+    let dir = Dir::new("off");
+    let mut spool = files_in(&dir);
+    spool.disk_bytes = 0;
+    let up = http_upstream().await;
+    let body = letters(LONG);
+    for (config, want) in [("{}", 503), (r#"{"body_spool":false}"#, 200)] {
+        let mut a = spooled_app(&format!("http://{}", up.addr), "{}");
+        a.proxy_config = config.as_bytes().to_vec();
+        let (_h, addr) = serve(vec![a], Some(spool.clone()));
+        for raw in [
+            post("/u", "text/plain", &body),
+            chunked("/u", "text/plain", &body),
+        ] {
+            assert_eq!(one(addr, &raw).await.status, want, "{config}");
+        }
+    }
+    assert_eq!(up.count(), 2);
+    assert!(up.last().body == body);
+}

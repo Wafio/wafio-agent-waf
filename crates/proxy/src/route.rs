@@ -139,7 +139,10 @@ impl RouteApp {
                 limits.stop,
                 keep,
                 route.header_buffer_size(),
-                self.shared.spool.as_ref(),
+                self.shared
+                    .spool
+                    .as_ref()
+                    .filter(|_| !route.proxy_config.body_spool_off),
                 &st,
             ),
         )
