@@ -359,15 +359,24 @@ frameworks ignore what follows. A tuning rule reads such a body as empty. `appli
 `application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
 they are read up to 64 KiB, as one document, and never marked.
 
-A target can hold more than one value: a repeated JSON name, names that differ only in case, a `*` pointer or bare `json`.
-When a JSON body repeats a name, a GUI rule that blocks, challenges or logs holds a condition that holds for the joined
-text or for the text with only the last value of each name, and a condition of an `allow` or tuning rule must hold for both
-texts. This does not apply to script rules.
+A target can hold more than one value: a repeated JSON name, names that differ only in case, a repeated query parameter,
+form or multipart field, header or cookie, a `*` pointer, or bare `json`. In a GUI rule that blocks, challenges or logs, a
+condition that looks for something (`contains`, `starts_with`, `ends_with`, `equals`, `matches`, `wildcard`,
+`contains_word`, `cidr`, `in`, `len_gt` and the `num_` comparisons, not negated and without the `length` transform) holds
+when it holds for the joined text or for any one value. A position in an array is not a value, the member names of an
+object are values only with the body scope `key`, and a value with nothing left after the transforms never holds. Negated
+conditions, `len_eq`, `len_lt` and `exists`, and every condition of an `allow` or tuning rule, compare the joined text only.
+For a header or cookie that text is one of its values, and for `multipart:filename` and `multipart:content_type` it has the
+last part of each field. When a JSON body repeats a name, a rule that blocks, challenges or logs also holds a condition
+that holds for the text with only the last value of each name, and a condition of an `allow` or tuning rule must hold for
+both texts. This does not apply to script rules.
 
 Regex conditions have two budgets for one request, counted as compiled instructions times bytes read. Text of a JSON body
 has its own, 32 Mi: a pattern of 32 instructions reads 1 MiB of it. Past it a condition on that text does not hold and the
 decision carries `regex_budget`, which only logs. All other text has 512 Ki: past it the decision carries `regex_budget`,
-a GUI `allow` rule does not apply, and `on_uninspected: block` may block.
+a GUI `allow` rule does not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two
+million short values for one request. Past it conditions compare the joined text only and the decision carries
+`rule_value_limit`, which only logs.
 
 ## Script rules
 

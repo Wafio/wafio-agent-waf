@@ -1,18 +1,23 @@
-//! The text that the field of a condition or a script names.
+//! The text and the single values that the field of a condition or a script names.
 
 use std::borrow::Cow;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::custom_rules::RequestRuleContext;
 use crate::custom_rules_v2::{FormValue, MultipartPart, ParsedBody};
 use crate::field_names::{FormField, follow_json_path, split_form_name};
 use crate::parsed_body::{
-    Members, any_scalar, join_values_in_key_order, json_node_values, json_pointer_value,
-    resolve_pointer_nodes,
+    Members, any_scalar, any_single, join_values_in_key_order, json_node_values,
+    json_pointer_value, resolve_pointer_nodes,
 };
 use crate::rule_regex::{REQUEST_JSON_REGEX_BUDGET, RegexBudget};
 use wafio_bytetext::strings;
 use wafio_domain::text_helpers::eq_ignore_case;
+
+/// The work one request may put into testing single values, about one unit a short value. Past it the
+/// conditions read the joined text only, and the decision is logged.
+pub const REQUEST_VALUE_BUDGET: i64 = 1 << 21;
 
 /// What a request's custom rules may still spend on the values of its body. Shared by both path
 /// readings.
@@ -20,23 +25,40 @@ use wafio_domain::text_helpers::eq_ignore_case;
 pub struct BodyBudgets {
     /// Regex work over text of a JSON body.
     regex: Mutex<RegexBudget>,
+    values: AtomicI64,
 }
 
 impl Default for BodyBudgets {
     fn default() -> BodyBudgets {
-        BodyBudgets::new(REQUEST_JSON_REGEX_BUDGET)
+        BodyBudgets::new(REQUEST_JSON_REGEX_BUDGET, REQUEST_VALUE_BUDGET)
     }
 }
 
 impl BodyBudgets {
-    pub fn new(regex_units: i64) -> BodyBudgets {
+    pub fn new(regex_units: i64, value_units: i64) -> BodyBudgets {
         BodyBudgets {
             regex: Mutex::new(RegexBudget::new(regex_units)),
+            values: AtomicI64::new(value_units),
         }
     }
 
     pub fn regex(&self) -> std::sync::MutexGuard<'_, RegexBudget> {
         self.regex.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Takes the cost of testing one value of `n` bytes; false when it is not there.
+    pub fn pays_for_a_value(&self, transforms: &[String], n: usize) -> bool {
+        // A transform costs about two plain tests, a hash about eight, a long value one more for every
+        // 64 bytes.
+        let weight = |t: &String| if t == "sha256" { 8 } else { 2 };
+        let tests = 1 + transforms.iter().map(weight).sum::<usize>();
+        let cost = (tests * (1 + n / 64)) as i64;
+        self.values.fetch_sub(cost, Ordering::Relaxed) >= cost
+    }
+
+    /// Whether a value went untested for lack of budget.
+    pub fn values_spent(&self) -> bool {
+        self.values.load(Ordering::Relaxed) < 0
     }
 }
 
@@ -247,4 +269,115 @@ pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
         let v = read_field(field, "", members, ctx);
         if v.is_empty() { Vec::new() } else { vec![v] }
     })
+}
+
+/// Whether the joined text of a target leaves values out: a header or cookie shows one of them, a
+/// multipart file name or content type only that of the last part with each field name.
+pub(crate) fn leaves_values_out(field: &str) -> bool {
+    field.split_once(':').is_some_and(|(base, name)| {
+        base.eq_ignore_ascii_case("header")
+            || base.eq_ignore_ascii_case("cookie")
+            || base.eq_ignore_ascii_case("multipart") && matches!(name, "filename" | "content_type")
+    })
+}
+
+/// Feeds `f` every single value behind a field until it says to stop, and returns whether it did.
+/// For `header` and `cookie` these are the values [`read_field_value`] does not show.
+pub(crate) fn any_value(
+    field: &str,
+    body_scope: &str,
+    ctx: &RequestRuleContext,
+    f: &mut dyn FnMut(&[u8]) -> bool,
+) -> bool {
+    let (base, name) = field.split_once(':').unwrap_or((field, ""));
+    let named = !name.is_empty();
+    match lower(base.as_bytes()).as_slice() {
+        b"header" if named => ctx
+            .other_headers
+            .iter()
+            .any(|(k, v)| eq_ignore_case(k, name.as_bytes()) && f(v)),
+        b"cookie" if named => ctx
+            .cookies
+            .iter()
+            .filter(|(k, _)| eq_ignore_case(k, name.as_bytes()))
+            .skip(1)
+            .chain(
+                ctx.other_cookies
+                    .iter()
+                    .filter(|(k, _)| eq_ignore_case(k, name.as_bytes())),
+            )
+            .any(|(_, v)| f(v)),
+        b"query" if named => any_form_value(ctx.query_pairs(), name, f),
+        b"form" if named => ctx
+            .parsed_body()
+            .is_some_and(|p| any_form_value(&p.form_pairs, name, f)),
+        b"multipart" if named => ctx
+            .parsed_body()
+            .is_some_and(|p| any_multipart_value(p, name, f)),
+        b"param" if named => {
+            if any_form_value(ctx.query_pairs(), name, f)
+                || ctx.parsed_body().is_some_and(|p| {
+                    any_form_value(&p.form_pairs, name, f) || any_part_value(p, name, false, f)
+                })
+            {
+                return true;
+            }
+            let mut stop = false;
+            if let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) {
+                follow_json_path(root, name, Members::Every, &mut |v| {
+                    stop = stop || any_scalar(v, Members::Every, f);
+                });
+            }
+            stop
+        }
+        b"json" => {
+            let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) else {
+                return false;
+            };
+            if name.is_empty() {
+                return any_scalar(root, Members::Every, f);
+            }
+            resolve_pointer_nodes(root, name, Members::Every)
+                .into_iter()
+                .any(|node| any_single(node, body_scope, Members::Every, f))
+        }
+        _ => false,
+    }
+}
+
+fn any_form_value(pairs: &[FormValue], field: &str, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let name = FormField::new(field);
+    pairs
+        .iter()
+        .any(|kv| name.matches(&kv.name, &split_form_name(&kv.name)) && f(&kv.value))
+}
+
+/// The values, or with `filename` the file names, of the multipart parts called `field`.
+fn any_part_value(
+    p: &ParsedBody,
+    field: &str,
+    filename: bool,
+    f: &mut dyn FnMut(&[u8]) -> bool,
+) -> bool {
+    let name = FormField::new(field);
+    p.multipart_parts.iter().any(|part| {
+        part_has_name(&name, part)
+            && if filename {
+                !part.filename.is_empty() && f(&part.filename)
+            } else {
+                f(&part.value)
+            }
+    })
+}
+
+fn any_multipart_value(p: &ParsedBody, name: &str, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let mut parts = p.multipart_parts.iter();
+    match name {
+        "filename" => parts.any(|x| !x.filename.is_empty() && f(&x.filename)),
+        "content_type" => parts.any(|x| !x.content_type.is_empty() && f(&x.content_type)),
+        _ => match name.strip_prefix("filename:") {
+            Some(field) => any_part_value(p, field, true, f),
+            None => any_part_value(p, name, false, f),
+        },
+    }
 }

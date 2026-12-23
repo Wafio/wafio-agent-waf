@@ -303,6 +303,9 @@ impl Defers {
         if self.regex_budget || budgets.is_some_and(|b| b.regex().exhausted()) {
             mark_rules_incomplete(&mut result, COVERAGE_FLAG_REGEX_BUDGET);
         }
+        if budgets.is_some_and(BodyBudgets::values_spent) {
+            mark_rules_incomplete(&mut result, COVERAGE_FLAG_RULE_VALUE_LIMIT);
+        }
         if body_unread {
             mark_rules_incomplete(&mut result, COVERAGE_FLAG_RULE_BODY_UNREAD);
         }

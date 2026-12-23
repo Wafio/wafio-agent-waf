@@ -138,4 +138,38 @@ mod tests {
             assert!(!parsed.unread());
         }
     }
+
+    #[test]
+    fn the_file_name_and_type_of_every_part_are_tested() {
+        use wafio_engine_rules::{
+            CustomGuiRule, RequestRuleContext, RuleBody, RuleCondition, gui_rule_matches,
+        };
+        install_engine_hooks();
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.php\"\r\nContent-Type: application/x-php\r\n\r\n1\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.png\"\r\n\r\n2\r\n--b--\r\n";
+        let ctx = RequestRuleContext {
+            parsed: Some(RuleBody::new(
+                b"multipart/form-data; boundary=b",
+                body,
+                false,
+            )),
+            ..Default::default()
+        };
+        for (field, value) in [
+            ("multipart:filename", ".php"),
+            ("multipart:content_type", "php"),
+        ] {
+            let condition = RuleCondition {
+                field: field.into(),
+                operator: "contains".into(),
+                value: value.into(),
+                ..Default::default()
+            };
+            let rule = CustomGuiRule {
+                action: "block".into(),
+                conditions: vec![condition],
+                ..Default::default()
+            };
+            assert!(gui_rule_matches(&rule, &ctx), "{field}");
+        }
+    }
 }

@@ -7,7 +7,8 @@ use wafio_domain::{ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_ERROR, AnalysisRes
 
 use crate::coverage::PARTIAL_COVERAGE_REQUESTS;
 use crate::deps::engine::{
-    COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD, GuiRuleOutcome,
+    COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD, COVERAGE_FLAG_RULE_VALUE_LIMIT,
+    GuiRuleOutcome,
 };
 use crate::script_rules::merge_coverage_flags;
 
@@ -83,10 +84,14 @@ pub fn mark_rules_incomplete(r: &mut AnalysisResult, flag: &str) {
     }
     let recorded = r.coverage.split(',').any(|f| f == flag);
     // Counted once a request, also when rules missed it for several reasons.
-    let counted = r
-        .coverage
-        .split(',')
-        .any(|f| [COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD].contains(&f));
+    let counted = r.coverage.split(',').any(|f| {
+        [
+            COVERAGE_FLAG_REGEX_BUDGET,
+            COVERAGE_FLAG_RULE_BODY_UNREAD,
+            COVERAGE_FLAG_RULE_VALUE_LIMIT,
+        ]
+        .contains(&f)
+    });
     let mut converted = false;
     if r.action != "block" && r.action != "log" {
         r.action = "log".into();

@@ -438,6 +438,25 @@ pub fn json_node_values<'a>(
         .collect()
 }
 
+/// The values one node holds as a condition reads them when it tests each alone: a scalar itself, a
+/// container its scalar members, or with the scope `key` the member names of an object. A position in
+/// an array is not a value.
+pub(crate) fn any_single(
+    node: &Value,
+    body_scope: &str,
+    members: Members,
+    f: &mut dyn FnMut(&[u8]) -> bool,
+) -> bool {
+    let scope = scope_of(body_scope);
+    match node {
+        Value::Object(m) if scope == b"key" => names(m).any(|k| f(k)),
+        Value::Object(m) => members.of(m).filter_map(|(_, v)| scalar_text(v)).any(f),
+        Value::Array(_) if scope == b"key" => false,
+        Value::Array(a) => a.iter().filter_map(scalar_text).any(f),
+        v => scalar_text(v).is_some_and(f),
+    }
+}
+
 fn scope_of(body_scope: &str) -> Vec<u8> {
     wafio_bytetext::strings::to_lowercase(wafio_bytetext::strings::trim_whitespace(
         body_scope.as_bytes(),
