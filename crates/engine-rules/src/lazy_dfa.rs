@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use regex_automata::Input;
 use regex_automata::hybrid::dfa::{Cache, DFA};
 use regex_automata::nfa::thompson;
+use regex_automata::util::prefilter::Prefilter;
 use regex_automata::util::syntax;
+use regex_automata::{Input, MatchKind};
 use wafio_bytetext::pattern::{CompiledRegex, Text};
 
 /// The states one search may build. A search that fills this twice stops.
@@ -39,14 +40,21 @@ impl LazyDfa {
         if pattern.contains(r"(?-u:\B)") {
             return None;
         }
+        let syntax = syntax::Config::new().utf8(false);
+        // Skips to where a match can start, for a pattern that begins with known bytes.
+        let prefilter = syntax::parse_with(pattern, &syntax)
+            .ok()
+            .and_then(|hir| Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir))
+            .filter(Prefilter::is_fast);
         let dfa = DFA::builder()
             .configure(
                 DFA::config()
                     .cache_capacity(CACHE_BYTES)
                     .skip_cache_capacity_check(true)
-                    .minimum_cache_clear_count(Some(1)),
+                    .minimum_cache_clear_count(Some(1))
+                    .prefilter(prefilter),
             )
-            .syntax(syntax::Config::new().utf8(false))
+            .syntax(syntax)
             .thompson(
                 thompson::Config::new()
                     .utf8(false)
@@ -185,6 +193,9 @@ mod tests {
         out
     }
 
+    /// Words that start patterns and come up in texts, so that a search has places to skip to.
+    const WORDS: [&str; 8] = ["ab_", "kas", "é-7", "bba", "s k", "\u{fffd}a", "AB_", "KAs"];
+
     fn text(rng: &mut XorShift) -> Vec<u8> {
         const INVALID: [&[u8]; 4] = [b"\xff", b"\xc3", b"\xe2\x84", b"\x80"];
         let length = match rng.below(16) {
@@ -193,10 +204,11 @@ mod tests {
         };
         let mut out = Vec::new();
         for _ in 0..length {
-            match rng.below(12) {
+            match rng.below(14) {
                 0 => out.push(b'\n'),
                 1 => out.extend_from_slice(INVALID[rng.below(INVALID.len())]),
                 2 => out.extend_from_slice("αβ".as_bytes()),
+                3 | 4 => out.extend_from_slice(rng.of(&WORDS).as_bytes()),
                 _ => out.extend_from_slice(rng.of(&LETTERS).as_bytes()),
             }
         }
@@ -213,7 +225,11 @@ mod tests {
         let mut rng = XorShift(seed);
         let (mut compared, mut matched, mut stopped, mut built) = (0u64, 0u64, 0u64, 0u64);
         while compared < pairs {
-            let source = pattern(&mut rng, 2);
+            let mut source = pattern(&mut rng, 2);
+            if rng.below(3) == 0 {
+                let start = rng.of(&["", "(?i)", "^", r"\b", "(?m)^", r"\A", "(?i)\\b"]);
+                source = format!("{start}{}{source}", rng.of(&WORDS));
+            }
             let Ok(re) = CompiledRegex::compile(&source) else {
                 continue;
             };

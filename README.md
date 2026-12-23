@@ -373,14 +373,15 @@ logs also holds a condition that holds for the text with only the last value of 
 tuning rule must hold for both texts. This does not apply to script rules.
 
 Regex conditions have two budgets for one request. Text of a JSON body is matched by a lazy DFA and has its own, 128 Mi,
-about one unit a byte: 128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more,
-and its own matcher then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A
-condition on JSON text that cannot be paid for does not hold and the decision carries `regex_budget`, which only logs. On a
-body over 64 KiB, a rule that blocks, challenges or logs reads such a target as if nothing of the body had been read, so a
-condition that says what a value is not still holds. All other text has 512 Ki, counted as compiled instructions times bytes
-read: past it the decision carries `regex_budget`, a GUI `allow` rule does not apply, and `on_uninspected: block` may block.
-Testing single values has a budget too, about two million short values for one request. Past it conditions compare the
-joined text only and the decision carries `rule_value_limit`, which only logs.
+about one unit a byte of each text it reads. A condition that also tests the single values reads their bytes too, so 64 to
+128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more, and its own matcher
+then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A condition on JSON text
+that cannot be paid for does not hold and the decision carries `regex_budget`, which only logs. On a body over 64 KiB, a
+rule that blocks, challenges or logs reads such a target as if nothing of the body had been read, so a condition that says
+what a value is not still holds. All other text has 512 Ki, counted as compiled instructions times bytes read: past it the
+decision carries `regex_budget`, a GUI `allow` rule does not apply, and `on_uninspected: block` may block. Testing single
+values has a budget too, about two million short values for one request. Past it conditions compare the joined text only
+and the decision carries `rule_value_limit`, which only logs.
 
 ## Script rules
 
