@@ -1084,12 +1084,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// Mutated installs for a bounded time. Whatever the checks are given they do not panic, they
-    /// refuse with one of the five codes the checks make (the other two are the bundle's and the
-    /// disk's), and the buffers that held the key are wiped. An install that passes is a valid pair
-    /// by the reading of the proxy, which is another code: the file text reads back with the leaf
-    /// that was sent, one key block and at most ten certificates. `WAFIO_INSTALL_FUZZ_SECS` and
-    /// `WAFIO_INSTALL_FUZZ_SEED` run a longer session by hand.
+    /// Prints the input of a fuzz case that fails: the keys are made anew on each run, so the seed
+    /// alone does not repeat it. They are throwaway keys of this test.
+    struct PrintOnFailure<'a> {
+        install: &'a CertificateInstall,
+        seed: u64,
+        case: u64,
+    }
+
+    impl Drop for PrintOnFailure<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "install fuzz: seed {} case {}\nchain: {}\nkey: {}\nleaf: {:?}",
+                    self.seed,
+                    self.case,
+                    self.install.chain_pem.escape_ascii(),
+                    self.install.key_pem.escape_ascii(),
+                    self.install.leaf_sha256
+                );
+            }
+        }
+    }
+
+    /// A fixed number of installs: the seeds as they are, then mutated ones. Whatever the checks
+    /// are given they do not panic, they refuse with one of the five codes the checks make (the
+    /// other two are the bundle's and the disk's), and the buffers that held the key are wiped. An
+    /// install that passes is a valid pair by the reading of the proxy, which is another code: the
+    /// file text reads back with the leaf that was sent, one key block and at most ten
+    /// certificates. `WAFIO_INSTALL_FUZZ_CASES` and `WAFIO_INSTALL_FUZZ_SEED` run a longer session
+    /// by hand.
     #[test]
     fn install_mutation_fuzz_keeps_the_promises_of_the_checks() {
         let f = fixture();
@@ -1111,16 +1135,21 @@ pub(crate) mod tests {
             install_for(&f.p521),
             install_of(&repeated(&f.ec.cert, 10), &f.ec.key, &f.ec.leaf),
             install_of(&f.ec.cert, &f.other_ec.key, &f.ec.leaf),
+            // With the seeds above, one for each code. A mutation alone seldom makes an eleventh
+            // certificate.
+            install_of(&repeated(&f.ec.cert, 11), &f.ec.key, &f.ec.leaf),
+            install_of(&f.ec.cert, &f.ec.key, &f.other_ec.leaf),
+            install_of(&f.ec.cert, &f.rsa_encrypted_pkcs8, &f.ec.leaf),
         ];
         let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-        let budget = std::time::Duration::from_secs(env("WAFIO_INSTALL_FUZZ_SECS").unwrap_or(3));
-        let mut rng = XorShift(env("WAFIO_INSTALL_FUZZ_SEED").unwrap_or(0x5eed_1157_a11c_0042));
-        let start = std::time::Instant::now();
+        let limit = env("WAFIO_INSTALL_FUZZ_CASES").unwrap_or(50_000);
+        let seed_of_run = env("WAFIO_INSTALL_FUZZ_SEED").unwrap_or(0x5eed_1157_a11c_0042);
+        let mut rng = XorShift(seed_of_run);
         let (mut cases, mut accepted) = (0u64, 0u64);
         let mut by_code = std::collections::BTreeMap::<&str, u64>::new();
         'run: for round in 0.. {
             for seed in &seeds {
-                if start.elapsed() > budget {
+                if cases == limit {
                     break 'run;
                 }
                 let mut install = seed.clone();
@@ -1154,6 +1183,11 @@ pub(crate) mod tests {
                     }
                 }
                 cases += 1;
+                let _print = PrintOnFailure {
+                    install: &install,
+                    seed: seed_of_run,
+                    case: cases,
+                };
                 let run = catch_unwind(AssertUnwindSafe(|| run_with(&install, load_key)))
                     .unwrap_or_else(|_| panic!("the checks panicked on case {cases}"));
                 // The buffers are wiped whatever the outcome.
@@ -1212,8 +1246,7 @@ pub(crate) mod tests {
             }
         }
         eprintln!("install fuzz: {cases} cases, {accepted} accepted, {by_code:?}");
-        assert!(cases > 500, "{cases}");
-        assert!(accepted > 50, "{accepted}");
+        assert!(accepted > 50, "{accepted} accepted, seed {seed_of_run}");
         for code in [
             "bad_pem",
             "too_large",
@@ -1223,7 +1256,7 @@ pub(crate) mod tests {
         ] {
             assert!(
                 by_code.get(code).copied().unwrap_or(0) > 0,
-                "no case reached {code}"
+                "no case reached {code}, seed {seed_of_run}"
             );
         }
     }
