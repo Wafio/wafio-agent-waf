@@ -68,6 +68,9 @@ pub(crate) struct Spool {
     /// One permit for each KiB of `inspect_bytes`.
     inspect: Arc<Semaphore>,
     inspect_kib: u32,
+    /// Buffers of inspected bodies, for the next ones while more wait. The allocator is slow to
+    /// return a large freed block, so a burst of uploads would hold many of them.
+    buffers: Mutex<Vec<Vec<u8>>>,
     gate: DiskGate,
 }
 
@@ -129,6 +132,7 @@ impl Spool {
             resident: Arc::new(Semaphore::new(resident_kib)),
             inspect: Arc::new(Semaphore::new(inspect_kib as usize)),
             inspect_kib,
+            buffers: Mutex::default(),
             gate: DiskGate::new(DiskGate::default_slots(), DISK_DEADLINE),
         })
     }
@@ -142,6 +146,21 @@ impl Spool {
     pub fn keep_resident(&self, len: usize) -> Option<OwnedSemaphorePermit> {
         let kib = u32::try_from(len.div_ceil(1024)).ok()?;
         self.resident.clone().try_acquire_many_owned(kib).ok()
+    }
+
+    /// An empty buffer for `len` bytes: one of an inspected body where one of about that size is
+    /// kept, else a new one, and the others go.
+    fn buffer(&self, len: usize) -> Result<Vec<u8>, Refused> {
+        let mut kept = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        let fits = |b: &Vec<u8>| b.capacity() >= len && b.capacity() / 2 <= len;
+        if let Some(i) = kept.iter().position(fits) {
+            return Ok(kept.swap_remove(i));
+        }
+        kept.clear();
+        drop(kept);
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| Refused::NoMemory)?;
+        Ok(data)
     }
 
     /// An empty body file; nothing is made on disk until the first [`SpoolFile::append`].
@@ -228,9 +247,7 @@ impl SpoolFile {
             .acquire_many_owned(kib)
             .await
             .expect("never closed");
-        let mut data = Vec::new();
-        data.try_reserve_exact(self.len)
-            .map_err(|_| Refused::NoMemory)?;
+        let mut data = self.spool.buffer(self.len)?;
         while data.len() < self.len {
             let (file, from) = (self.file()?, data.len());
             let to = from + LOAD_PIECE.min(self.len - from);
@@ -242,6 +259,19 @@ impl SpoolFile {
             data = self.spool.run(read).await??;
         }
         Ok((data, permit))
+    }
+
+    /// Takes back the buffer [`SpoolFile::load`] filled, after its room was given up: kept while
+    /// another body is being inspected or waits, else freed with all that are kept.
+    pub fn recycle(&self, mut data: Vec<u8>) {
+        let spool = &self.spool;
+        let mut kept = spool.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if spool.inspect.available_permits() == spool.inspect_kib as usize {
+            kept.clear();
+        } else {
+            data.clear();
+            kept.push(data);
+        }
     }
 }
 
@@ -450,6 +480,28 @@ mod tests {
         assert!(matches!(refused, Err(Refused::Full)), "{refused:?}");
         drop((first, second));
         written(&spool, &pattern(250_000)).await;
+    }
+
+    #[tokio::test]
+    async fn an_inspected_buffer_serves_the_next_body_while_one_waits() {
+        let dir = Dir::new("buffer");
+        let spool = dir.spool(|_| {});
+        let file = written(&spool, &pattern(200_000)).await;
+        let kept = || spool.buffers.lock().unwrap().len();
+        let (first, room) = file.load().await.unwrap();
+        let (second, other) = file.load().await.unwrap();
+        let at = first.as_ptr();
+        drop(room);
+        file.recycle(first);
+        assert_eq!(kept(), 1);
+        let (third, room) = file.load().await.unwrap();
+        assert_eq!((third.as_ptr(), kept()), (at, 0));
+        assert!(third == pattern(200_000));
+        drop(other);
+        file.recycle(second);
+        drop(room);
+        file.recycle(third);
+        assert_eq!(kept(), 0, "nothing is kept once no body is inspected");
     }
 
     #[test]

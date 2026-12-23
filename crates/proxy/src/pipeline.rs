@@ -432,8 +432,9 @@ pub(crate) async fn handle(
     let remote = effective_client_ip(&peer, &req.lines, &route.proxy_config);
 
     if is_verify_post(&req.method, &req.forward_path) {
-        let body = match body.into_memory().await {
-            Ok((body, ..)) => body,
+        // The room is held until the answer is made.
+        let (body, _file, _room) = match body.into_memory().await {
+            Ok(loaded) => loaded,
             Err(why) => return answer(no_room(route, &why)),
         };
         return answer(gate::verify_post(shared, route, &req, body, &peer, &remote).await);
@@ -473,10 +474,11 @@ pub(crate) async fn handle(
     // shortcut: a rewritten body is sent from memory and no longer counted; write it back to a
     // file when apps with such rules get large uploads.
     let file = file.filter(|_| !rewrites_body(&field_rules));
-    if file.is_some() {
-        det.body = Vec::new();
-    }
+    let loaded = file.as_ref().map(|_| std::mem::take(&mut det.body));
     drop(room);
+    if let (Some(file), Some(buffer)) = (&file, loaded) {
+        file.recycle(buffer);
+    }
     let verdict = &det.verdict;
     let mut dec = gate::decide(&c, &det, bad_path, &notes);
     if dec.verdict.action == "block" && c.mode == "block" {
