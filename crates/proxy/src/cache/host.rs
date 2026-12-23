@@ -306,10 +306,8 @@ mod tests {
 
     #[test]
     fn a_directory_must_be_a_real_directory_of_the_user_and_is_made_private() {
-        let base = std::env::temp_dir().join(format!("wafio-cache-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let base = base.canonicalize().unwrap();
+        let scratch = crate::cache::format::tests::Scratch::new();
+        let base = scratch.0.clone();
         let uid = nix::unistd::geteuid().as_raw();
         let dir = base.join("cache");
         std::fs::create_dir(&dir).unwrap();
@@ -341,6 +339,5 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot stat")
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

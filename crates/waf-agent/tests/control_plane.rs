@@ -154,9 +154,8 @@ fn malware_snapshot() -> Vec<u8> {
 }
 
 /// A scratch directory with a state directory and the file every data flag of the agent names.
-fn scratch(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafio-cp-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn scratch(tag: &str) -> common::Scratch {
+    let dir = common::Scratch::new(&format!("wafio-cp-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("state")).unwrap();
     std::fs::write(dir.join("data.txt"), "x\n").unwrap();
     dir
@@ -684,7 +683,6 @@ async fn agent_talks_to_the_control_plane() {
         !Path::new(&format!("/proc/{second}")).exists(),
         "successor did not stop: {log}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tests that hold the cache write back need the feature `test-cache-delay`; the one above runs
@@ -734,7 +732,6 @@ mod held_writes {
     /// An agent that holds each cache write back for [`HOLD_MS`], with a stream to the fake control
     /// plane that has said Hello.
     struct Held {
-        dir: PathBuf,
         notify: UnixDatagram,
         child: Child,
         _stop: KillOnDrop,
@@ -744,6 +741,8 @@ mod held_writes {
         hello_generation: i64,
         listen: u16,
         up: u16,
+        /// Last, so the fields above, which stop the agent, drop first.
+        dir: common::Scratch,
     }
 
     /// `cached`: the generation of a cache the agent finds at start.
@@ -836,7 +835,6 @@ mod held_writes {
         let cache = std::fs::read_to_string(h.dir.join("state/last-bundle.json"))
             .expect("the write was finished before the agent ended");
         assert!(cache.contains("\"generation\":4"), "{cache}");
-        let _ = std::fs::remove_dir_all(&h.dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -872,7 +870,6 @@ mod held_writes {
             .await
             .unwrap();
         assert!(status.success(), "predecessor: {status:?}");
-        let _ = std::fs::remove_dir_all(&h.dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -897,6 +894,5 @@ mod held_writes {
             names.iter().all(|n| !n.starts_with(".last-bundle-")),
             "no half-written file stays: {names:?}"
         );
-        let _ = std::fs::remove_dir_all(&h.dir);
     }
 }

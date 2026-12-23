@@ -4,8 +4,9 @@
 
 mod common;
 
+use std::ops::Deref;
 use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,6 +54,38 @@ fn wait_ready(sock: &UnixDatagram) -> u32 {
 /// written holds the file open, and starting the copy then fails with "text file busy", so the
 /// tests of this file run one at a time.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The folder of a test, with the copy of the demo in it. When it is dropped, also when the test
+/// panics, the processes that run from it are killed and the folder goes: the copy is about 100 MB.
+struct RunDir(PathBuf);
+
+impl RunDir {
+    fn new(name: &str) -> RunDir {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        RunDir(dir)
+    }
+}
+
+impl Deref for RunDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        // By arguments, so the successor goes too when the test failed before its pid was known.
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(&self.0)
+            .status();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
@@ -123,9 +156,7 @@ async fn sigusr2_reload_under_load() {
     let _one = ONE_AT_A_TIME.lock().await;
     // Under the system temp directory, not the cargo one: the Unix sockets in it must fit sun_path (108 bytes),
     // and a checkout several folders deep does not leave room.
-    let dir = std::env::temp_dir().join(format!("wafio-reload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = RunDir::new("wafio-reload");
     // Run from a copy so the "package upgrade" below can replace the file under it.
     let exe = dir.join("reload-demo");
     std::fs::copy(demo_exe(), &exe).unwrap();
@@ -145,7 +176,7 @@ async fn sigusr2_reload_under_load() {
             &up.addr.to_string(),
             "--run-dir",
         ])
-        .arg(&dir)
+        .arg(&dir.0)
         .args(["--apply-delay-ms", "300"])
         .env("NOTIFY_SOCKET", dir.join("notify.sock"))
         .spawn()
@@ -288,9 +319,7 @@ async fn ws_echoes(c: &WsConnection) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigusr2_reload_closes_open_websocket_sessions() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let dir = std::env::temp_dir().join(format!("wafio-reload-ws-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = RunDir::new("wafio-reload-ws");
     let exe = dir.join("reload-demo");
     std::fs::copy(demo_exe(), &exe).unwrap();
     let notify = UnixDatagram::bind(dir.join("notify.sock")).unwrap();
@@ -305,7 +334,7 @@ async fn sigusr2_reload_closes_open_websocket_sessions() {
     let mut first = std::process::Command::new(&exe)
         .args(["--listen", &listen, "--upstream", &upstream.to_string()])
         .arg("--run-dir")
-        .arg(&dir)
+        .arg(&dir.0)
         .arg("--maintenance-file")
         .arg(&maintenance)
         .env("NOTIFY_SOCKET", dir.join("notify.sock"))

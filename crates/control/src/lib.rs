@@ -12,6 +12,8 @@ mod grpc_stream;
 mod json_members;
 mod malware_database;
 pub mod proxy_env;
+#[cfg(test)]
+mod test_dir;
 mod timestamp;
 mod waf_telemetry;
 
