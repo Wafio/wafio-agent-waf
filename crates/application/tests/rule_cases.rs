@@ -70,9 +70,12 @@ fn request(case: &Value) -> IncomingRequest {
         headers.insert(name, values);
     }
     for (name, values) in lists(member(case, "cookies")) {
-        // Each value on a line of its own.
-        let lines = values.iter().map(|v| [&name[..], b"=", v].concat());
-        headers.entry(b"Cookie".to_vec()).or_default().extend(lines);
+        // The values of one name are pairs of one line, as a browser sends them.
+        let pairs: Vec<Vec<u8>> = (values.iter().map(|v| [&name[..], b"=", v].concat())).collect();
+        headers
+            .entry(b"Cookie".to_vec())
+            .or_default()
+            .push(pairs.join(&b"; "[..]));
     }
     let query = text(member(case, "query"));
     let mut uri = b"/p".to_vec();
