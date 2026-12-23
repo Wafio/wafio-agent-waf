@@ -489,6 +489,52 @@ async fn a_very_long_body_takes_its_room_after_one_mib() {
     panic!("the long body took no room");
 }
 
+/// While a body is in a file, the buffer one upload was inspected in serves the next. Each is
+/// inspected as itself: its own verdict, and its own start in the event.
+#[tokio::test]
+async fn an_upload_in_a_used_buffer_is_inspected_as_itself() {
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    fn counted(_: &File) -> io::Result<(u64, u64)> {
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        Ok((50 << 30, 100 << 30))
+    }
+    let dir = Dir::new("reuse");
+    let mut spool = files_in(&dir);
+    spool.free_space = counted;
+    let up = http_upstream().await;
+    let (h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
+        Some(spool),
+    );
+    // An upload that stays half way, so its file stays open and the buffers are kept.
+    let mut held = Client::connect(addr).await.unwrap();
+    let half = post("/held", "text/plain", &letters(LONG));
+    held.0.get_mut().write_all(&half[..LONG / 2]).await.unwrap();
+    for _ in 0..500 {
+        if WRITES.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        WRITES.load(Ordering::Relaxed) > 0,
+        "the held body is in a file"
+    );
+    let pad = String::from_utf8(letters(LONG)).unwrap();
+    // All of one length, so each fits the buffer of the one before.
+    let clean = "x".repeat(MARKER.len());
+    for (name, last, want) in [("b", MARKER, 403), ("c", &clean, 200), ("d", MARKER, 403)] {
+        let body = format!("{name}={pad}&q={last}");
+        let raw = post("/u", "application/x-www-form-urlencoded", body.as_bytes());
+        assert_eq!(one(addr, &raw).await.status, want, "{name}");
+        if want == 403 {
+            settle().await;
+            let preview = h.events().pop().unwrap().body_preview;
+            assert!(preview.starts_with(format!("{name}=").as_bytes()), "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_app_can_keep_its_bodies_off_the_disk() {
     static OFF: AtomicUsize = AtomicUsize::new(0);
@@ -519,7 +565,7 @@ async fn an_app_can_keep_its_bodies_off_the_disk() {
 #[tokio::test]
 async fn the_pages_of_a_very_long_body_are_given_back() {
     static RAN: AtomicUsize = AtomicUsize::new(0);
-    let _ = wafio_proxy::AFTER_LONG_BODY.set(|| {
+    let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(|| {
         RAN.fetch_add(1, Ordering::Relaxed);
     });
     let up = http_upstream().await;

@@ -231,7 +231,7 @@ impl RouteApp {
         // The allocator gives a block this long pages of its own. Freed by another thread than the one
         // that made it, they stay counted in the process until that thread is told to collect.
         if size > OWN_PAGES_BYTES
-            && let Some(release) = crate::AFTER_LONG_BODY.get()
+            && let Some(release) = wafio_engine_rules::rule_memory::AFTER_BODY.get()
         {
             release();
         }

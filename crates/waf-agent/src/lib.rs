@@ -94,7 +94,6 @@ fn release_freed_memory() {
 /// Startup up to exporting the engine environment, single-threaded; then the Tokio runtime.
 fn start(mut f: flags::AgentArgs) -> Result<(), String> {
     stderr_log::init();
-    let _ = wafio_proxy::AFTER_LONG_BODY.set(release_freed_memory);
     let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(release_freed_memory);
     // Keeps the keys of the served certificates out of core dumps and away from ptrace.
     #[cfg(target_os = "linux")]
