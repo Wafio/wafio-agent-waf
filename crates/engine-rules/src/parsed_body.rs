@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::custom_rules_v2::{FormValue, ParsedBody};
 use crate::field_names::unescape_form_leniently;
+use crate::rule_memory::{RULE_MEMORY, Room, memory_of};
 use wafio_domain::json_text::{self, Value};
 use wafio_domain::text_helpers::eq_ignore_case;
 
@@ -61,6 +62,10 @@ struct Source {
     converted: OnceLock<Box<dyn Any + Send + Sync>>,
     /// A script was not given the document, though it asked for it.
     withheld: AtomicBool,
+    /// The share of the memory for long JSON bodies, held while the body is.
+    room: OnceLock<Room>,
+    /// There was no room, so only the start of the body was read.
+    no_room: AtomicBool,
 }
 
 /// The field, body scope and reading of names that a joined text is of.
@@ -84,7 +89,26 @@ impl RuleBody {
     pub fn get(&self) -> &ParsedBody {
         self.0.parsed.get_or_init(|| {
             let started = Instant::now();
-            let mut p = read_body(&self.0.content_type, &self.0.raw, self.0.over);
+            let room = self.0.json && self.is_large();
+            let room = room.then(|| RULE_MEMORY.take(memory_of(&self.0.raw)));
+            let mut p = match room {
+                // Read as a body over the limit: its start, when that holds the whole document.
+                Some(None) => {
+                    let first = &self.0.raw[..BODY_PARSE_LIMIT_BYTES];
+                    let mut p = read_body(&self.0.content_type, first, true);
+                    if p.unread {
+                        self.0.no_room.store(true, Ordering::Relaxed);
+                        p.mark_partial();
+                    }
+                    p
+                }
+                room => {
+                    if let Some(Some(room)) = room {
+                        let _ = self.0.room.set(room);
+                    }
+                    read_body(&self.0.content_type, &self.0.raw, self.0.over)
+                }
+            };
             if self.0.partial {
                 p.mark_partial();
             }
@@ -127,9 +151,9 @@ impl RuleBody {
         self.0.withheld.store(true, Ordering::Relaxed);
     }
 
-    /// Whether a script was refused the document.
+    /// Whether a script was refused the document, or the rules the whole of it for lack of memory.
     pub fn refused(&self) -> bool {
-        self.0.withheld.load(Ordering::Relaxed)
+        self.0.withheld.load(Ordering::Relaxed) || self.0.no_room.load(Ordering::Relaxed)
     }
 
     /// The length of the body as it is read.
@@ -192,7 +216,8 @@ impl RuleBody {
                 None => {
                     let text = make();
                     let held = self.0.text_bytes.load(Ordering::Relaxed);
-                    if held + text.len() > KEPT_TEXT_BYTES {
+                    let room = KEPT_TEXT_BYTES.min((2 * self.0.raw.len()).max(1 << 20));
+                    if held + text.len() > room {
                         return Cow::Owned(text);
                     }
                     let key = (field.to_owned(), scope.to_owned(), members);

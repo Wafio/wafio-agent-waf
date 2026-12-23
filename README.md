@@ -347,6 +347,11 @@ up to 64 KiB (the first 64 KiB of a longer one). The `body` field stays the firs
 rules read only a document that ends within the first 64 KiB and has nothing but blank space after it there. A byte order
 mark before a JSON document is skipped.
 
+The JSON bodies over 64 KiB that are read share 192 MiB of memory for the whole agent, counted as six times the length of
+a body and 64 bytes for each of its values and names. A request that finds no room waits up to 200 ms. Then its rules
+read the body as one over the limit, so only a document that ends within the first 64 KiB, the decision carries
+`rule_body_unread`, and `on_uninspected: block` blocks it. A body that is alone is always read.
+
 When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
 the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
 `on_uninspected: block`. A GUI `allow` rule does not apply when one of its own conditions asked for such a body. A rule

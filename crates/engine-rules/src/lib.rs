@@ -19,6 +19,7 @@ pub mod login_protection;
 pub mod parsed_body;
 pub mod path_rules;
 pub mod pattern_compile;
+pub mod rule_memory;
 pub mod rule_operators;
 pub mod rule_regex;
 pub mod rule_values;
