@@ -7,6 +7,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
 
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -82,6 +83,49 @@ async fn discarding_upstream() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Starts `count` uploads of `whole` declared bytes and sends `sent` of each. The connections, and
+/// what the heap holds for them once the proxy has taken it all in.
+async fn arriving(
+    addr: SocketAddr,
+    count: usize,
+    whole: usize,
+    sent: usize,
+) -> (Vec<Client>, usize) {
+    let piece = vec![b'a'; PIECE];
+    let head = format!(
+        "POST /u HTTP/1.1\r\nHost: app.test\r\nContent-Type: text/plain\r\nContent-Length: {whole}\r\n\r\n"
+    );
+    let before = LIVE.load(SeqCst);
+    let mut open = Vec::new();
+    for _ in 0..count {
+        let mut c = Client::connect(addr).await.unwrap();
+        c.0.get_mut().write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..sent / PIECE {
+            c.0.get_mut().write_all(&piece).await.unwrap();
+        }
+        open.push(c);
+    }
+    let mut held = LIVE.load(SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = LIVE.load(SeqCst);
+        if now == held {
+            break;
+        }
+        held = now;
+    }
+    (open, held.saturating_sub(before))
+}
+
+/// Sends what `c` still owes of its `whole` bytes; the status.
+async fn finish(c: &mut Client, whole: usize, sent: usize) -> u16 {
+    let piece = vec![b'a'; PIECE];
+    for _ in 0..(whole - sent) / PIECE {
+        c.0.get_mut().write_all(&piece).await.unwrap();
+    }
+    read_reply(&mut c.0).await.unwrap().status
 }
 
 /// Uploads `open`, `pieces` times `piece` and `close`; the status and what the heap grew by at its
@@ -166,4 +210,21 @@ async fn an_upload_is_in_memory_once() {
         let (status, _) = upload(addr, "text/plain", ["", ""], &piece, 4, chunked).await;
         assert_eq!(status, 200, "chunked={chunked}");
     }
+    REFUSED_FROM.store(usize::MAX, SeqCst);
+
+    // Twelve bodies of 64 MiB, 5 MiB of each here: claimed whole they would take 768 MiB. The
+    // claims of all of them stay under 256 MiB, the other bodies take what arrived, and every one
+    // goes through.
+    let (whole, sent) = (64 * MIB, 5 * MIB);
+    let (mut open, held) = arriving(addr, 12, whole, sent).await;
+    eprintln!("12 arriving bodies: {} MiB", held >> 20);
+    assert!(held < 256 * MIB + 12 * 9 * MIB, "{held} bytes held");
+    for i in [0, 11] {
+        assert_eq!(finish(&mut open[i], whole, sent).await, 200, "body {i}");
+    }
+    drop(open);
+    // What the cut uploads had claimed is free again: four bodies are claimed whole.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_open, held) = arriving(addr, 4, whole, sent).await;
+    assert!(held >= 4 * whole, "{held} bytes held after the cut uploads");
 }

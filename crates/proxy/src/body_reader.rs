@@ -7,7 +7,7 @@
 //! ([`Stop::TooLong`]); [`BodyState::timeout_is_408`] and [`BodyState::too_big`] tell the caller
 //! which one of the others it was.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,50 @@ const FIRST_RESERVE: usize = 64 << 10;
 /// A shorter chunk is read through the buffer, with what follows it.
 const SMALL_CHUNK: usize = 8 << 10;
 
+/// What all bodies still arriving may together have claimed ahead of their bytes. A claim takes
+/// address space, which a memory limit of the process or strict overcommit counts in full, so
+/// past this a body's memory grows as the body arrives.
+const CLAIM_CAP: usize = 256 << 20;
+
+/// The part of [`CLAIM_CAP`] in use.
+static CLAIMED: AtomicUsize = AtomicUsize::new(0);
+
+/// What one body has claimed and not yet filled.
+#[derive(Default)]
+struct Claim(usize);
+
+impl Claim {
+    /// Makes room for the `rest` of a body in `data`, where the cap and the memory allow it.
+    fn take(&mut self, data: &mut Vec<u8>, rest: usize) -> bool {
+        let within_cap = |held: usize| (rest <= CLAIM_CAP - held).then(|| held + rest);
+        if CLAIMED
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, within_cap)
+            .is_err()
+        {
+            return false;
+        }
+        self.0 += rest;
+        if data.try_reserve_exact(rest).is_ok() {
+            return true;
+        }
+        self.filled(rest);
+        false
+    }
+
+    /// `n` more bytes arrived: they are no longer claimed ahead.
+    fn filled(&mut self, n: usize) {
+        let n = n.min(self.0);
+        self.0 -= n;
+        CLAIMED.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.filled(self.0);
+    }
+}
+
 struct Rd<'a, R> {
     io: &'a mut R,
     buffer: &'a mut BytesMut,
@@ -128,7 +172,7 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
     /// Appends the next `n` bytes of the body to `data`: those buffered, then from the stream.
     /// `whole`: the declared length of the body; `data` is then sized once, when a sixteenth of it
     /// has arrived, so that a head alone claims no memory and no large body is moved. Where that
-    /// claim fails, `data` grows with what arrives.
+    /// claim fails or would pass [`CLAIM_CAP`], `data` grows with what arrives.
     async fn append(
         &mut self,
         data: &mut Vec<u8>,
@@ -141,10 +185,11 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
         data.try_reserve(have).map_err(no_memory)?;
         data.extend_from_slice(&self.buffer[..have]);
         self.buffer.advance(have);
+        let mut claim = Claim::default();
         while data.len() < end {
             if data.len() == data.capacity() {
                 let claimed = whole.is_some_and(|whole| {
-                    data.len() >= whole / 16 && data.try_reserve_exact(whole - data.len()).is_ok()
+                    data.len() >= whole / 16 && claim.take(data, whole - data.len())
                 });
                 if !claimed {
                     let more = (end - data.len()).min(FIRST_RESERVE);
@@ -154,7 +199,7 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
             let left = end - data.len();
             let mut window = (&mut *data).limit(left);
             match self.io.read_buf(&mut window).await {
-                Ok(n) if n > 0 => {}
+                Ok(n) if n > 0 => claim.filled(n),
                 _ => return Err(Stop::Failed),
             }
         }

@@ -300,6 +300,9 @@ so the client gets the answer and not a reset. After a policy refusal this lasts
 (30 s without one), otherwise at most 30 s, and it ends after 5 s without data. A 403 for a declared length then keeps the
 connection; any other refusal closes it. A body the agent has no memory to hold gets 503.
 
+For a declared length the agent claims the whole room once a sixteenth of the body has arrived. Such claims of all arriving
+bodies together stay under 256 MiB; past that a body takes memory as it arrives, and none is refused for it.
+
 A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
 Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.
 
