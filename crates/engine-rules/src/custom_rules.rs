@@ -405,21 +405,31 @@ fn reads_json(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
         && ctx.parsed.as_ref().is_some_and(RuleBody::is_json)
 }
 
-/// Whether the conditions hold, and whether finding out read the body's JSON. The conditions that
-/// read it are asked last, so that a rule its other conditions settle leaves the body alone.
+/// Whether the conditions hold, and whether finding out read the body's JSON. They are asked in
+/// the order they are written, so that each regex is paid for at its turn. Before the first one
+/// that reads the body, a later condition that costs nothing may settle the rule and spare it.
 pub(crate) fn conditions_hold(
     conditions: &[RuleCondition],
     or: bool,
     ctx: &RequestRuleContext,
     holds: impl Fn(&RuleCondition) -> bool,
 ) -> (bool, bool) {
+    let free = |c: &RuleCondition| {
+        !reads_json(c, ctx) && !is_regex_condition_operator(&c.operator) && !c.each_value
+    };
     let mut read = false;
-    for of_json in [false, true] {
-        for c in conditions.iter().filter(|c| reads_json(c, ctx) == of_json) {
-            read |= of_json;
-            if holds(c) == or {
-                return (or, read);
+    for (i, c) in conditions.iter().enumerate() {
+        if !read && reads_json(c, ctx) {
+            if conditions[i + 1..]
+                .iter()
+                .any(|c| free(c) && holds(c) == or)
+            {
+                return (or, false);
             }
+            read = true;
+        }
+        if holds(c) == or {
+            return (or, read);
         }
     }
     (!or, read)

@@ -592,3 +592,19 @@ fn transforms_of_a_long_body_have_a_budget() {
         ("log", "rule_value_limit")
     );
 }
+
+#[test]
+fn a_rule_settled_by_its_json_condition_pays_for_no_regex_after_it() {
+    let query = format!("a={}", "ab".repeat(4_000));
+    let req = request(&query, &[("X-A", "x")], r#"{"q":"1"}"#);
+    let absent = condition("json:/z", "exists", "");
+    let dear = condition("query:a", "matches", "(?i).{0,30}(or|and)");
+    let v = decide(
+        vec![
+            rule("first", "block", &[absent, dear]),
+            rule("r", "block", &[condition("header:x-a", "matches", "^x$")]),
+        ],
+        &req,
+    );
+    assert_eq!(v.message, b"custom_gui_rule:r", "{}", v.coverage);
+}
