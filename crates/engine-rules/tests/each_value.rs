@@ -101,8 +101,14 @@ fn a_condition_that_says_what_is_missing_reads_no_single_value() {
 #[test]
 fn the_flag_is_read_from_a_rule_and_is_off_without_it() {
     for (condition, each_value) in [
-        (r#"{"field":"json","each_value":true,"body_scope":"key"}"#, true),
-        (r#"{"field":"json","each_value":false,"body_scope":"key"}"#, false),
+        (
+            r#"{"field":"json","each_value":true,"body_scope":"key"}"#,
+            true,
+        ),
+        (
+            r#"{"field":"json","each_value":false,"body_scope":"key"}"#,
+            false,
+        ),
         (r#"{"field":"json","body_scope":"key"}"#, false),
     ] {
         let raw = format!(r#"{{"conditions":[{condition}]}}"#);

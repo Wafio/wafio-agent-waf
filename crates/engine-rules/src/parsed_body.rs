@@ -779,10 +779,16 @@ mod tests {
         ] {
             let ctx = context(b"application/json", body.as_bytes());
             assert_eq!(field(&ctx, "json", ""), both, "{body}");
-            assert!(gui_rule_matches(&rule("contains", "attack"), &ctx), "{body}");
+            assert!(
+                gui_rule_matches(&rule("contains", "attack"), &ctx),
+                "{body}"
+            );
             assert!(gui_rule_matches(&rule("equals", both), &ctx), "{body}");
             assert!(gui_rule_matches(&rule("equals", later), &ctx), "{body}");
-            assert!(!evaluate_condition(&rule("equals", later).conditions[0], &ctx));
+            assert!(!evaluate_condition(
+                &rule("equals", later).conditions[0],
+                &ctx
+            ));
         }
     }
 
