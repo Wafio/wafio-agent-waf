@@ -10,10 +10,15 @@ pub const RULE_MEMORY_BYTES: usize = 192 << 20;
 /// The room for long bodies.
 pub static RULE_MEMORY: RuleMemory = RuleMemory::new(RULE_MEMORY_BYTES, Duration::from_millis(200));
 
-/// Run when a share is given back, after what it covered was freed. The agent sets it to hand those
-/// pages back to the system: an allocator keeps them for a while, and under load that is several
-/// times what is in use.
+/// Run when a share of [`RELEASE_FROM`] or more is given back, after what it covered was freed. The
+/// agent sets it to hand those pages back to the system: an allocator keeps them for a while, and
+/// under load that is several times what is in use.
 pub static AFTER_BODY: OnceLock<fn()> = OnceLock::new();
+
+/// The smallest share whose pages are handed back. The next body pays a page fault for each page that
+/// was, so the CPU this costs grows with what is handed back: the longest bodies pay, which hold the
+/// most memory for it.
+const RELEASE_FROM: usize = 8 << 20;
 
 #[derive(Debug)]
 pub struct RuleMemory {
@@ -67,7 +72,9 @@ impl RuleMemory {
 impl Drop for Room {
     fn drop(&mut self) {
         // Before the share is free, so that the next request starts after the pages are gone.
-        if let Some(release) = AFTER_BODY.get() {
+        if self.1 >= RELEASE_FROM
+            && let Some(release) = AFTER_BODY.get()
+        {
             release();
         }
         *self.0.held.lock().unwrap_or_else(PoisonError::into_inner) -= self.1;
@@ -102,7 +109,7 @@ pub(crate) fn memory_of(body: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
     #[test]
     fn room_is_shared_and_given_back() {
@@ -133,15 +140,15 @@ mod tests {
     }
 
     #[test]
-    fn a_share_given_back_runs_the_release() {
-        static RAN: AtomicUsize = AtomicUsize::new(0);
-        let _ = AFTER_BODY.set(|| {
-            RAN.fetch_add(1, Ordering::Relaxed);
-        });
+    fn a_long_share_given_back_runs_the_release() {
+        // Of this thread: other tests give shares back beside it.
+        thread_local!(static RAN: Cell<usize> = const { Cell::new(0) });
+        let _ = AFTER_BODY.set(|| RAN.set(RAN.get() + 1));
         let memory: &'static RuleMemory = Box::leak(Box::new(RuleMemory::new(1, Duration::ZERO)));
-        let before = RAN.load(Ordering::Relaxed);
-        drop(memory.take(1));
-        assert!(RAN.load(Ordering::Relaxed) > before);
+        drop(memory.take(RELEASE_FROM - 1));
+        assert_eq!(RAN.get(), 0);
+        drop(memory.take(RELEASE_FROM));
+        assert_eq!(RAN.get(), 1);
     }
 
     #[test]
