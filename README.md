@@ -340,6 +340,35 @@ pooled or reused. These checks narrow the risk. They do not replace the PHP upda
 With the option on or off, the agent never sends a request again after a write to PHP-FPM failed: the script may already be running,
 and a second copy could run a POST twice.
 
+## What custom rules read of a body
+
+A body is parsed when the first GUI rule, tuning rule or script rule asks for it: JSON up to 1 MiB, urlencoded and multipart
+up to 64 KiB (the first 64 KiB of a longer one). The `body` field stays the first 4 KiB. The members of a JSON object are
+read sorted by name, and a repeated name keeps every value: `json`, a `json:` pointer and `param:` join them with newlines,
+while `waf_json()` and `waf_field()` in script rules have the last one. A byte order mark before a JSON document is skipped.
+
+When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
+the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
+`on_uninspected: block`. A GUI `allow` rule does not apply when one of its own conditions asked for such a body. A rule
+asks only when its other conditions leave the outcome open. An empty or blank body is not marked, nor is a form or
+multipart body over its limit, nor a withheld body that content scanning answers for.
+
+When data follows a JSON document, as in newline-delimited JSON, the decision is marked. A rule that blocks, challenges or
+logs, and a script rule, holds when it holds with the first document read or with nothing of the body read, since some
+frameworks ignore what follows. A tuning rule reads such a body as empty. `application/connect+json`,
+`application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
+they are read up to 64 KiB, as one document, and never marked.
+
+A target can hold more than one value: a repeated JSON name, names that differ only in case, a `*` pointer or bare `json`.
+When a JSON body repeats a name, a GUI rule that blocks, challenges or logs holds a condition that holds for the joined
+text or for the text with only the last value of each name, and a condition of an `allow` or tuning rule must hold for both
+texts. This does not apply to script rules.
+
+Regex conditions have two budgets for one request, counted as compiled instructions times bytes read. Text of a JSON body
+has its own, 32 Mi: a pattern of 32 instructions reads 1 MiB of it. Past it a condition on that text does not hold and the
+decision carries `regex_budget`, which only logs. All other text has 512 Ki: past it the decision carries `regex_budget`,
+a GUI `allow` rule does not apply, and `on_uninspected: block` may block.
+
 ## Script rules
 
 The agent runs the script rules of a bundle with the uddin interpreter (crate `uddin-waf`), in its own process. There is no
@@ -352,9 +381,10 @@ under the sandbox limits of the profile and the script deadline (5 ms) and all u
 first `block` or `log` ends the run, so does an `allow` unless a rule before it did not finish. A rule that fails with a
 runtime error, hits a limit, passes the deadline, panics or finds the budget spent did not finish: the verdict is LOG at
 worst, the coverage says `script_error` (a runtime error) or `script_timeout` (anything else), and a gap the request itself
-causes (an error, a limit, a panic) may be raised to a block by `on_uninspected: block`, while a gap that load causes (the
-deadline, the budget) never is. Nothing a script does changes the request: the variables are copies and the `waf_*`
-builtins only read.
+causes (an error, a limit or a panic) may be raised to a block by `on_uninspected: block`, while a gap that load causes
+(the deadline, the budget) never is. A script that read the JSON of a body over 64 KiB is only logged when it does not
+finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script. Nothing a
+script does changes the request: the variables are copies and the `waf_*` builtins only read.
 
 ## Without an engine
 

@@ -379,13 +379,55 @@ pub fn parse(data: &[u8]) -> Result<Value, JsonSyntaxError> {
     if !is_valid_json(data) {
         return Err(JsonSyntaxError);
     }
-    let mut p = TreeParser { s: data, i: 0 };
+    let mut p = TreeParser {
+        s: data,
+        i: 0,
+        search: false,
+        repeats: false,
+    };
     Ok(p.value())
+}
+
+/// What [`parse_for_search`] read.
+#[derive(Debug, PartialEq)]
+pub struct Searched {
+    pub value: Value,
+    /// Something other than white space follows the document.
+    pub trailing: bool,
+    /// Some object has a name more than once.
+    pub repeats: bool,
+}
+
+/// Like [`parse`], for a tree that is searched and not decoded into a struct: members are sorted by key,
+/// every value of a repeated key is kept in document order, and nothing holds spare capacity. Only the
+/// first document is read.
+pub fn parse_for_search(data: &[u8]) -> Result<Searched, JsonSyntaxError> {
+    let mut v = Validator { s: data, i: 0 };
+    if !v.value() {
+        return Err(JsonSyntaxError);
+    }
+    let end = v.i;
+    v.ws();
+    let mut p = TreeParser {
+        s: &data[..end],
+        i: 0,
+        search: true,
+        repeats: false,
+    };
+    let value = p.value();
+    Ok(Searched {
+        value,
+        trailing: v.i != data.len(),
+        repeats: p.repeats,
+    })
 }
 
 struct TreeParser<'a> {
     s: &'a [u8],
     i: usize,
+    search: bool,
+    /// An object of a search tree has a name more than once.
+    repeats: bool,
 }
 
 impl TreeParser<'_> {
@@ -402,7 +444,11 @@ impl TreeParser<'_> {
             self.i += if self.s[self.i] == b'\\' { 2 } else { 1 };
         }
         self.i += 1;
-        unquote_json_string(&self.s[st..self.i]).unwrap_or_default()
+        let mut out = unquote_json_string(&self.s[st..self.i]).unwrap_or_default();
+        if self.search {
+            out.shrink_to_fit();
+        }
+        out
     }
 
     // Recursion depth is bounded by `valid` (10000); callers keep documents small.
@@ -416,6 +462,14 @@ impl TreeParser<'_> {
                     self.ws();
                     if self.s[self.i] == b'}' {
                         self.i += 1;
+                        if self.search {
+                            m.shrink_to_fit();
+                            // A stable sort of a large sorted list would still allocate.
+                            if !m.is_sorted_by(|a: &(Vec<u8>, Value), b| a.0 <= b.0) {
+                                m.sort_by(|a, b| a.0.cmp(&b.0));
+                            }
+                            self.repeats |= m.windows(2).any(|w| w[0].0 == w[1].0);
+                        }
                         return Value::Object(m);
                     }
                     if self.s[self.i] == b',' {
@@ -436,6 +490,9 @@ impl TreeParser<'_> {
                     self.ws();
                     if self.s[self.i] == b']' {
                         self.i += 1;
+                        if self.search {
+                            a.shrink_to_fit();
+                        }
                         return Value::Array(a);
                     }
                     if self.s[self.i] == b',' {
@@ -574,6 +631,39 @@ mod tests {
         assert!(!is_valid_json(deep.as_bytes()));
         let ok = "[".repeat(10000) + &"]".repeat(10000);
         assert!(is_valid_json(ok.as_bytes()));
+    }
+
+    #[test]
+    fn a_search_tree_is_sorted_and_keeps_repeated_keys() {
+        let s = parse_for_search(br#"{"b":1,"a":2,"b":3}"#).unwrap();
+        assert!(!s.trailing && s.repeats);
+        let n = |k: &str, v: &str| (k.as_bytes().to_vec(), Value::Number(v.into()));
+        assert_eq!(
+            s.value,
+            Value::Object(vec![n("a", "2"), n("b", "1"), n("b", "3")])
+        );
+        assert!(
+            !parse_for_search(br#"[{"a":1},{"a":{"A":2}}]"#)
+                .unwrap()
+                .repeats
+        );
+        assert!(
+            parse_for_search(br#"[{"x":{"a":1,"\u0061":2}}]"#)
+                .unwrap()
+                .repeats
+        );
+        // The first document, with a mark for what follows it.
+        let one = |trailing| {
+            let value = Value::Number(b"1".to_vec());
+            Ok(Searched {
+                value,
+                trailing,
+                repeats: false,
+            })
+        };
+        assert_eq!(parse_for_search(b"1-2"), one(true));
+        assert_eq!(parse_for_search(b" 1 \n"), one(false));
+        assert_eq!(parse_for_search(b"[1,]"), Err(JsonSyntaxError));
     }
 
     #[test]

@@ -1,19 +1,18 @@
 //! GUI rule types, decoding and evaluation, the script-rule result types. Script evaluation
 //! itself is the agent's (`script_rules.rs` of `wafio-waf-agent`).
 
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::custom_rules_v2::{DynamicJson, FormValue, MultipartPart, ParsedBody};
-use crate::field_names::{FormField, follow_json_path, split_form_name};
-use crate::ip_network;
+use crate::custom_rules_v2::{FormValue, ParsedBody};
 use crate::json_decode::{self, DecodeTrace, JsonDecodeError, Value};
-use crate::parsed_body::{
-    join_values_in_key_order, json_node_values, json_pointer_value, read_form_pairs,
-    resolve_pointer_nodes, scalar_text,
+use crate::parsed_body::{Members, RuleBody, read_form_pairs};
+use crate::rule_operators::{Operand, Prepared};
+use crate::rule_regex::{
+    RegexBudget, RuleRegexEntry, cached_rule_regex, is_regex_condition_operator,
 };
-use crate::rule_regex::{RegexBudget, cached_rule_regex, is_regex_condition_operator};
+use crate::rule_values::{BodyBudgets, read_text};
 use wafio_bytetext::strings;
-use wafio_domain::text_helpers::eq_ignore_case;
 
 /// One condition of a GUI rule.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +24,7 @@ pub struct RuleCondition {
     pub case_sensitive: bool,
     pub transforms: Vec<String>,
     pub body_scope: String,
+    pub prepared: Prepared,
 }
 
 /// A visual condition rule evaluated pre-semantic.
@@ -167,16 +167,79 @@ pub struct RequestRuleContext {
     pub body: Vec<u8>,
     pub host: Vec<u8>,
     pub cookies: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Values a name has beyond the one in `headers` and `cookies`. Only rules that restrict read them.
+    pub other_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub other_cookies: Vec<(Vec<u8>, Vec<u8>)>,
     pub uri: Vec<u8>,
     pub path_extension: Vec<u8>,
     pub body_size: i64,
     pub body_truncated: bool,
-    pub parsed: Option<ParsedBody>,
-    /// Shared by both path readings (copies share the pointer). None = unlimited.
-    pub regex_budget: Option<std::sync::Arc<std::sync::Mutex<RegexBudget>>>,
+    /// The request body, parsed by the first condition or script that reads it.
+    pub parsed: Option<RuleBody>,
+    /// Regex work over text that is not from a JSON body. Shared by both path readings (copies share
+    /// the pointer). None = unlimited.
+    pub regex_budget: Option<Arc<Mutex<RegexBudget>>>,
+    /// None = unlimited.
+    pub body_budgets: Option<Arc<BodyBudgets>>,
+    /// `query` as pairs, split by the first condition that reads one.
+    pub query_pairs: Arc<OnceLock<Vec<FormValue>>>,
     pub score: f64,
     pub action: String,
     pub detected: Vec<String>,
+}
+
+impl RequestRuleContext {
+    /// The parsed body, parsed now if no rule has read it yet.
+    pub fn parsed_body(&self) -> Option<&ParsedBody> {
+        self.parsed.as_ref().map(RuleBody::get)
+    }
+
+    /// The parsed body for a reader of its JSON. None, and nothing parsed, when its type is not JSON.
+    pub fn json_body(&self) -> Option<&ParsedBody> {
+        self.parsed.as_ref().and_then(RuleBody::json)
+    }
+
+    pub(crate) fn all_json_scalars(&self, members: Members) -> &[u8] {
+        self.parsed.as_ref().map_or(&[], |b| b.all_scalars(members))
+    }
+
+    pub(crate) fn body_repeats_a_name(&self) -> bool {
+        (self.parsed.as_ref()).is_some_and(|b| b.is_parsed() && b.get().repeats)
+    }
+
+    /// Whether a rule or script found data after the body's JSON document.
+    pub fn has_trailing_data(&self) -> bool {
+        self.parsed
+            .as_ref()
+            .is_some_and(RuleBody::has_trailing_data)
+    }
+
+    /// The request as it reads when nothing of its body does.
+    pub fn without_body(&self) -> RequestRuleContext {
+        RequestRuleContext {
+            parsed: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn query_pairs(&self) -> &[FormValue] {
+        self.query_pairs
+            .get_or_init(|| read_form_pairs(&self.query))
+    }
+
+    fn pays_for_regex(&self, pays: Pays, instructions: usize, n: usize) -> bool {
+        match pays {
+            Pays::Request => self.regex_budget.as_ref().is_none_or(|b| {
+                let mut b = b.lock().unwrap_or_else(|p| p.into_inner());
+                b.charge(instructions, n)
+            }),
+            Pays::Json => {
+                (self.body_budgets.as_ref()).is_none_or(|b| b.regex().charge(instructions, n))
+            }
+            Pays::LongerJson => (self.body_budgets.as_ref())
+                .is_none_or(|b| b.regex().second().charge(instructions, n)),
+        }
+    }
 }
 
 /// Stable rule order: priority asc, created_at asc, id asc (stable sort of a copy).
@@ -205,7 +268,19 @@ pub fn evaluate_gui_rules(rules: &[CustomGuiRule], ctx: &RequestRuleContext) -> 
 }
 
 pub fn gui_rule_matches(r: &CustomGuiRule, ctx: &RequestRuleContext) -> bool {
-    conditions_hold(r, |c| evaluate_condition(c, ctx))
+    gui_rule_match(r, ctx).is_some()
+}
+
+/// `Some` when the rule matches, saying whether it read the body's JSON to find out.
+pub(crate) fn gui_rule_match(r: &CustomGuiRule, ctx: &RequestRuleContext) -> Option<bool> {
+    let holds = |ctx: &RequestRuleContext| gui_conditions(r, ctx, |c| rule_condition(r, c, ctx));
+    let (mut hit, read) = holds(ctx);
+    // A body with data after its document was read as empty before: a rule that restricts holds on
+    // that reading too.
+    if !hit && read && restricts(r) && ctx.has_trailing_data() {
+        hit = holds(&ctx.without_body()).0;
+    }
+    hit.then_some(read)
 }
 
 /// Whether `r` matches for the script that runs. A condition that says what a value is not must
@@ -216,9 +291,16 @@ pub(crate) fn gui_rule_matches_script(
     asked: &RequestRuleContext,
     script: &RequestRuleContext,
 ) -> bool {
-    conditions_hold(r, |c| {
-        evaluate_condition(c, script) && (!says_not(c) || evaluate_condition(c, asked))
-    })
+    let holds = |asked: &RequestRuleContext, script: &RequestRuleContext| {
+        gui_conditions(r, script, |c| {
+            rule_condition(r, c, script) && (!says_not(c) || rule_condition(r, c, asked))
+        })
+    };
+    let (hit, read) = holds(asked, script);
+    hit || read
+        && restricts(r)
+        && script.has_trailing_data()
+        && holds(&asked.without_body(), &script.without_body()).0
 }
 
 fn says_not(c: &RuleCondition) -> bool {
@@ -229,491 +311,150 @@ fn says_not(c: &RuleCondition) -> bool {
     not != c.negate
 }
 
-fn conditions_hold(r: &CustomGuiRule, holds: impl Fn(&RuleCondition) -> bool) -> bool {
+fn restricts(r: &CustomGuiRule) -> bool {
+    let action = strings::trim_whitespace(r.action.as_bytes());
+    [&b"block"[..], b"challenge", b"log"]
+        .iter()
+        .any(|a| action.eq_ignore_ascii_case(a))
+}
+
+fn gui_conditions(
+    r: &CustomGuiRule,
+    ctx: &RequestRuleContext,
+    holds: impl Fn(&RuleCondition) -> bool,
+) -> (bool, bool) {
     if r.conditions.is_empty() {
-        return false;
+        return (false, false);
     }
     let or = strings::to_lowercase(r.logic.as_bytes()) == b"or";
-    for c in &r.conditions {
-        let m = holds(c);
-        if or && m {
-            return true;
-        }
-        if !or && !m {
-            return false;
-        }
-    }
-    !or
+    conditions_hold(&r.conditions, or, ctx, holds)
 }
 
+fn reads_json(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
+    let base = c.field.split(':').next().unwrap_or_default();
+    (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))
+        && ctx.parsed.as_ref().is_some_and(RuleBody::is_json)
+}
+
+/// Whether the conditions hold, and whether finding out read the body's JSON. The conditions that
+/// read it are asked last, so that a rule its other conditions settle leaves the body alone.
+pub(crate) fn conditions_hold(
+    conditions: &[RuleCondition],
+    or: bool,
+    ctx: &RequestRuleContext,
+    holds: impl Fn(&RuleCondition) -> bool,
+) -> (bool, bool) {
+    let mut read = false;
+    for of_json in [false, true] {
+        for c in conditions.iter().filter(|c| reads_json(c, ctx) == of_json) {
+            read |= of_json;
+            if holds(c) == or {
+                return (or, read);
+            }
+        }
+    }
+    (!or, read)
+}
+
+/// A rule that blocks, challenges or logs holds a condition when either reading of its target does:
+/// the text of every value, or the text a repeated JSON name had when only its last value was kept.
+/// An allow rule needs both.
+fn rule_condition(r: &CustomGuiRule, c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
+    if !restricts(r) {
+        return evaluate_condition(c, ctx);
+    }
+    let matcher = Matcher::new(c);
+    let (every, last) = matcher.on_joined_texts(ctx);
+    every || last == Some(true)
+}
+
+/// A condition as an exemption (an allow or a tuning rule) reads it: against the joined text of its
+/// target, and when the body repeats a JSON name, against both readings of it.
 pub fn evaluate_condition(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
-    let mut value = read_field_value(&c.field, &c.body_scope, ctx);
-    if !c.transforms.is_empty() {
-        let f = TRANSFORMS_HOOK
-            .get()
-            .expect("engine-rules: APPLY_TRANSFORMS_SAFE not installed");
-        value = f(&value, &c.transforms);
-    }
-    if is_regex_condition_operator(&c.operator) {
-        let e = cached_rule_regex(&c.value);
-        let Some(re) = e.regex else { return false };
-        let ok = match &ctx.regex_budget {
-            None => true,
-            Some(b) => b
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .charge(e.instruction_count, value.len()),
-        };
-        if !ok {
-            return false;
-        }
-        return re.is_match(&value) != c.negate;
-    }
-    evaluate_operator(&c.operator, c.value.as_bytes(), &value, c.case_sensitive) != c.negate
-}
-
-fn lower(s: &[u8]) -> Vec<u8> {
-    strings::to_lowercase(s)
-}
-
-pub fn evaluate_operator(op: &str, rule_val: &[u8], value: &[u8], case_sensitive: bool) -> bool {
-    let (v, r) = if case_sensitive {
-        (value.to_vec(), rule_val.to_vec())
-    } else {
-        (lower(value), lower(rule_val))
+    let matcher = Matcher::new(c);
+    let holds = |ctx: &RequestRuleContext| {
+        let (every, last) = matcher.on_joined_texts(ctx);
+        every && last != Some(false)
     };
-    match op {
-        "contains" => strings::contains(&v, &r),
-        "not_contains" => !strings::contains(&v, &r),
-        "starts_with" => v.starts_with(&r),
-        "ends_with" => v.ends_with(&r),
-        "equals" => {
-            if case_sensitive {
-                value == rule_val
-            } else {
-                eq_ignore_case(value, rule_val)
-            }
+    let held = holds(ctx);
+    // An exemption reads a body with data after its document as empty, as before it was read.
+    if reads_json(c, ctx) && ctx.has_trailing_data() {
+        return holds(&ctx.without_body());
+    }
+    held
+}
+
+/// What a regex over a value is paid from.
+#[derive(Clone, Copy)]
+enum Pays {
+    /// Text that is not from a JSON body.
+    Request,
+    Json,
+    /// The longer reading of a repeated JSON name.
+    LongerJson,
+}
+
+/// A condition ready to be held against values.
+struct Matcher<'a> {
+    c: &'a RuleCondition,
+    /// A clone of a compiled pattern has its own match cache, so one serves both readings.
+    regex: Option<RuleRegexEntry>,
+    operand: Cow<'a, Operand>,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(c: &'a RuleCondition) -> Matcher<'a> {
+        Matcher {
+            c,
+            regex: is_regex_condition_operator(&c.operator).then(|| cached_rule_regex(&c.value)),
+            operand: c.operand(),
         }
-        "not_equals" => {
-            if case_sensitive {
-                value != rule_val
-            } else {
-                !eq_ignore_case(value, rule_val)
-            }
+    }
+
+    /// The condition against the joined text of its target and, when that reads a body with a
+    /// repeated JSON name, against the text with only the last value of each.
+    fn on_joined_texts(&self, ctx: &RequestRuleContext) -> (bool, Option<bool>) {
+        let c = self.c;
+        let every = read_text(&c.field, &c.body_scope, Members::Every, ctx);
+        // Reading the value above parsed the body, if the target reads it.
+        let json = reads_json(c, ctx);
+        let pays = if json { Pays::Json } else { Pays::Request };
+        if !(json && ctx.body_repeats_a_name()) {
+            return (self.holds(&every, ctx, pays), None);
         }
-        "matches" | "regex" => {
-            let e = cached_rule_regex(&String::from_utf8_lossy(rule_val));
-            e.regex.is_some_and(|re| re.is_match(value))
+        let last = read_text(&c.field, &c.body_scope, Members::Last, ctx);
+        (
+            self.holds(&every, ctx, Pays::LongerJson),
+            Some(self.holds(&last, ctx, Pays::Json)),
+        )
+    }
+
+    fn holds(&self, value: &[u8], ctx: &RequestRuleContext, pays: Pays) -> bool {
+        let sent = value.len();
+        let mut value = Cow::Borrowed(value);
+        if !self.c.transforms.is_empty() {
+            let f = TRANSFORMS_HOOK
+                .get()
+                .expect("engine-rules: APPLY_TRANSFORMS_SAFE not installed");
+            value = Cow::Owned(f(&value, &self.c.transforms));
         }
-        "wildcard" => glob_match(&r, &v).unwrap_or(false),
-        "contains_word" => contains_whole_word(&v, &r),
-        "cidr" => ip_in_cidr(value, rule_val),
-        "not_cidr" => !ip_in_cidr(value, rule_val),
-        "in" | "not_in" => {
-            let hit = strings::split(rule_val, b",").into_iter().any(|x| {
-                let x = strings::trim_whitespace(x);
-                if case_sensitive {
-                    x == value
-                } else {
-                    eq_ignore_case(x, value)
-                }
-            });
-            if op == "in" { hit } else { !hit }
-        }
-        "exists" => !value.is_empty(),
-        "len_eq" | "len_gt" | "len_lt" => {
-            let Ok(n) = wafio_bytetext::literal::parse_decimal(strings::trim_whitespace(rule_val))
-            else {
+        if let Some(e) = &self.regex {
+            let Some(re) = &e.regex else { return false };
+            // A transform that shortens the text still read all of it.
+            if !ctx.pays_for_regex(pays, e.instruction_count, value.len().max(sent)) {
                 return false;
-            };
-            let l = wafio_bytetext::utf8::count_code_points(value) as i64;
-            match op {
-                "len_eq" => l == n,
-                "len_gt" => l > n,
-                _ => l < n,
             }
+            return re.is_match(&value) != self.c.negate;
         }
-        "num_gt" | "num_ge" | "num_lt" | "num_le" => {
-            let p = |s: &[u8]| {
-                crate::custom_rules_validate::parse_finite_number(&String::from_utf8_lossy(
-                    strings::trim_whitespace(s),
-                ))
-            };
-            let (Some(l), Some(r)) = (p(value), p(rule_val)) else {
-                return false;
-            };
-            match op {
-                "num_gt" => l > r,
-                "num_ge" => l >= r,
-                "num_lt" => l < r,
-                _ => l <= r,
-            }
-        }
-        _ => false,
+        self.operand.holds(&value) != self.c.negate
     }
-}
-
-fn is_word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-pub fn contains_whole_word(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty()
-        || !wafio_bytetext::utf8::to_code_points(needle)
-            .iter()
-            .all(|&r| r < 0x80 && is_word_byte(r as u8))
-    {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= hay.len() {
-        let Some(idx) = strings::find(&hay[i..], needle) else {
-            return false;
-        };
-        let pos = i + idx;
-        let end = pos + needle.len();
-        if (pos == 0 || !is_word_byte(hay[pos - 1]))
-            && (end == hay.len() || !is_word_byte(hay[end]))
-        {
-            return true;
-        }
-        i = pos + 1;
-    }
-    false
-}
-
-pub fn ip_in_cidr(ip: &[u8], cidr: &[u8]) -> bool {
-    let Some(ip) = ip_network::parse_ip(&String::from_utf8_lossy(ip)) else {
-        return false;
-    };
-    let Some((_, n)) = ip_network::parse_network_prefix(&String::from_utf8_lossy(cidr)) else {
-        return false;
-    };
-    n.contains(&ip)
-}
-
-/// Glob match (Unix, '/' separator): Some(matched), None for a bad pattern.
-pub fn glob_match(mut pattern: &[u8], mut name: &[u8]) -> Option<bool> {
-    'pattern: while !pattern.is_empty() {
-        let (star, chunk, rest) = split_glob_chunk(pattern);
-        pattern = rest;
-        if star && chunk.is_empty() {
-            return Some(!name.contains(&b'/'));
-        }
-        let t = match_glob_chunk(chunk, name);
-        if let Ok(Some(t)) = t
-            && (t.is_empty() || !pattern.is_empty())
-        {
-            name = t;
-            continue;
-        }
-        t.ok()?;
-        if star {
-            let mut i = 0;
-            while i < name.len() && name[i] != b'/' {
-                match match_glob_chunk(chunk, &name[i + 1..]) {
-                    Ok(Some(t)) => {
-                        if pattern.is_empty() && !t.is_empty() {
-                            i += 1;
-                            continue;
-                        }
-                        name = t;
-                        continue 'pattern;
-                    }
-                    Ok(None) => {}
-                    Err(()) => return None,
-                }
-                i += 1;
-            }
-        }
-        return Some(false);
-    }
-    Some(name.is_empty())
-}
-
-/// Splits off the next chunk: (leading star, chunk up to the next unbracketed star, rest).
-fn split_glob_chunk(mut pattern: &[u8]) -> (bool, &[u8], &[u8]) {
-    let mut star = false;
-    while pattern.first() == Some(&b'*') {
-        pattern = &pattern[1..];
-        star = true;
-    }
-    let mut inrange = false;
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
-            b'\\' if i + 1 < pattern.len() => i += 1,
-            b'[' => inrange = true,
-            b']' => inrange = false,
-            b'*' if !inrange => return (star, &pattern[..i], &pattern[i..]),
-            _ => {}
-        }
-        i += 1;
-    }
-    (star, pattern, &[])
-}
-
-/// Ok(Some(rest)) on a match, Ok(None) on a mismatch, Err on a bad pattern (the chunk is read to
-/// its end even after a mismatch).
-fn match_glob_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>, ()> {
-    use wafio_bytetext::utf8::decode_code_point;
-    let mut failed = false;
-    while !chunk.is_empty() {
-        failed = failed || s.is_empty();
-        match chunk[0] {
-            b'[' => {
-                let mut r = 0;
-                if !failed {
-                    let (rr, n) = decode_code_point(s);
-                    r = rr;
-                    s = &s[n..];
-                }
-                chunk = &chunk[1..];
-                let mut negated = false;
-                if chunk.first() == Some(&b'^') {
-                    negated = true;
-                    chunk = &chunk[1..];
-                }
-                let mut matched = false;
-                let mut nrange = 0;
-                loop {
-                    if chunk.first() == Some(&b']') && nrange > 0 {
-                        chunk = &chunk[1..];
-                        break;
-                    }
-                    let (lo, rest) = read_glob_escape(chunk)?;
-                    chunk = rest;
-                    let mut hi = lo;
-                    if chunk[0] == b'-' {
-                        (hi, chunk) = read_glob_escape(&chunk[1..])?;
-                    }
-                    matched = matched || lo <= r && r <= hi;
-                    nrange += 1;
-                }
-                failed = failed || matched == negated;
-            }
-            b'?' => {
-                if !failed {
-                    failed = s[0] == b'/';
-                    s = &s[decode_code_point(s).1..];
-                }
-                chunk = &chunk[1..];
-            }
-            c => {
-                let c = if c == b'\\' {
-                    chunk = &chunk[1..];
-                    *chunk.first().ok_or(())?
-                } else {
-                    c
-                };
-                if !failed {
-                    failed = c != s[0];
-                    s = &s[1..];
-                }
-                chunk = &chunk[1..];
-            }
-        }
-    }
-    Ok((!failed).then_some(s))
-}
-
-/// One possibly escaped code point of a bracket expression.
-fn read_glob_escape(mut chunk: &[u8]) -> Result<(wafio_bytetext::CodePoint, &[u8]), ()> {
-    if chunk.is_empty() || chunk[0] == b'-' || chunk[0] == b']' {
-        return Err(());
-    }
-    if chunk[0] == b'\\' {
-        chunk = &chunk[1..];
-        if chunk.is_empty() {
-            return Err(());
-        }
-    }
-    let (r, n) = wafio_bytetext::utf8::decode_code_point(chunk);
-    let rest = &chunk[n..];
-    if r == wafio_bytetext::utf8::REPLACEMENT_CODE_POINT && n == 1 || rest.is_empty() {
-        return Err(());
-    }
-    Ok((r, rest))
-}
-
-fn header_lookup(list: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> Vec<u8> {
-    list.iter()
-        .find(|(k, _)| eq_ignore_case(k, name))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default()
-}
-
-pub fn read_field_value(field: &str, body_scope: &str, ctx: &RequestRuleContext) -> Vec<u8> {
-    let (base, name, has_name) = match field.split_once(':') {
-        Some((b, n)) => (b, n, true),
-        None => (field, "", false),
-    };
-    let name_b = name.as_bytes();
-    match lower(base.as_bytes()).as_slice() {
-        b"path" => ctx.path.clone(),
-        b"method" => ctx.method.clone(),
-        b"ip" => ctx.ip.clone(),
-        b"country" => ctx.country.clone(),
-        b"user_agent" => ctx.ua.clone(),
-        b"host" => ctx.host.clone(),
-        b"uri" => ctx.uri.clone(),
-        b"path_ext" => ctx.path_extension.clone(),
-        b"body" => ctx.body.clone(),
-        b"body_size" => ctx.body_size.to_string().into_bytes(),
-        b"body_truncated" => ctx.body_truncated.to_string().into_bytes(),
-        b"files_count" => ctx
-            .parsed
-            .as_ref()
-            .map_or(b"0".to_vec(), |p| p.files_count.to_string().into_bytes()),
-        b"json" => json_pointer_value(ctx.parsed.as_ref(), name, body_scope),
-        b"header" if has_name => header_lookup(&ctx.headers, name_b),
-        b"cookie" if has_name => header_lookup(&ctx.cookies, name_b),
-        b"query" => {
-            if !has_name {
-                return ctx.query.clone();
-            }
-            strings::join(&form_values(&read_form_pairs(&ctx.query), name), b",")
-        }
-        b"form" => match &ctx.parsed {
-            Some(p) if has_name => strings::join(&form_values(&p.form_pairs, name), b","),
-            _ => Vec::new(),
-        },
-        b"multipart" => match &ctx.parsed {
-            Some(p) if has_name => multipart_first_value(p, name),
-            _ => Vec::new(),
-        },
-        b"param" if has_name => strings::join(&param_values(ctx, name), b"\n"),
-        _ => Vec::new(),
-    }
-}
-
-pub fn form_values(pairs: &[FormValue], field: &str) -> Vec<Vec<u8>> {
-    let f = FormField::new(field);
-    pairs
-        .iter()
-        .filter(|kv| f.matches(&kv.name, &split_form_name(&kv.name)))
-        .map(|kv| kv.value.clone())
-        .collect()
-}
-
-fn part_has_name(f: &FormField, part: &MultipartPart) -> bool {
-    part.names.iter().any(|n| f.matches(n, &split_form_name(n)))
-}
-
-pub fn param_values(ctx: &RequestRuleContext, field: &str) -> Vec<Vec<u8>> {
-    let mut vals = form_values(&read_form_pairs(&ctx.query), field);
-    if let Some(p) = &ctx.parsed {
-        vals.extend(form_values(&p.form_pairs, field));
-        let f = FormField::new(field);
-        for part in &p.multipart_parts {
-            if part_has_name(&f, part) {
-                vals.push(part.value.clone());
-            }
-        }
-        if let Some(j) = &p.json {
-            follow_json_path(j, field, &mut |v| collect_json_scalars(&mut vals, v));
-        }
-    }
-    vals
-}
-
-/// Scalars of a node, map keys sorted.
-pub fn collect_json_scalars(out: &mut Vec<Vec<u8>>, v: &DynamicJson) {
-    match v {
-        DynamicJson::Object(m) => {
-            for x in m.values() {
-                collect_json_scalars(out, x);
-            }
-        }
-        DynamicJson::Array(a) => {
-            for x in a {
-                collect_json_scalars(out, x);
-            }
-        }
-        _ => {
-            if let Some(s) = scalar_text(v) {
-                out.push(s.into_bytes());
-            }
-        }
-    }
-}
-
-fn multipart_first_value(p: &ParsedBody, name: &str) -> Vec<u8> {
-    match name {
-        "filename" => join_values_in_key_order(&p.multipart_filenames, false).into_bytes(),
-        "content_type" => join_values_in_key_order(&p.multipart_content_types, true).into_bytes(),
-        _ => strings::join(&multipart_field_values(p, name), b","),
-    }
-}
-
-fn multipart_field_values(p: &ParsedBody, name: &str) -> Vec<Vec<u8>> {
-    let (field, filename) = match name.strip_prefix("filename:") {
-        Some(f) => (f, true),
-        None => (name, false),
-    };
-    let f = FormField::new(field);
-    let mut vals = Vec::new();
-    for part in &p.multipart_parts {
-        if !part_has_name(&f, part) {
-            continue;
-        }
-        if !filename {
-            vals.push(part.value.clone());
-        } else if !part.filename.is_empty() {
-            vals.push(part.filename.clone());
-        }
-    }
-    vals
-}
-
-/// Every value a field resolves to (script builtins `waf_values`).
-pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
-    let t = wafio_domain::text_helpers::trim_whitespace_str(field);
-    let (base, name, has_name) = match t.split_once(':') {
-        Some((b, n)) => (b, n, true),
-        None => (t, "", false),
-    };
-    match lower(base.as_bytes()).as_slice() {
-        b"query" if has_name => return form_values(&read_form_pairs(&ctx.query), name),
-        b"form" => {
-            return match &ctx.parsed {
-                Some(p) if has_name => form_values(&p.form_pairs, name),
-                _ => Vec::new(),
-            };
-        }
-        b"multipart" => {
-            if let Some(p) = &ctx.parsed
-                && has_name
-                && name != "filename"
-                && name != "content_type"
-            {
-                return multipart_field_values(p, name);
-            }
-        }
-        b"param" => {
-            return if has_name {
-                param_values(ctx, name)
-            } else {
-                Vec::new()
-            };
-        }
-        b"json" => {
-            if let Some(p) = &ctx.parsed
-                && has_name
-                && !name.is_empty()
-            {
-                return json_node_values(&resolve_pointer_nodes(p.json.as_ref(), name), "");
-            }
-        }
-        _ => {}
-    }
-    let v = read_field_value(field, "", ctx);
-    if v.is_empty() { Vec::new() } else { vec![v] }
 }
 
 pub const COVERAGE_FLAG_SCRIPT_TIMEOUT: &str = "script_timeout";
 pub const COVERAGE_FLAG_SCRIPT_ERROR: &str = "script_error";
 pub const COVERAGE_FLAG_REGEX_BUDGET: &str = "regex_budget";
+/// A rule read the body and did not see all of it.
+pub const COVERAGE_FLAG_RULE_BODY_UNREAD: &str = "rule_body_unread";
 
 /// The outcome of a request's script rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -759,6 +500,34 @@ impl ScriptResult {
             self.coverage.push_str(f);
         }
     }
+}
+
+/// The outcome for a body with data after its document: `empty`, read with nothing of the body,
+/// unless the reading of the document restricts more. What did not finish on the document only
+/// logs.
+pub fn merge_script_readings(empty: ScriptResult, document: ScriptResult) -> ScriptResult {
+    let rank = |action: &str| match action {
+        "block" => 3,
+        "challenge" => 2,
+        "log" => 1,
+        _ => 0,
+    };
+    let mut out = empty;
+    if rank(&document.action) > rank(&out.action) {
+        out.action = document.action;
+        out.rule_id = document.rule_id;
+    }
+    if document.incomplete && !out.incomplete {
+        out.incomplete = true;
+        out.incomplete_rule = document.incomplete_rule;
+        out.incomplete_reason = document.incomplete_reason;
+    }
+    out.merge_coverage(&document.coverage);
+    if out.incomplete && out.action == "allow" {
+        out.action.clear();
+        out.rule_id.clear();
+    }
+    out
 }
 
 pub fn merge_script_results(

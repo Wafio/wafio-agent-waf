@@ -21,16 +21,17 @@ pub mod engine {
     };
     pub use wafio_engine_rules::ip_network;
     pub use wafio_engine_rules::{
-        BlockPolicyConfig, COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_SCRIPT_TIMEOUT,
-        ContentScanConfig, CustomGuiRule, CustomScriptRule, DEFAULT_BOT_SCORE_THRESHOLD,
-        ENGINE_ACTION_BLOCK, ENGINE_ACTION_LOG, FormKeyMatcher, GeoConfig, GuiRuleOutcome,
-        L7FloodConfig, LoadResult, PathExceptionConfig, PathLimits, REQUEST_REGEX_BUDGET,
-        RegexBudget, RequestPathReadings, RequestRuleContext, ScriptBudget, ScriptResult,
-        SemanticPoliciesConfig, TuningPlan, TuningRule, UNINSPECTED_POLICY_BLOCK,
-        UNINSPECTED_POLICY_LOG, allows_method, builtin_rules_json, compute_tuning_plan_on_paths,
-        evaluate_gui_rules_on_paths, find_path_rules_for_request, load_rules_json, login_scope_key,
-        merge_effect_into_plan, merge_script_results, parse_body_for_rules,
-        readings_for_proxy_request, readings_for_raw_target, unescape_form_leniently,
+        BlockPolicyConfig, BodyBudgets, COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD,
+        COVERAGE_FLAG_SCRIPT_TIMEOUT, ContentScanConfig, CustomGuiRule, CustomScriptRule,
+        DEFAULT_BOT_SCORE_THRESHOLD, ENGINE_ACTION_BLOCK, ENGINE_ACTION_LOG, FormKeyMatcher,
+        GeoConfig, GuiRuleOutcome, L7FloodConfig, LoadResult, PathExceptionConfig, PathLimits,
+        REQUEST_REGEX_BUDGET, RegexBudget, RequestPathReadings, RequestRuleContext, RuleBody,
+        ScriptBudget, ScriptResult, SemanticPoliciesConfig, TuningPlan, TuningRule,
+        UNINSPECTED_POLICY_BLOCK, UNINSPECTED_POLICY_LOG, allows_method, builtin_rules_json,
+        compute_tuning_plan_on_paths, evaluate_gui_rules_on_paths, find_path_rules_for_request,
+        load_rules_json, login_scope_key, merge_effect_into_plan, merge_script_readings,
+        merge_script_results, readings_for_proxy_request, readings_for_raw_target,
+        unescape_form_leniently,
     };
 
     /// The bot protection config the rules JSON parser builds

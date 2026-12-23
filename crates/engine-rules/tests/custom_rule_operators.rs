@@ -103,6 +103,9 @@ fn wildcard_follows_glob_match() {
     }
     assert_eq!(glob_match(b"[]a]", b""), None);
     assert_eq!(glob_match(b"*", b""), Some(true));
+    // After a `*`, positions that cannot start the next part are skipped.
+    assert_eq!(glob_match(b"*needle*", b"a needlx, a needle"), Some(true));
+    assert_eq!(glob_match(b"*needle", b"needle, needl"), Some(false));
     assert_eq!(glob_match(b"a[", b"x"), None); // the whole chunk is read after a mismatch
 }
 

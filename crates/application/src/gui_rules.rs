@@ -6,7 +6,9 @@ use wafio_bytetext::strings::contains;
 use wafio_domain::{ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_ERROR, AnalysisResult};
 
 use crate::coverage::PARTIAL_COVERAGE_REQUESTS;
-use crate::deps::engine::{COVERAGE_FLAG_REGEX_BUDGET, GuiRuleOutcome};
+use crate::deps::engine::{
+    COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD, GuiRuleOutcome,
+};
 use crate::script_rules::merge_coverage_flags;
 
 fn rule_note(id: &str) -> Vec<u8> {
@@ -74,29 +76,27 @@ fn record_gui_rule_hit(r: &mut AnalysisResult, id: &str) {
     r.match_detail.extend_from_slice(&note);
 }
 
-/// An allow becomes LOG, the verdict carries coverage regex_budget.
-pub fn mark_regex_budget_incomplete(r: &mut AnalysisResult) {
+/// Some custom rule could not be evaluated: an allow becomes LOG, the verdict carries coverage `flag`.
+pub fn mark_rules_incomplete(r: &mut AnalysisResult, flag: &str) {
     if r.analyze_method == ANALYZE_METHOD_ERROR {
         return;
     }
-    let recorded = r
+    let recorded = r.coverage.split(',').any(|f| f == flag);
+    // Counted once a request, also when rules missed it for several reasons.
+    let counted = r
         .coverage
         .split(',')
-        .any(|f| f == COVERAGE_FLAG_REGEX_BUDGET);
+        .any(|f| [COVERAGE_FLAG_REGEX_BUDGET, COVERAGE_FLAG_RULE_BODY_UNREAD].contains(&f));
     let mut converted = false;
     if r.action != "block" && r.action != "log" {
         r.action = "log".into();
         r.analyze_method = ANALYZE_METHOD_CUSTOM_RULE.into();
-        r.message = [
-            b"custom_rule_incomplete:".as_slice(),
-            COVERAGE_FLAG_REGEX_BUDGET.as_bytes(),
-        ]
-        .concat();
+        r.message = [b"custom_rule_incomplete:".as_slice(), flag.as_bytes()].concat();
         r.categories = vec!["CustomRule".into()];
         converted = true;
     }
-    r.coverage = merge_coverage_flags(&r.coverage, COVERAGE_FLAG_REGEX_BUDGET);
-    if !recorded {
+    r.coverage = merge_coverage_flags(&r.coverage, flag);
+    if !counted {
         PARTIAL_COVERAGE_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
     if (converted || !recorded) && !contains(&r.match_detail, b"coverage:") {
@@ -203,7 +203,7 @@ mod tests {
             action: "allow".into(),
             ..Default::default()
         };
-        mark_regex_budget_incomplete(&mut r);
+        mark_rules_incomplete(&mut r, COVERAGE_FLAG_REGEX_BUDGET);
         assert_eq!(r.action, "log");
         assert_eq!(r.coverage, "regex_budget");
         assert_eq!(r.match_detail, b"coverage:regex_budget");
@@ -215,7 +215,7 @@ mod tests {
             match_detail: b"coverage:field_cap,regex_budget".to_vec(),
             ..Default::default()
         };
-        mark_regex_budget_incomplete(&mut r);
+        mark_rules_incomplete(&mut r, COVERAGE_FLAG_REGEX_BUDGET);
         assert_eq!(r.match_detail, b"coverage:field_cap,regex_budget");
     }
 

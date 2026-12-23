@@ -15,7 +15,7 @@ use wafio_engine_api::ParamBaseline;
 use crate::blocklist::BlockStore;
 use crate::deps::engine::*;
 use crate::geo::{GeoLookup, parse_client_ip};
-use crate::gui_rules::{mark_regex_budget_incomplete, run_gui_record_rules};
+use crate::gui_rules::{mark_rules_incomplete, run_gui_record_rules};
 use crate::ratelimit::RateLimitStore;
 use crate::script_rules::{ScriptRunner, merge_coverage_flags};
 use crate::uninspected::UnscannedContentFloor;
@@ -222,9 +222,9 @@ pub fn analyze(req: &IncomingRequest, cfg: &AnalyzeConfig) -> AnalysisResult {
     }
 }
 
-/// The pipeline's deferred adjustments, run in reverse registration order (gui, regex budget, content scan
-/// evidence, body incomplete, coverage marker, uninspected floor are registered in that order). The floor
-/// is read when it runs, not when it is registered.
+/// The pipeline's deferred adjustments, run in reverse registration order (gui, unread body, regex budget,
+/// content scan evidence, body incomplete, coverage marker, uninspected floor are registered in that order).
+/// The floor is read when it runs, not when it is registered.
 #[derive(Default)]
 struct Defers {
     gui: Option<GuiRuleOutcome>,
@@ -235,6 +235,12 @@ struct Defers {
     /// No engine is installed: the decision says so.
     engine_absent: bool,
     regex_budget: bool,
+    /// The body the custom rules read. Script rules run late, so whether one could not read it is asked at the end.
+    rule_body: Option<RuleBody>,
+    /// The body was withheld and content scanning answers for it.
+    rule_body_owned: bool,
+    /// What the rules spent on the body's values, asked at the end as well.
+    body_budgets: Option<Arc<BodyBudgets>>,
     scan_result: Option<AnalysisResult>,
     incomplete: Option<AnalysisResult>,
     marker: Option<String>,
@@ -249,7 +255,9 @@ impl Defers {
         {
             result = log;
         }
-        if let Some(floor) = &self.floor {
+        let body_unread =
+            !self.rule_body_owned && self.rule_body.as_ref().is_some_and(RuleBody::unread);
+        if let Some(floor) = self.floor {
             floor.apply(&mut result);
         }
         if let Some(marker) = &self.marker
@@ -290,8 +298,13 @@ impl Defers {
                 result.match_detail.extend_from_slice(&scan.match_detail);
             }
         }
-        if self.regex_budget {
-            mark_regex_budget_incomplete(&mut result);
+        // These only log: none of them raises what `on_uninspected` blocks.
+        let budgets = self.body_budgets.as_deref();
+        if self.regex_budget || budgets.is_some_and(|b| b.regex().exhausted()) {
+            mark_rules_incomplete(&mut result, COVERAGE_FLAG_REGEX_BUDGET);
+        }
+        if body_unread {
+            mark_rules_incomplete(&mut result, COVERAGE_FLAG_RULE_BODY_UNREAD);
         }
         if let Some(gui) = &self.gui {
             run_gui_record_rules(&mut result, gui);
@@ -430,8 +443,6 @@ fn message_for_categories(categories: &[String]) -> String {
     format!("Request blocked: {}.", categories.join(", "))
 }
 
-const PARSED_BODY_BYTE_LIMIT: usize = 64 << 10;
-
 /// The proxy's forwarded path, or both readings of the raw URI.
 fn path_readings(req: &IncomingRequest) -> RequestPathReadings {
     if !req.forwarded_path.is_empty() {
@@ -456,12 +467,20 @@ fn run_script_rules_on_paths(
         Some(runner) => runner.run_script_rules(ctx, budget),
         None => wafio_engine_rules::run_script_rules(&cfg.custom_script_rules, ctx, budget),
     };
-    let sr = run(ctx);
+    let on_each_reading = |ctx: &RequestRuleContext| {
+        let read = run(ctx);
+        if !ctx.has_trailing_data() {
+            return read;
+        }
+        // A body with data after its document was read as empty before: scripts decide on that too.
+        merge_script_readings(run(&ctx.without_body()), read)
+    };
+    let sr = on_each_reading(ctx);
     if rp.alternate().is_none() && !rp.no_exemption {
         return sr;
     }
     let alt = match rp.alternate() {
-        Some(path) => run(&ctx.with_alternate_path(path)),
+        Some(path) => on_each_reading(&ctx.with_alternate_path(path)),
         None => ScriptResult::default(),
     };
     merge_script_results(rp, &sr, &alt)
@@ -497,18 +516,25 @@ fn rule_context_for_request(
     fwd_path: &[u8],
     cfg: &AnalyzeConfig,
 ) -> RequestRuleContext {
-    // A later equal-fold name overwrites an earlier one.
+    // A later equal-fold name overwrites an earlier one; the values left out are kept apart.
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+    let mut other_headers = Vec::new();
     // Searching `headers` for each name would take the square of the number of header lines.
     let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
     for (k, vs) in &req.headers {
-        if let Some(v) = vs.first() {
-            match at.entry(to_lowercase(k)) {
-                Entry::Occupied(e) => headers[*e.get()].1 = v.clone(),
-                Entry::Vacant(e) => {
-                    headers.push((e.key().clone(), v.clone()));
-                    e.insert(headers.len() - 1);
-                }
+        let Some((first, rest)) = vs.split_first() else {
+            continue;
+        };
+        let k = to_lowercase(k);
+        other_headers.extend(rest.iter().map(|v| (k.clone(), v.clone())));
+        match at.entry(k) {
+            Entry::Occupied(e) => {
+                let old = std::mem::replace(&mut headers[*e.get()].1, first.clone());
+                other_headers.push((e.key().clone(), old));
+            }
+            Entry::Vacant(e) => {
+                headers.push((e.key().clone(), first.clone()));
+                e.insert(headers.len() - 1);
             }
         }
     }
@@ -539,15 +565,17 @@ fn rule_context_for_request(
         country = c;
     }
     let body_size = (body_len as i64).max(req.body_size);
-    let parsed = if body_len > 0 {
-        Some(parse_body_for_rules(
-            &req.content_type,
-            &req.body[..body_len.min(PARSED_BODY_BYTE_LIMIT)],
-        ))
-    } else {
-        None
-    };
-    let cookies = parse_cookie_pairs(&header(b"cookie")).unwrap_or_default();
+    let original_len = req.content_scan_body.as_ref().map_or(body_len, Vec::len);
+    let cut = !req.body_scan_skipped.is_empty() || (original_len as i64) < req.body_size;
+    // Also made for a body that did not arrive at all, so that a rule reading it is told.
+    let parsed = (body_size > 0 || cut).then(|| RuleBody::new(&req.content_type, &req.body, cut));
+    let mut other_cookies = Vec::new();
+    let cookies = parse_cookie_pairs(&header(b"cookie"), &mut other_cookies).unwrap_or_default();
+    for (_, line) in other_headers.iter().filter(|(k, _)| k == b"cookie") {
+        let mut replaced = Vec::new();
+        let pairs = parse_cookie_pairs(line, &mut replaced).unwrap_or_default();
+        other_cookies.extend(pairs.into_iter().chain(replaced));
+    }
     let ext = path_extension(fwd_path);
     RequestRuleContext {
         method: req.method.clone(),
@@ -560,18 +588,24 @@ fn rule_context_for_request(
         body,
         host,
         cookies,
+        other_headers,
+        other_cookies,
         uri,
         path_extension: to_lowercase(ext.strip_prefix(b".").unwrap_or(ext)),
         body_size,
         body_truncated: body_len > 4096,
         parsed,
         regex_budget: Some(Arc::new(Mutex::new(RegexBudget::new(REQUEST_REGEX_BUDGET)))),
+        body_budgets: Some(Arc::default()),
         ..Default::default()
     }
 }
 
-/// Name → value, best effort; later duplicates win.
-fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+/// Name → value, best effort; later duplicates win, the values they replace go to `replaced`.
+fn parse_cookie_pairs(
+    raw: &[u8],
+    replaced: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     if raw.is_empty() {
         return None;
     }
@@ -595,7 +629,10 @@ fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         }
         let c = cookies.get_or_insert_with(Vec::new);
         match at.entry(name) {
-            Entry::Occupied(e) => c[*e.get()].1 = value.to_vec(),
+            Entry::Occupied(e) => {
+                let old = std::mem::replace(&mut c[*e.get()].1, value.to_vec());
+                replaced.push((name.to_vec(), old));
+            }
             Entry::Vacant(e) => {
                 e.insert(c.len());
                 c.push((name.to_vec(), value.to_vec()));

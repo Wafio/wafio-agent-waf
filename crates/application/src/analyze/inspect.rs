@@ -131,6 +131,9 @@ pub(super) fn inspect_request(
     }
 
     let mut rules = RuleContexts::build(req, cfg, &rp);
+    d.rule_body = rules.waf.as_ref().and_then(|c| c.parsed.clone());
+    d.rule_body_owned = !req.body_scan_skipped.is_empty() && content_scan_on(cfg);
+    d.body_budgets = rules.waf.as_ref().and_then(|c| c.body_budgets.clone());
     let (gui, gui_block) = evaluate_gui(cfg, &rules, &rp, d);
     if let Some(res) = gui_block {
         return res;
@@ -153,8 +156,12 @@ pub(super) fn inspect_request(
     if let Some(res) = check_path_login(req, cfg, &paths) {
         return res;
     }
-    // A GUI allow rule ends inspection after the path access controls.
-    if gui.action == "allow" && !regex_incomplete {
+    // A GUI allow rule ends inspection after the path access controls, unless a regex went unread for lack of
+    // budget or the rule asked for a body that could not be read.
+    let body_unread = gui.allow_read_json
+        && !d.rule_body_owned
+        && d.rule_body.as_ref().is_some_and(RuleBody::unread);
+    if gui.action == "allow" && !regex_incomplete && !body_unread {
         return verdict_for_gui_rule(&gui);
     }
     if let Some(res) = scan_uploads(req, cfg, d) {
@@ -753,6 +760,13 @@ fn semantic_config_for(
     semantic_config
 }
 
+/// Content scanning is on, so it answers for a body that was withheld.
+fn content_scan_on(cfg: &AnalyzeConfig) -> bool {
+    cfg.content_scan
+        .as_ref()
+        .is_some_and(|cs| cs.enabled && cs.mode != "disabled")
+}
+
 /// Registers what the end of the walk needs to know about the scan's coverage: the marker the BLOCK and LOG
 /// verdicts carry, and the floor that stops a clean allow over content no engine inspected.
 fn note_coverage(
@@ -774,10 +788,7 @@ fn note_coverage(
     d.floor = Some(UnscannedContentFloor {
         action: apply_uninspected_action(cfg.semantic_policies.as_ref()),
         withheld: req.body_scan_skipped.clone(),
-        content_scan_owns: cfg
-            .content_scan
-            .as_ref()
-            .is_some_and(|cs| cs.enabled && cs.mode != "disabled"),
+        content_scan_owns: content_scan_on(cfg),
         body_gap: coverage.body_uninspected(),
         other_gap: coverage.other_uninspected(),
         semantic_marked: !coverage.complete(),

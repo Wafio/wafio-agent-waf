@@ -6,18 +6,18 @@
 //! LOG at worst and the coverage says script_error or script_timeout, never a silent allow.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::btree_map;
+use std::cell::{Cell, RefCell};
 use std::slice;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uddin_waf::{Json, Limits, Profile, RequestContext, Verdict, WafRunner, WafScript};
 use wafio_application::ScriptRunner;
+use wafio_domain::json_text::Value;
 use wafio_engine_rules::{
-    CustomScriptRule, DynamicJson, RequestRuleContext, ScriptBudget, ScriptResult,
-    all_field_values, read_field_value,
+    CustomScriptRule, Members, RequestRuleContext, RuleBody, ScriptBudget, ScriptResult,
+    all_field_values, read_field,
 };
 
 /// The `Hello.features` entry of this agent: it runs script rules itself.
@@ -141,20 +141,52 @@ impl ScriptRunner for Scripts {
             return res;
         }
         let budget = budget.filled_with_defaults();
-        let end = Instant::now() + budget.total;
+        let mut end = Instant::now() + budget.total;
         let mut limits = sandbox().1.clone();
         limits.deadline = Some(budget.per_script);
-        let view = View(ctx);
+        let view = View {
+            ctx,
+            read_large_json: Cell::new(false),
+            converting: Cell::new(Duration::ZERO),
+        };
+        // Time spent making the body ready: once a request, and not the time of any script.
+        let prepared = || {
+            let parsing = (ctx.parsed.as_ref()).map_or(Duration::ZERO, RuleBody::parse_time);
+            parsing + view.converting.get()
+        };
         for rule in &self.rules {
             if Instant::now() >= end {
                 unfinished(&mut res, &rule.id, "budget");
                 continue;
             }
-            IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-            let run = RUNNER.with_borrow_mut(|r| r.run(&rule.script, &view, &limits, Some(end)));
-            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+            let attempt = |until| {
+                IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+                let run =
+                    RUNNER.with_borrow_mut(|r| r.run(&rule.script, &view, &limits, Some(until)));
+                IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+                run
+            };
+            let (before, started) = (prepared(), Instant::now());
+            let mut run = attempt(end);
+            // The budget gets back what the script spent making the body ready, and a script that stopped
+            // for that, not for its own time, runs again with the body ready.
+            let taken = prepared() - before;
+            if !taken.is_zero() {
+                end += taken;
+                if run.incomplete() == Some("timeout")
+                    && started.elapsed() < taken + budget.per_script
+                {
+                    run = attempt(end);
+                }
+            }
+            let read_large_json = view.read_large_json.take();
             if let Some(reason) = run.incomplete() {
+                let content = res.content_incomplete;
                 unfinished(&mut res, &rule.id, reason);
+                // A document this long was not read before: a limit it runs into only logs.
+                if read_large_json {
+                    res.content_incomplete = content;
+                }
                 continue;
             }
             let Some(verdict) = run.verdict else { continue };
@@ -171,85 +203,118 @@ impl ScriptRunner for Scripts {
 }
 
 /// The request as the interpreter reads it: slices of the agent's own request, copied only when a script asks.
-struct View<'a>(&'a RequestRuleContext);
+struct View<'a> {
+    ctx: &'a RequestRuleContext,
+    /// The running script read the JSON of a body over 64 KiB.
+    read_large_json: Cell<bool>,
+    /// How long turning the document into the interpreter's form took.
+    converting: Cell<Duration>,
+}
+
+impl View<'_> {
+    fn note_read(&self, field: &str) {
+        let base = field.split(':').next().unwrap_or_default().trim();
+        if (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))
+            && (self.ctx.parsed.as_ref()).is_some_and(|b| b.is_json() && b.is_large())
+        {
+            self.read_large_json.set(true);
+        }
+    }
+}
 
 impl RequestContext for View<'_> {
     fn method(&self) -> &[u8] {
-        &self.0.method
+        &self.ctx.method
     }
 
     fn path(&self) -> &[u8] {
-        &self.0.path
+        &self.ctx.path
     }
 
     fn query(&self) -> &[u8] {
-        &self.0.query
+        &self.ctx.query
     }
 
     fn ip(&self) -> &[u8] {
-        &self.0.ip
+        &self.ctx.ip
     }
 
     fn country(&self) -> &[u8] {
-        &self.0.country
+        &self.ctx.country
     }
 
     fn ua(&self) -> &[u8] {
-        &self.0.ua
+        &self.ctx.ua
     }
 
     fn body(&self) -> &[u8] {
-        &self.0.body
+        &self.ctx.body
     }
 
     fn score(&self) -> f64 {
-        self.0.score
+        self.ctx.score
     }
 
     fn action(&self) -> &[u8] {
-        self.0.action.as_bytes()
+        self.ctx.action.as_bytes()
     }
 
     fn header_count(&self) -> usize {
-        self.0.headers.len()
+        self.ctx.headers.len()
     }
 
     fn header(&self, i: usize) -> (&[u8], &[u8]) {
-        let (name, value) = &self.0.headers[i];
+        let (name, value) = &self.ctx.headers[i];
         (name, value)
     }
 
     fn detected_count(&self) -> usize {
-        self.0.detected.len()
+        self.ctx.detected.len()
     }
 
     fn detected(&self, i: usize) -> &[u8] {
-        self.0.detected[i].as_bytes()
+        self.ctx.detected[i].as_bytes()
     }
 
     fn json(&self) -> Option<Cow<'_, Json>> {
-        let doc = self.0.parsed.as_ref()?.json.as_ref()?;
-        Some(Cow::Owned(json_of(doc)))
+        let body = self.ctx.parsed.as_ref()?;
+        self.note_read("json");
+        // Parsed first, so that its time is not counted as part of the conversion.
+        body.json()?;
+        let mut converting = Duration::ZERO;
+        let doc = body.converted(|root| {
+            let started = Instant::now();
+            let doc = json_of(root);
+            converting = started.elapsed();
+            doc
+        });
+        self.converting.set(self.converting.get() + converting);
+        doc.map(Cow::Borrowed)
     }
 
     fn field(&self, name: &[u8]) -> Cow<'_, [u8]> {
-        Cow::Owned(read_field_value(&String::from_utf8_lossy(name), "", self.0))
+        let name = String::from_utf8_lossy(name);
+        self.note_read(&name);
+        // As `waf_json` has it: a repeated name is its last value.
+        Cow::Owned(read_field(&name, "", Members::Last, self.ctx))
     }
 
     fn field_values(&self, name: &[u8], each: &mut dyn FnMut(&[u8])) {
-        for v in all_field_values(&String::from_utf8_lossy(name), self.0) {
+        let name = String::from_utf8_lossy(name);
+        self.note_read(&name);
+        for v in all_field_values(&name, self.ctx) {
             each(&v);
         }
     }
 }
 
-/// The document the interpreter hands to `waf_json`. Built without recursion: a body may nest ten thousand levels
-/// and a request thread's stack is small.
-fn json_of(root: &DynamicJson) -> Json {
+/// The document the interpreter hands to `waf_json`, where a repeated key has its last value. Built without
+/// recursion: a body may nest ten thousand levels and a request thread's stack is small.
+fn json_of(root: &Value) -> Json {
     enum Open<'a> {
-        Array(slice::Iter<'a, DynamicJson>, Vec<Json>),
+        Array(slice::Iter<'a, Value>, Vec<Json>),
         Object(
-            btree_map::Iter<'a, String, DynamicJson>,
+            slice::Iter<'a, (Vec<u8>, Value)>,
             Vec<(Vec<u8>, Json)>,
             &'a [u8],
         ),
@@ -260,14 +325,14 @@ fn json_of(root: &DynamicJson) -> Json {
     loop {
         if let Some(node) = enter.take() {
             match node {
-                DynamicJson::Null => done = Some(Json::Null),
-                DynamicJson::Bool(b) => done = Some(Json::Bool(*b)),
-                DynamicJson::Number(n) => done = Some(Json::Number(n.clone())),
-                DynamicJson::String(s) => done = Some(Json::String(s.as_bytes().to_vec())),
-                DynamicJson::Array(a) => {
-                    open.push(Open::Array(a.iter(), Vec::with_capacity(a.len())))
+                Value::Null => done = Some(Json::Null),
+                Value::Bool(b) => done = Some(Json::Bool(*b)),
+                Value::Number(n) => {
+                    done = Some(Json::Number(String::from_utf8_lossy(n).into_owned()))
                 }
-                DynamicJson::Object(m) => {
+                Value::String(s) => done = Some(Json::String(s.clone())),
+                Value::Array(a) => open.push(Open::Array(a.iter(), Vec::with_capacity(a.len()))),
+                Value::Object(m) => {
                     open.push(Open::Object(m.iter(), Vec::with_capacity(m.len()), b""));
                 }
             }
@@ -289,8 +354,10 @@ fn json_of(root: &DynamicJson) -> Json {
                 }
             },
             Some(Open::Object(rest, _, key)) => match rest.next() {
+                // Members are sorted, so only the last of a repeated key is kept.
+                Some((name, _)) if rest.as_slice().first().is_some_and(|(n, _)| n == name) => {}
                 Some((name, child)) => {
-                    *key = name.as_bytes();
+                    *key = name;
                     enter = Some(child);
                 }
                 None => {
@@ -358,6 +425,45 @@ mod tests {
         assert_eq!(scripts.rules.len(), 1);
     }
 
+    fn decide(script: &str, body: &str) -> String {
+        let (rules, runner) = compile("a", vec![rule("r", 0, script)]);
+        let config = wafio_application::AnalyzeConfig {
+            custom_script_rules: rules,
+            script_runner: Some(runner),
+            ..Default::default()
+        };
+        let request = wafio_domain::IncomingRequest {
+            method: b"POST".to_vec(),
+            uri: b"/".to_vec(),
+            content_type: b"application/json".to_vec(),
+            body: body.into(),
+            body_size: body.len() as i64,
+            ..Default::default()
+        };
+        wafio_application::analyze(&request, &config).action
+    }
+
+    #[test]
+    fn data_after_the_document_keeps_the_empty_reading() {
+        for operator in ["==", "!="] {
+            let script = format!(
+                "if (waf_field(\"json:/tenant\") {operator} \"t1\") then:\n    waf_block()\nend"
+            );
+            assert_eq!(
+                decide(&script, r#"{"tenant":"t1"}x"#),
+                "block",
+                "{operator}"
+            );
+        }
+    }
+
+    #[test]
+    fn waf_values_has_no_entry_when_the_last_value_has_none() {
+        let script = "for (v in waf_values(\"json:/role\")):\n    waf_block()\nend";
+        assert_eq!(decide(script, r#"{"role":null,"role":"x"}"#), "block");
+        assert_eq!(decide(script, r#"{"role":"x","role":null}"#), "allow");
+    }
+
     #[test]
     fn the_first_verdict_in_rule_order_decides() {
         let r = run(
@@ -394,6 +500,39 @@ mod tests {
         );
         assert_eq!((r.action.as_str(), r.rule_id.as_str()), ("block", "block"));
         assert!(r.incomplete);
+    }
+
+    fn json_context(body: &[u8]) -> RequestRuleContext {
+        RequestRuleContext {
+            parsed: Some(RuleBody::new(b"application/json", body, false)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn waf_json_and_waf_field_have_the_last_value_of_a_repeated_key_and_waf_values_all() {
+        let script = r#"if (waf_json().a == "2" and waf_field("json:/a") == "2" and waf_field("param:a") == "2" and len(waf_values("json:/a")) == 2) then:
+    waf_block()
+end"#;
+        let ctx = json_context(br#"{"a":"1","a":"2"}"#);
+        let r = compile("a", vec![rule("r", 0, script)])
+            .1
+            .run_script_rules(&ctx, budget(1000));
+        assert_eq!((r.action.as_str(), r.incomplete), ("block", false));
+    }
+
+    #[test]
+    fn a_large_document_that_stops_a_script_only_logs() {
+        let body = format!("[{}1]", "1,".repeat(500_000));
+        for (script, per_script_ms) in [
+            ("x = waf_json()\nwaf_block()", 5_000),
+            ("x = waf_field(\"json\")\nwhile (true):\n    y = 1\nend", 2),
+        ] {
+            let scripts = compile("a", vec![rule("r", 0, script)]).1;
+            let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(per_script_ms));
+            assert!(r.incomplete, "{script}");
+            assert!(!r.content_incomplete, "{script}");
+        }
     }
 
     #[test]

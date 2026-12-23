@@ -1,5 +1,6 @@
-//! Compiled rule regexes with a program-size budget (`RULE_REGEX_PROGRAM_LIMIT`) and a per-request
-//! work budget (`REQUEST_REGEX_BUDGET`, charged instructions × input bytes).
+//! Compiled rule regexes with a program-size budget (`RULE_REGEX_PROGRAM_LIMIT`) and two per-request
+//! work budgets, both charged instructions × input bytes: `REQUEST_REGEX_BUDGET` for text that is not
+//! from a JSON body, `REQUEST_JSON_REGEX_BUDGET` for text that is. Neither takes from the other.
 //!
 //! Program size and validity come from the regexp syntax parser (pattern_compile.rs): the
 //! instruction count of the simplified program compiled from the pattern in Perl syntax.
@@ -13,8 +14,14 @@ use wafio_bytetext::pattern::CompiledRegex;
 /// Compiled RE2 instructions a rule pattern may take.
 pub const RULE_REGEX_PROGRAM_LIMIT: usize = 256;
 
-/// Instructions × input bytes per request.
+/// Instructions × input bytes per request, for text that is not from a JSON body. Past it the decision
+/// is incomplete, as for anything else that was not inspected.
 pub const REQUEST_REGEX_BUDGET: i64 = 1 << 19;
+
+/// The same for the text of a JSON body, which is far longer: a pattern of 32 instructions reads 1 MiB
+/// of it. Running out only logs. A unit costs about 25 ns in the matcher's worst case, so this bounds
+/// one request at under 1 s of one core, twice that when the body repeats a name.
+pub const REQUEST_JSON_REGEX_BUDGET: i64 = 1 << 25;
 
 /// The error text for a pattern that compiles to too many instructions.
 pub const RULE_REGEX_TOO_COMPLEX_MESSAGE: &str = "regex too complex";
@@ -81,19 +88,30 @@ pub fn cached_rule_regex(pattern: &str) -> RuleRegexEntry {
 /// RegexBudget bounds one request's regex condition work.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegexBudget {
+    units: i64,
     remaining: i64,
     exhausted: bool,
+    second: Option<Box<RegexBudget>>,
 }
 
 impl RegexBudget {
     pub fn new(units: i64) -> RegexBudget {
         RegexBudget {
+            units,
             remaining: units,
             exhausted: false,
+            second: None,
         }
     }
     pub fn exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted || self.second.as_ref().is_some_and(|s| s.exhausted)
+    }
+    /// A second purse as large as the first, for the longer of the two readings of a repeated JSON
+    /// name: paid from the first, it would leave nothing for the shorter one of a later condition.
+    pub fn second(&mut self) -> &mut RegexBudget {
+        let units = self.units;
+        self.second
+            .get_or_insert_with(|| Box::new(RegexBudget::new(units)))
     }
     /// charge: reserves insts × max(n, 1); false (and exhausted) when it cannot.
     pub fn charge(&mut self, insts: usize, n: usize) -> bool {
@@ -220,6 +238,14 @@ mod tests {
 
     // A rule with an unusable regex never applies (a negated condition that
     // cannot match would match everything); the rest keep their order; each drop is counted.
+    #[test]
+    fn running_out_of_the_second_purse_leaves_the_first_whole() {
+        let mut budget = RegexBudget::new(10);
+        assert!(!budget.second().charge(1, 11));
+        assert!(budget.exhausted());
+        assert!(budget.charge(1, 10));
+    }
+
     #[test]
     fn unusable_regex_rules_are_retained_out_and_counted() {
         let gui = |id: &str, c: RuleCondition| CustomGuiRule {

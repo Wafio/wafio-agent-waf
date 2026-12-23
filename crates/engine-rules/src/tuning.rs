@@ -2,7 +2,9 @@
 //!
 //! A rule's `skip_crs` list is not read, and a rule scoped to the engine `crs` changes nothing but its `scan_mode`.
 
-use crate::custom_rules::{RequestRuleContext, evaluate_condition, sorted_by_priority};
+use crate::custom_rules::{
+    RequestRuleContext, conditions_hold, evaluate_condition, sorted_by_priority,
+};
 use crate::custom_rules_v2::{TuningEffect, TuningPlan, TuningRule, TuningScope};
 
 fn lower_trim(s: &str) -> String {
@@ -53,16 +55,7 @@ pub(crate) fn scope_matches(s: &TuningScope, ctx: &RequestRuleContext) -> bool {
         return true;
     }
     let or = lower_trim(&s.logic) == "or";
-    for c in &s.conditions {
-        let m = evaluate_condition(c, ctx);
-        if or && m {
-            return true;
-        }
-        if !or && !m {
-            return false;
-        }
-    }
-    !or
+    conditions_hold(&s.conditions, or, ctx, |c| evaluate_condition(c, ctx)).0
 }
 
 /// The scan mode of a rule as this agent reads it: `semantic_only` and `crs_only`, which stored rules
