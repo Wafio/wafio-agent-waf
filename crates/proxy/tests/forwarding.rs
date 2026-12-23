@@ -99,7 +99,7 @@ async fn trusted_proxy_names_the_client_and_host_modes() {
 }
 
 #[tokio::test]
-async fn body_limit_is_400_and_never_forwarded() {
+async fn body_limit_is_413_and_never_forwarded() {
     let up = http_upstream().await;
     let port = free_port();
     let mut a = app("a1", port, &format!("http://{}", up.addr));
@@ -108,7 +108,7 @@ async fn body_limit_is_400_and_never_forwarded() {
     let resp = one(proxy, &post("/x", "text/plain", &[b'a'; 1025])).await;
     assert_eq!(
         (resp.status, resp.text().as_str(), resp.header("connection")),
-        (400, "Error when parsing request", Some("close"))
+        (413, "Request body too large", Some("close"))
     );
     // Chunked over the limit too.
     let mut raw = b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
@@ -118,13 +118,11 @@ async fn body_limit_is_400_and_never_forwarded() {
         raw.extend_from_slice(b"\r\n");
     }
     raw.extend_from_slice(b"0\r\n\r\n");
-    assert_eq!(one(proxy, &raw).await.status, 400);
+    assert_eq!(one(proxy, &raw).await.status, 413);
     settle().await;
     assert_eq!(up.accepts(), 0);
-    assert!(
-        h.events().is_empty(),
-        "the proxy answers before the handler: no decision"
-    );
+    let sizes: Vec<_> = h.events().iter().map(|e| (e.status, e.body_size)).collect();
+    assert_eq!(sizes, [(413, 1025), (413, 1536)]);
     let resp = one(proxy, &post("/x", "text/plain", &[b'a'; 1024])).await;
     assert_eq!(resp.status, 200);
     assert_eq!(up.last().body.len(), 1024);

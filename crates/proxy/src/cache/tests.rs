@@ -1280,6 +1280,7 @@ async fn a_request_that_leads_keeps_the_copy_enter_read_and_reads_nothing_again(
         disk: DiskGate::new(4, Duration::from_secs(5)),
         site_roots: DiskGate::new(4, Duration::from_secs(5)),
         cache: None,
+        spool: None,
     });
     let peer = client();
     let cx = Ctx {

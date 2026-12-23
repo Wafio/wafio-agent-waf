@@ -60,6 +60,9 @@ const FEATURE_EDGE_CACHE: &str = "edge_cache";
 /// The agent sends the paths in `proxy_config.path_upstreams` to their own backends. An older one
 /// would send them to the app's upstream.
 const FEATURE_PATH_UPSTREAMS: &str = "path_upstreams";
+/// The agent writes long request bodies to temporary files and leaves those of an app with
+/// `proxy_config.body_spool: false` in memory.
+const FEATURE_BODY_SPOOL: &str = "body_spool";
 /// Hello.features: a condition of a custom rule with `each_value` is applied.
 const FEATURE_RULE_EACH_VALUE: &str = "rule_each_value";
 
@@ -353,6 +356,7 @@ pub async fn run_waf_agent(
         FEATURE_EDGE_STATIC_FILES.into(),
         FEATURE_EDGE_CACHE.into(),
         FEATURE_PATH_UPSTREAMS.into(),
+        FEATURE_BODY_SPOOL.into(),
         FEATURE_RULE_EACH_VALUE.into(),
     ];
     // Only an agent that could use its key directory at start takes certificates: without one the
@@ -469,6 +473,8 @@ pub async fn run_waf_agent(
     if let crate::cache::CacheSetup::Ready(host) = &cache {
         opts.cache = Some(host.clone());
     }
+    let spool_limit = std::env::var("WAFIO_BODY_SPOOL_BYTES").unwrap_or_default();
+    opts.body_spool = crate::cache::body_spool(&cache, &spool_limit);
     opts.ip_rep = Some(iprep.clone());
     opts.good_bots = Some(good_bots.clone());
     opts.captcha = Some(Arc::new(Captcha {

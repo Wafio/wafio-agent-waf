@@ -549,3 +549,22 @@ fn validate_names_the_first_failing_check() {
     );
     assert!(check(r#"{"trusted_proxies":["nope"]}"#).contains("nope"));
 }
+
+#[test]
+fn body_files_stay_on_unless_an_app_turns_them_off() {
+    for raw in [
+        &b"{}"[..],
+        br#"{"body_spool":null}"#,
+        br#"{"body_spool":true}"#,
+    ] {
+        assert!(!parse_proxy_config(raw).unwrap().body_spool_off);
+    }
+    for raw in [
+        &br#"{"body_spool":false}"#[..],
+        br#"{"Body_Spool":false}"#,
+        br#"{"body_spool":false,"body_spool":null}"#,
+    ] {
+        assert!(parse_proxy_config(raw).unwrap().body_spool_off);
+    }
+    assert!(parse_proxy_config(br#"{"body_spool":"off"}"#).is_err());
+}

@@ -361,9 +361,8 @@ async fn a_waiter_with_a_cookie_does_not_queue_a_second_time() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_copy_is_sent_at_once_and_one_fetch_in_the_background_makes_it_fresh() {
-    // A life of two seconds: the copy that the refresh makes stays fresh for at least one, whatever
-    // fraction of a second it was made at, so a busy host does not turn the last look into a miss.
-    let s = numbering("public, max-age=2, stale-while-revalidate=60", spec()).await;
+    let up = then_long("public, max-age=2, stale-while-revalidate=60").await;
+    let s = site(up, spec(), |_| {}).await;
     let first = fetch(s.addr, &get("/a")).await;
     assert_eq!(
         (x_cache(&first), first.text().as_str()),
@@ -389,7 +388,7 @@ async fn a_stale_copy_is_sent_at_once_and_one_fetch_in_the_background_makes_it_f
     );
     // Only one refresh went to the application, however many were sent the stale copy.
     assert!(until(|| s.up.count() >= 2).await, "the refresh was made");
-    copies_written(s.addr).await;
+    assert!(copy_of(&s.dir.0, b"answer 2").await, "the refresh is kept");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(s.up.count(), 2);
     let fresh = fetch(s.addr, &get("/a")).await;
@@ -429,16 +428,15 @@ async fn a_request_that_cannot_fill_gets_a_stale_copy_and_starts_no_refresh() {
 async fn the_refresh_in_the_background_does_not_replay_the_conditions_of_the_visitor() {
     // The copy has no tag and no date, so there is nothing to ask about; the visitor's own
     // condition is not the cache's question.
-    let s = numbering("public, max-age=2, stale-while-revalidate=60", spec()).await;
+    let up = then_long("public, max-age=2, stale-while-revalidate=60").await;
+    let s = site(up, spec(), |_| {}).await;
     assert_eq!(x_cache(&fetch(s.addr, &get("/a")).await), "MISS");
     tokio::time::sleep(THREE_SECONDS).await;
     let r = one(s.addr, &with("/a", &["If-None-Match: *"])).await;
     assert_eq!((r.status, x_cache(&r)), (304, "STALE"));
     assert!(until(|| s.up.count() >= 2).await, "the refresh was made");
     assert!(s.up.last().header("if-none-match").is_none());
-    // The copy is written after the answer of the refresh is read, which a busy host can delay.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    copies_written(s.addr).await;
+    assert!(copy_of(&s.dir.0, b"answer 2").await, "the refresh is kept");
     let fresh = fetch(s.addr, &get("/a")).await;
     assert_eq!(
         (x_cache(&fresh), fresh.text().as_str()),
@@ -522,11 +520,13 @@ async fn an_answer_that_changed_replaces_the_copy_and_a_last_modified_asks_too()
     let n = Arc::new(AtomicUsize::new(0));
     let up = raw_upstream(move |seen| {
         let i = n.fetch_add(1, Ordering::SeqCst) + 1;
+        // The later answer is kept long: the last look does not race the end of its copy.
+        let life = if i == 1 { 2 } else { 600 };
         (
             reply_to(
                 seen,
                 "200 OK",
-                "Content-Type: text/html\r\nCache-Control: public, max-age=2\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+                &format!("Content-Type: text/html\r\nCache-Control: public, max-age={life}\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
                 format!("version {i}").as_bytes(),
             ),
             false,
@@ -649,6 +649,10 @@ async fn a_304_to_a_visitor_with_a_cookie_leaves_the_copy_as_it_is() {
     assert_eq!(s.up.count(), 2);
     assert_eq!(answer_files(&s.dir.0), files, "the copy is still there");
     // The next visitor with no cookie confirms it and renews it, which a removed copy could not.
+    // A rule of ten minutes from here on: the last look does not race the end of the renewed copy.
+    let mut long = two_second_rule();
+    long.rules[0].ttl_s = 600;
+    apply(&s.h, app_for(&s.up, s.addr.port(), Some(long)));
     let next = fetch(s.addr, &get("/a")).await;
     assert_eq!(
         (x_cache(&next), next.text().as_str()),

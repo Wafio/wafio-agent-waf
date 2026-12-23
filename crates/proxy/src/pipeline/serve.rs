@@ -19,6 +19,7 @@ use crate::proxy::Shared;
 use crate::redirect::{upstream_target, without_prefix};
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 use crate::upstream::{Forwarded, Streamed};
 use crate::websocket::Hook;
 
@@ -136,15 +137,11 @@ pub(super) fn upstream_body(
     ct_cat: &str,
     field_rules: &[RequestFieldRule],
 ) -> (Vec<u8>, Option<Vec<u8>>) {
-    if field_rules.is_empty() || body.is_empty() {
+    let encrypt = fp::filter_encrypt_rules(field_rules);
+    if encrypt.is_empty() || body.is_empty() {
         return (body, None);
     }
-    let (enc, enc_ct) = fp::transform_request_body(
-        &body,
-        raw_ct,
-        ct_cat,
-        &fp::filter_encrypt_rules(field_rules),
-    );
+    let (enc, enc_ct) = fp::transform_request_body(&body, raw_ct, ct_cat, &encrypt);
     let changed = enc_ct != raw_ct && !enc_ct.is_empty();
     (enc, changed.then_some(enc_ct))
 }
@@ -156,7 +153,7 @@ pub(super) async fn forward(
     dec: &Decision,
     plan: &Plan,
     mut pending: cache::Pending,
-    body: &[u8],
+    body: &Payload,
     ct_override: Option<&[u8]>,
 ) -> pingora::Result<Done> {
     let result = send_upstream(
@@ -327,7 +324,7 @@ pub(crate) async fn send_upstream(
     req: &InboundRequest,
     peer: &IpAddress,
     remote: &str,
-    fbody: &[u8],
+    fbody: &Payload,
     ct_override: Option<&[u8]>,
     validator: Option<&cache::Validator>,
     keep_copy: bool,
@@ -431,7 +428,7 @@ pub(crate) async fn send_upstream(
                 &target,
                 peer,
                 remote,
-                fbody,
+                fbody.len(),
                 ct_override,
             )
             .map_err(|e| ("", e.to_string()))?;

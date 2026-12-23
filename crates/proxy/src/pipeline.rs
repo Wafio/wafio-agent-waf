@@ -1,11 +1,13 @@
-//! One request of one app, after the route read its head and the whole body (route.rs; an app in
-//! maintenance mode answered at the head and never gets here). Order:
+//! One request of one app, after the route read its head and body (route.rs; an app in maintenance
+//! mode answered at the head and never gets here, and a body over a limit comes with its first
+//! bytes only, to be refused). Order:
 //! challenge verify endpoint, path-encoding reject, IP reputation gate,
 //! challenge gate (skipped only for a WebSocket handshake this route takes over), decrypt field
 //! rules, body inspection, Analyze, verdict merge, block page / rule challenge / monitor, then
 //! WebSocket takeover, main host redirect, the app's folder of static files, FastCGI or HTTP
 //! upstream. Detection runs via `run_detection` (16 MiB stack).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -20,7 +22,7 @@ use wafio_domain::ip_address::IpAddress;
 use wafio_domain::{AnalysisResult, IncomingRequest};
 
 use crate::cache;
-use crate::config::{AppAnalysisSetup, Route};
+use crate::config::{AppAnalysisSetup, Route, Target};
 use crate::decision::{
     AnalysisRequest, DecisionEvent, REQUEST_BODY_CAPTURE_LIMIT, Verdict, canonical_content_type,
     emit_decision_event, first_header_value, now_unix,
@@ -30,11 +32,13 @@ use crate::proxy::Shared;
 use crate::redirect::outside_prefix;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::{self, Payload, Refused};
 use crate::websocket::{WsPlan, route_accepts_websocket};
 
 mod gate;
 mod serve;
 
+pub(crate) use gate::is_verify_post;
 pub(crate) use serve::send_upstream;
 
 /// How a request ended.
@@ -95,6 +99,25 @@ fn rules_for_request_path(exec: &AppAnalysisSetup, req: &InboundRequest) -> Vec<
         .collect()
 }
 
+/// Whether a `decrypt_aes` rule can apply to this request. The policy limit then counts the
+/// plaintext, which is shorter than what the client sends.
+pub(crate) fn may_decrypt(route: &Route, method: &[u8], forward_path: &[u8]) -> bool {
+    let excs = &route.analysis.analyze.path_exceptions;
+    let decrypts = |r: &wafio_engine_rules::PathFieldRule| {
+        r.action == "decrypt_aes" && fp::allows_method(&r.methods, method)
+    };
+    if !excs.iter().flat_map(|e| &e.field_rules).any(decrypts) {
+        return false;
+    }
+    // A FastCGI request also takes the rules of the script it runs, which the head does not name.
+    matches!(route.backend(forward_path).target, Target::Fcgi(_))
+        || wafio_engine_rules::find_exception_for_forwarded_path_with_field_rules(
+            forward_path,
+            excs,
+        )
+        .is_some_and(|e| e.field_rules.iter().any(decrypts))
+}
+
 /// JA4 and JA3 of the client. The JA4 of a handshake the agent terminated wins; otherwise they
 /// come from the headers of a proxy in front. When the agent is the edge of the app, a client
 /// could write them itself, so they count only from a peer the route trusts as a proxy.
@@ -125,6 +148,7 @@ fn read_client_fingerprints(
 /// What detection produced: the body variables and the verdict.
 struct Detection {
     body: Vec<u8>,
+    size: usize,
     raw_ct: Vec<u8>,
     ct_cat: String,
     notes: Vec<String>,
@@ -138,38 +162,38 @@ fn detect(
     route: &Route,
     req: &InboundRequest,
     mut body: Vec<u8>,
+    mut size: usize,
     field_rules: &[RequestFieldRule],
     remote: &str,
     peer: &IpAddress,
 ) -> Detection {
     let exec = &route.analysis;
     let (mut raw_ct, mut ct_cat) = (Vec::new(), String::new());
-    let (mut scan, mut skipped, mut notes, mut preview) =
-        (Vec::new(), String::new(), Vec::new(), None);
-    if !body.is_empty() {
+    // What the engines read where it is not the body itself: a decoded copy, or nothing of a
+    // binary upload. The body is in memory once.
+    let mut view = None;
+    let (mut skipped, mut notes, mut preview) = (String::new(), Vec::new(), None);
+    let whole = body.len() == size;
+    if size > 0 {
         raw_ct = req.content_type.clone();
         ct_cat = String::from_utf8_lossy(&canonical_content_type(&raw_ct)).into_owned();
+    }
+    if !body.is_empty() {
         // decrypt_aes rules before inspection: the WAF sees plaintext.
-        if !field_rules.is_empty() {
-            let (dec, dec_ct) = fp::transform_request_body(
-                &body,
-                &raw_ct,
-                &ct_cat,
-                &fp::filter_decrypt_rules(field_rules),
-            );
+        let decrypt = fp::filter_decrypt_rules(field_rules);
+        if !decrypt.is_empty() {
+            let (dec, dec_ct) = fp::transform_request_body(&body, &raw_ct, &ct_cat, &decrypt);
             if dec_ct != raw_ct {
                 raw_ct = dec_ct;
                 ct_cat = String::from_utf8_lossy(&canonical_content_type(&raw_ct)).into_owned();
             }
             body = dec;
         }
-        let decrypt = fp::filter_decrypt_rules(field_rules);
         let transform =
             |decoded: Vec<u8>| fp::transform_request_body(&decoded, &raw_ct, &ct_cat, &decrypt).0;
         let opt = Options {
             output_limit: decoded_size_cap(route.proxy_config.max_body_bytes),
-            transform: (!field_rules.is_empty())
-                .then_some(&transform as &dyn Fn(Vec<u8>) -> Vec<u8>),
+            transform: (!decrypt.is_empty()).then_some(&transform as &dyn Fn(Vec<u8>) -> Vec<u8>),
         };
         let bi = inspect(&body, &raw_ct, &req.headers, &opt);
         let preview_category = if bi.kind == BODY_KIND_TEXT && !bi.sniffed.is_empty() {
@@ -190,9 +214,15 @@ fn detect(
                 fp::redact_body_preview(p, &preview_category, field_rules)
             });
         }
-        scan = bi_scan.to_vec();
         skipped = bi.skipped;
         notes = bi.notes;
+        if bi.decoded || bi.scan.is_none() {
+            view = Some(bi.scan.map(Cow::into_owned).unwrap_or_default());
+        }
+    }
+    // Decryption changes the length of a body that is here whole.
+    if whole {
+        size = body.len();
     }
     let (ja4, ja3) = read_client_fingerprints(req, route, peer);
     let mut dreq = IncomingRequest {
@@ -204,8 +234,7 @@ fn detect(
         remote_address: remote.as_bytes().to_vec(),
         client_forwarded: remote != peer.to_string(),
         host: req.host.clone(),
-        body: scan,
-        body_size: body.len() as i64,
+        body_size: size as i64,
         content_type: raw_ct.clone(),
         body_scan_skipped: skipped,
         user_agent: if req.user_agent.is_empty() {
@@ -217,7 +246,10 @@ fn detect(
         ja3,
         ..Default::default()
     };
-    dreq.content_scan_body = Some(body);
+    match view {
+        Some(view) => (dreq.body, dreq.content_scan_body) = (view, Some(body)),
+        None => dreq.body = body,
+    }
     let t = Instant::now();
     let verdict = wafio_application::analyze(&dreq, &exec.analyze);
     // The final verdict is reported once, after every deferred adjustment.
@@ -252,7 +284,8 @@ fn detect(
         );
     }
     Detection {
-        body: dreq.content_scan_body.take().unwrap_or_default(),
+        body: dreq.content_scan_body.take().unwrap_or(dreq.body),
+        size,
         raw_ct,
         ct_cat,
         notes,
@@ -383,19 +416,27 @@ struct Decision {
     block_status: i64,
 }
 
-/// One request.
+/// One request. `size` is the length of its body; `body` is shorter where the route refused it
+/// for that length without reading it all. A body in a file is read back for what looks at it and
+/// goes to the application from the file.
 pub(crate) async fn handle(
     shared: &Arc<Shared>,
     route: &Arc<Route>,
     mut req: InboundRequest,
-    body: Vec<u8>,
+    body: Payload,
+    size: usize,
     peer_ip: Option<IpAddr>,
 ) -> pingora::Result<Done> {
     let started = Instant::now();
     let peer = tcp_peer_address(peer_ip);
     let remote = effective_client_ip(&peer, &req.lines, &route.proxy_config);
 
-    if gate::is_verify_post(&req) {
+    if is_verify_post(&req.method, &req.forward_path) {
+        // The room is held until the answer is made.
+        let (body, _file, _room) = match body.into_memory().await {
+            Ok(loaded) => loaded,
+            Err(why) => return answer(no_room(route, &why)),
+        };
         return answer(gate::verify_post(shared, route, &req, body, &peer, &remote).await);
     }
 
@@ -403,7 +444,7 @@ pub(crate) async fn handle(
     let c = Call::new(shared, route, &req, &peer, &remote, started, ws);
     let bad_path = gate::has_bad_path_escape(&c);
     if bad_path && c.mode == "block" {
-        return answer(gate::reject_bad_path(&c, body.len()));
+        return answer(gate::reject_bad_path(&c, size));
     }
     let notes = match gate::ip_reputation(&c) {
         ControlFlow::Break(r) => return answer(r),
@@ -417,12 +458,26 @@ pub(crate) async fn handle(
     // The call borrowed the request; it is built again around the request that now has its script.
     let c = Call::new(shared, route, &req, &peer, &remote, started, ws);
     let field_rules = rules_for_request_path(&route.analysis, &req);
+    let (body, file, room) = match body.into_memory().await {
+        Ok(loaded) => loaded,
+        Err(why) => return answer(no_room(route, &why)),
+    };
     let weight = body.len();
-    let body_read = weight > 0;
-    let det = crate::run_detection_async(weight, || {
-        detect(route, &req, body, &field_rules, &remote, &peer)
+    let whole = weight >= size;
+    let body_read = size > 0;
+    let mut det = crate::run_detection_async(weight, || {
+        detect(route, &req, body, size, &field_rules, &remote, &peer)
     })
     .await;
+    // A body in a file goes to the application from there and leaves memory now, unless a rule
+    // of the path rewrites it.
+    // shortcut: a rewritten body is sent from memory and no longer counted; write it back to a
+    // file when apps with such rules get large uploads.
+    let file = file.filter(|_| !rewrites_body(&field_rules));
+    match (&file, room) {
+        (Some(file), Some(room)) => file.recycle(std::mem::take(&mut det.body), room),
+        (_, room) => drop(room),
+    }
     let verdict = &det.verdict;
     let mut dec = gate::decide(&c, &det, bad_path, &notes);
     if dec.verdict.action == "block" && c.mode == "block" {
@@ -436,6 +491,11 @@ pub(crate) async fn handle(
     }
     if dec.verdict.action == "block" && c.mode == "monitor" {
         dec.verdict.action = "monitor".into();
+    }
+
+    // Only the length of a partial body is known to the verdict, so it must not travel on.
+    if !whole {
+        return answer(OutboundResponse::error(403, "Forbidden"));
     }
 
     // A path outside the app's path prefix that no other backend has is nobody's: `404`, for a
@@ -463,9 +523,26 @@ pub(crate) async fn handle(
     if let Some(hit) = serve::take_turn(&c, &dec, &plan, &mut pending).await {
         return answer(hit);
     }
-    let (body, ct_override) =
-        serve::upstream_body(det.body, &det.raw_ct, &det.ct_cat, &field_rules);
+    let (body, ct_override) = match file {
+        Some(file) => (Payload::File(file), None),
+        None => {
+            let (body, ct) = serve::upstream_body(det.body, &det.raw_ct, &det.ct_cat, &field_rules);
+            (Payload::Memory(body), ct)
+        }
+    };
     serve::forward(&c, &dec, &plan, pending, &body, ct_override.as_deref()).await
+}
+
+/// Whether a field rule changes the body: the application then gets other bytes than arrived.
+fn rewrites_body(field_rules: &[RequestFieldRule]) -> bool {
+    !fp::filter_decrypt_rules(field_rules).is_empty()
+        || !fp::filter_encrypt_rules(field_rules).is_empty()
+}
+
+/// The answer when a body in a file cannot be read back.
+fn no_room(route: &Route, why: &Refused) -> OutboundResponse {
+    spool::warn_refused(&route.app_id, why);
+    OutboundResponse::error(503, "No room for the request body")
 }
 
 #[cfg(test)]

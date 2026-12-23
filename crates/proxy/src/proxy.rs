@@ -20,6 +20,7 @@ use crate::edge_stats::{CompressionCounters, EdgeStats};
 use crate::https::{RedirectTarget, TLS_HANDSHAKE_TIMEOUT};
 use crate::listeners::{ROUTE_DRAIN_GRACE, RouteManager, RouteSpec, Serves};
 use crate::route::CONNECTION_LIMIT;
+use crate::spool::{BodySpool, Spool};
 use crate::static_files::{DISK_DEADLINE, DiskGate};
 
 /// Process-wide dependencies, set once at start.
@@ -48,6 +49,8 @@ pub struct ProxyOptions {
     /// The cache directory the apps with a response cache keep their copies in; `None` = no app
     /// has a cache, whatever its bundle says.
     pub cache: Option<Arc<CacheHost>>,
+    /// Where request bodies too long for memory go; `None` = every body stays in memory.
+    pub body_spool: Option<BodySpool>,
 }
 
 impl ProxyOptions {
@@ -63,6 +66,7 @@ impl ProxyOptions {
             connection_limit: CONNECTION_LIMIT,
             disk_slots: DiskGate::default_slots(),
             cache: None,
+            body_spool: None,
         }
     }
 }
@@ -87,6 +91,8 @@ pub(crate) struct Shared {
     pub site_roots: DiskGate,
     /// The directory of the response caches.
     pub cache: Option<Arc<CacheHost>>,
+    /// Where request bodies too long for memory go.
+    pub spool: Option<Arc<Spool>>,
 }
 
 pub struct Proxy {
@@ -116,6 +122,7 @@ impl Proxy {
             disk: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
             site_roots: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
             cache: opts.cache,
+            spool: opts.body_spool.map(Spool::new),
         });
         Proxy {
             shared: shared.clone(),

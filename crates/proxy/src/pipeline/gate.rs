@@ -43,8 +43,8 @@ pub(super) struct IpRepNotes {
     pub unchallenged: Vec<u8>,
 }
 
-pub(super) fn is_verify_post(req: &InboundRequest) -> bool {
-    req.forward_path == VERIFY_ENDPOINT_PATH.as_bytes() && req.method == b"POST"
+pub(crate) fn is_verify_post(method: &[u8], forward_path: &[u8]) -> bool {
+    forward_path == VERIFY_ENDPOINT_PATH.as_bytes() && method == b"POST"
 }
 
 /// The challenge verify POST, answered before any inspection.
@@ -276,7 +276,7 @@ pub(super) fn decide(c: &Call, det: &Detection, bad_path: bool, notes: &IpRepNot
         remote_address: c.remote.as_bytes().to_vec(),
         user_agent: c.req.user_agent.clone(),
         headers: c.req.headers.clone(),
-        body_size: det.body.len() as i64,
+        body_size: det.size as i64,
         body_preview_source: det.preview.clone(),
         coverage: crate::decision::event_coverage(verdict),
     };

@@ -175,7 +175,7 @@ async fn connection_close_ends_the_pipeline() {
     assert_eq!(up.count(), 2, "/c is never read");
 }
 
-/// A request the listener refuses (body over `max_body_bytes`: 400) ends the pipeline.
+/// A request the listener refuses (body over `max_body_bytes`: 413) ends the pipeline.
 #[tokio::test]
 async fn a_limit_error_ends_the_pipeline_after_the_requests_before_it() {
     let up = echo_upstream().await;
@@ -191,7 +191,7 @@ async fn a_limit_error_ends_the_pipeline_after_the_requests_before_it() {
         .unwrap();
     assert_eq!(read_reply(&mut c.0).await.unwrap().text(), "/a|");
     let r = read_reply(&mut c.0).await.unwrap();
-    assert_eq!(r.status, 400);
+    assert_eq!(r.status, 413);
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(3), c.0.read_to_end(&mut rest)).await;
     assert!(

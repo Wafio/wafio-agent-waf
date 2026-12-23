@@ -19,6 +19,7 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType};
 use tokio::sync::OwnedSemaphorePermit;
 use wafio_agent_io::client_ip::{is_client_address_header, outgoing_forwarded_for};
+use wafio_agent_io::fastcgi_client::BodyPieces;
 use wafio_bytetext::strings::trim_whitespace;
 use wafio_domain::ip_address::IpAddress;
 
@@ -26,6 +27,7 @@ use crate::config::{HttpTarget, Route};
 use crate::proxy::Shared;
 use crate::request::{InboundRequest, title_case_header_key};
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 
 /// The upstream request header: the special headers apart from the other lines.
 #[derive(Debug, Default)]
@@ -205,7 +207,7 @@ pub(crate) fn upstream_request(
     target: &[u8],
     peer: &IpAddress,
     remote: &str,
-    body: &[u8],
+    body_len: usize,
     forward_ct: Option<&[u8]>,
 ) -> pingora::Result<RequestHeader> {
     let mut u = UpstreamHeaders::copy_of(req);
@@ -319,12 +321,12 @@ pub(crate) fn upstream_request(
     }
     // The length comes from the body, except for a bodyless GET/HEAD, which keeps the client's `Content-Length`
     // text (`00` goes out as `00`; 0 for an emptied chunked body). Setting it swap-deletes `Transfer-Encoding`.
-    if !body.is_empty() || !(req.method == b"GET" || req.method == b"HEAD") {
-        u.content_length = Some(body.len().to_string().into_bytes());
+    if body_len > 0 || !(req.method == b"GET" || req.method == b"HEAD") {
+        u.content_length = Some(body_len.to_string().into_bytes());
         UpstreamHeaders::del_all(&mut u.header_lines, b"Transfer-Encoding");
     }
     let cl = u.content_length.clone();
-    let mut head = u.build(&req.method, target, cl.as_deref(), body.len())?;
+    let mut head = u.build(&req.method, target, cl.as_deref(), body_len)?;
     if req.proto_pre11 {
         // The request protocol is kept: an HTTP/1.0 request goes to the upstream as HTTP/1.0.
         head.set_version(Version::HTTP_10);
@@ -451,6 +453,9 @@ pub(crate) enum Forwarded {
     Stream(Box<Streamed>),
 }
 
+/// The most of a request body handed to the upstream session in one write.
+const SEND_PIECE: usize = 64 << 10;
+
 /// One exchange: the response read whole, or with `stream` its head only when the body has no
 /// length up front or is longer than [`whole_limit`]. `sent` is set once the request went out whole.
 async fn exchange(
@@ -458,14 +463,29 @@ async fn exchange(
     route: &Route,
     peer: &HttpPeer,
     head: &RequestHeader,
-    body: &[u8],
+    body: &Payload,
     stream: bool,
     sent: &AtomicBool,
 ) -> pingora::Result<Exchange> {
     let (mut up, _reused) = shared.connector.get_http_session(peer).await?;
     up.write_request_header(Box::new(head.clone())).await?;
-    if !body.is_empty() {
-        up.write_request_body(body.to_vec().into(), true).await?;
+    // The session takes owned bytes: a piece at a time, so a large body is not in memory twice.
+    // A body in a file is read a piece at a time too.
+    let mut at = 0;
+    while at < body.len() {
+        let read = |e| Error::explain(ErrorType::ReadError, format!("request body file: {e}"));
+        let piece = body.piece(at).await.map_err(read)?;
+        if piece.is_empty() {
+            return Err(Error::explain(
+                ErrorType::ReadError,
+                "request body ended early",
+            ));
+        }
+        for part in piece.chunks(SEND_PIECE) {
+            at += part.len();
+            up.write_request_body(Bytes::copy_from_slice(part), at == body.len())
+                .await?;
+        }
     }
     up.finish_request_body().await?;
     sent.store(true, Ordering::Relaxed);
@@ -547,7 +567,7 @@ pub(crate) async fn forward_http(
     route: &Route,
     t: &HttpTarget,
     head: RequestHeader,
-    body: &[u8],
+    body: &Payload,
     stream: bool,
 ) -> Result<Forwarded, String> {
     // The connection cap and the wait for a free slot (0 = no wait): no slot is an error.

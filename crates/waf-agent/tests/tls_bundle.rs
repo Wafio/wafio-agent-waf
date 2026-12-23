@@ -1104,12 +1104,12 @@ impl AgentControl for Fake {
             server_time_unix: 1,
             heartbeat_seconds: 30,
         };
-        tx.send(Ok(ServerMessage {
-            kind: Some(In::Welcome(w)),
-        }))
-        .await
-        .unwrap();
-        let _ = self.conns.send(Conn::new(req.into_inner(), tx));
+        // The Hello first, as the control plane does: the start probe closes on the Welcome.
+        let mut conn = Conn::new(req.into_inner(), tx);
+        let hello = conn.read().await;
+        conn.backlog.push_back(hello);
+        conn.send(In::Welcome(w)).await;
+        let _ = self.conns.send(conn);
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 

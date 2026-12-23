@@ -23,6 +23,7 @@
 //! the whole body, so a second copy could run a POST twice. Request headers are `(name, value)` lines,
 //! grouped by exact name in first-appearance order.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -548,7 +549,7 @@ impl FastCgiConnectionPool {
         host: &[u8],
         remote_addr: &[u8],
         headers: &HeaderLines,
-        body: &[u8],
+        body: &(impl BodyPieces + ?Sized),
     ) -> Result<FastCgiReply, String> {
         // Random on a kept connection: the reply to a request smuggled in a body carries an id its
         // sender chose, and it must not match the id of a later request.
@@ -594,7 +595,7 @@ impl FastCgiConnectionPool {
         host: &[u8],
         remote_addr: &[u8],
         headers: &HeaderLines,
-        body: &[u8],
+        body: &(impl BodyPieces + ?Sized),
     ) -> Result<(), String> {
         let deadline = self.deadline(self.timeouts.write);
         let joined = |name: &[u8]| -> Vec<u8> {
@@ -631,8 +632,17 @@ impl FastCgiConnectionPool {
         )
         .await?;
         send_empty_record(w, deadline, req_id, FCGI_PARAMS).await?;
-        if !body.is_empty() {
-            send_record(w, deadline, req_id, FCGI_STDIN, body).await?;
+        let mut at = 0;
+        while at < body.len() {
+            let piece = body
+                .piece(at)
+                .await
+                .map_err(|e| format!("fcgi: read the request body: {e}"))?;
+            if piece.is_empty() {
+                return Err("fcgi: the request body ended early".into());
+            }
+            at += piece.len();
+            send_record(w, deadline, req_id, FCGI_STDIN, &piece).await?;
         }
         send_empty_record(w, deadline, req_id, FCGI_STDIN).await
     }
@@ -679,6 +689,30 @@ impl FastCgiConnectionPool {
                 _ => {}
             }
         }
+    }
+}
+
+/// A request body the client sends a piece at a time.
+pub trait BodyPieces: Sync {
+    fn len(&self) -> usize;
+
+    /// The bytes from `at` on, as many as are at hand; empty only past the end.
+    fn piece(&self, at: usize) -> impl Future<Output = io::Result<Cow<'_, [u8]>>> + Send;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A body in memory is one piece.
+impl<T: AsRef<[u8]> + Sync + ?Sized> BodyPieces for T {
+    fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    async fn piece(&self, at: usize) -> io::Result<Cow<'_, [u8]>> {
+        let body = self.as_ref();
+        Ok(Cow::Borrowed(&body[at.min(body.len())..]))
     }
 }
 

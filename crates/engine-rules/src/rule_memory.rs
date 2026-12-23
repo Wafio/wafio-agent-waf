@@ -10,9 +10,10 @@ pub const RULE_MEMORY_BYTES: usize = 192 << 20;
 /// The room for long bodies.
 pub static RULE_MEMORY: RuleMemory = RuleMemory::new(RULE_MEMORY_BYTES, Duration::from_millis(200));
 
-/// Run when a share of [`RELEASE_FROM`] or more is given back, after what it covered was freed. The
-/// agent sets it to hand those pages back to the system: an allocator keeps them for a while, and
-/// under load that is several times what is in use.
+/// Run after the memory a long body took was freed: when a share of [`RELEASE_FROM`] or more is
+/// given back here, and by the proxy when it is done with a body long enough to have pages of its
+/// own. The agent sets it to hand those pages back to the system: an allocator keeps them for a
+/// while, and under load that is several times what is in use.
 pub static AFTER_BODY: OnceLock<fn()> = OnceLock::new();
 
 /// The smallest share whose pages are handed back. The next body pays a page fault for each page that

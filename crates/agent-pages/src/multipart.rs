@@ -355,6 +355,8 @@ pub struct Reader<'a> {
     closing_boundary: Vec<u8>,
     opening_boundary: Vec<u8>,
     parts_seen: usize,
+    /// What [`Self::next_preview_part`] holds of a field's body; `usize::MAX`: every body whole.
+    field_keep: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -368,6 +370,7 @@ impl<'a> Reader<'a> {
             closing_boundary: b[2..].to_vec(),
             opening_boundary: b[2..b.len() - 2].to_vec(),
             parts_seen: 0,
+            field_keep: usize::MAX,
         }
     }
 
@@ -409,6 +412,15 @@ impl<'a> Reader<'a> {
             self.newline_boundary.remove(0);
         }
         rest == self.nl.as_slice()
+    }
+
+    /// [`Self::next_decoded_part`] that copies no file: of a field's body the first `keep` bytes
+    /// (a quoted-printable one whole, as decoding shortens it), of a file's none.
+    pub fn next_preview_part(&mut self, keep: usize) -> Result<Option<BodyPart>, String> {
+        self.field_keep = keep;
+        let part = self.next_decoded_part();
+        self.field_keep = usize::MAX;
+        part
     }
 
     /// Ok(None) at the final boundary.
@@ -560,31 +572,35 @@ impl<'a> Reader<'a> {
     }
 
     fn begin_part(&mut self) -> Result<BodyPart, String> {
-        let mut header = self.read_part_headers()?;
-        let (raw, raw_err) = self.read_part_data();
-        let qp = header
+        let mut part = BodyPart {
+            header: self.read_part_headers()?,
+            body: Vec::new(),
+            error: None,
+        };
+        let qp = part
+            .header
             .get(b"Content-Transfer-Encoding".as_slice())
             .and_then(|v| v.first())
             .is_some_and(|v| wafio_bytetext::strings::eq_ignore_case(v, b"quoted-printable"));
+        let keep = match self.field_keep {
+            usize::MAX => usize::MAX,
+            _ if !part.client_file_name().is_empty() => 0,
+            _ if qp => usize::MAX,
+            keep => keep,
+        };
+        let (raw, raw_err) = self.read_part_data(keep);
         if !qp {
-            return Ok(BodyPart {
-                header,
-                body: raw,
-                error: raw_err,
-            });
+            (part.body, part.error) = (raw, raw_err);
+            return Ok(part);
         }
-        header.remove(b"Content-Transfer-Encoding".as_slice());
-        let (body, err) = qp_decode(&raw, raw_err);
-        Ok(BodyPart {
-            header,
-            body,
-            error: err,
-        })
+        part.header.remove(b"Content-Transfer-Encoding".as_slice());
+        (part.body, part.error) = qp_decode(&raw, raw_err);
+        Ok(part)
     }
 
     // Over the buffered rest of the body: the part's raw bytes and the error
-    // ending them (None = boundary reached, EOF).
-    fn read_part_data(&mut self) -> (Vec<u8>, Option<String>) {
+    // ending them (None = boundary reached, EOF). At most `keep` of the bytes are copied.
+    fn read_part_data(&mut self, keep: usize) -> (Vec<u8>, Option<String>) {
         let mut data = Vec::new();
         let mut total = 0usize;
         let mut read_err = false;
@@ -602,7 +618,7 @@ impl<'a> Reader<'a> {
                 read_err = true;
                 continue;
             }
-            data.extend_from_slice(&peek[..n]);
+            data.extend_from_slice(&peek[..n.min(keep - data.len())]);
             self.pos += n;
             total += n;
             match end {
@@ -911,6 +927,22 @@ mod tests {
         );
         assert!(bad.next_decoded_part().is_err());
         assert!(Reader::new(b"--\r\n", b"").next_decoded_part().is_err());
+    }
+
+    #[test]
+    fn a_preview_part_holds_no_file_and_the_start_of_a_field() {
+        let body = b"--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\nfile bytes\r\n--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--XX\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx=3Dyz\r\n--XX\r\nContent-Disposition: form-data; name=\"cut\"\r\n\r\nno end";
+        let mut r = Reader::new(body, b"XX");
+        let mut part = || r.next_preview_part(3).unwrap().unwrap();
+        assert_eq!(part().body, b"");
+        assert_eq!(part().body, b"hel");
+        assert_eq!(part().body, b"x=yz", "decoded from all of it");
+        let cut = part();
+        assert_eq!(
+            (cut.body.as_slice(), cut.read_error_within(3)),
+            (&b"no "[..], None)
+        );
+        assert!(cut.error.is_some());
     }
 
     #[test]
