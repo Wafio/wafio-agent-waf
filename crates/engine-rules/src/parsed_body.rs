@@ -127,6 +127,11 @@ impl RuleBody {
         self.0.withheld.store(true, Ordering::Relaxed);
     }
 
+    /// Whether a script was refused the document.
+    pub fn refused(&self) -> bool {
+        self.0.withheld.load(Ordering::Relaxed)
+    }
+
     /// The length of the body as it is read.
     pub fn len(&self) -> usize {
         self.0.raw.len()

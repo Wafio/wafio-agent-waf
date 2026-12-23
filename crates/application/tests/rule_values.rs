@@ -2,12 +2,14 @@
 //! value in it. With `each_value`, a rule that blocks or logs also holds a condition that looks for
 //! something for any one value. What says that a value is missing or short reads every value too.
 
-use wafio_application::{AnalyzeConfig, analyze};
+use std::sync::Arc;
+
+use wafio_application::{AnalyzeConfig, ScriptRunner, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
 use wafio_engine_fake::FakeEngine;
 use wafio_engine_rules::{
-    CustomGuiRule, RuleCondition, SemanticPoliciesConfig, TRANSFORMS_HOOK, TuningEffect,
-    TuningRule, TuningScope,
+    CustomGuiRule, CustomScriptRule, RequestRuleContext, RuleCondition, ScriptBudget, ScriptResult,
+    SemanticPoliciesConfig, TRANSFORMS_HOOK, TuningEffect, TuningRule, TuningScope,
 };
 
 fn condition(field: &str, operator: &str, value: &str) -> RuleCondition {
@@ -462,6 +464,45 @@ fn an_exemption_does_not_rest_on_a_long_text_that_was_not_read() {
         ..Default::default()
     };
     assert_eq!(analyze(&req, &cfg).action, "block");
+}
+
+/// A script that asks for the document and is not given it.
+struct Refused;
+
+impl ScriptRunner for Refused {
+    fn run_script_rules(&self, ctx: &RequestRuleContext, _: ScriptBudget) -> ScriptResult {
+        let body = ctx.parsed.as_ref().expect("a body");
+        body.json();
+        body.withhold();
+        ScriptResult::default()
+    }
+}
+
+#[test]
+fn a_document_a_script_is_refused_is_blocked_only_by_policy() {
+    wafio_engine_api::install(&FakeEngine);
+    let req = request("", &[], r#"{"a":1}"#);
+    for (policy, action) in [("block", "block"), ("log", "log")] {
+        let cfg = AnalyzeConfig {
+            custom_script_rules: vec![CustomScriptRule {
+                id: "s".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            script_runner: Some(Arc::new(Refused)),
+            semantic_policies: Some(SemanticPoliciesConfig {
+                on_uninspected: policy.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = analyze(&req, &cfg);
+        assert_eq!(
+            (v.action.as_str(), v.coverage.as_str()),
+            (action, "rule_body_unread"),
+            "{policy}"
+        );
+    }
 }
 
 #[test]

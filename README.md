@@ -384,12 +384,13 @@ Regex conditions have two budgets for one request. Text of a JSON body is matche
 about one unit a byte of each text it reads. A condition that also tests the single values reads their bytes too, so 64 to
 128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more, and its own matcher
 then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A condition on JSON text
-that cannot be paid for does not hold and the decision carries `regex_budget`, which only logs. On a body over 64 KiB, a
-rule that blocks, challenges or logs reads such a target as if nothing of the body had been read, so a condition that says
-what a value is not still holds. All other text has 512 Ki, counted as compiled instructions times bytes read: past it the
-decision carries `regex_budget`, a GUI `allow` rule does not apply, and `on_uninspected: block` may block. Testing single
-values has a budget too, about two million short values for one request. Past it conditions compare the joined text only
-and the decision carries `rule_value_limit`, which only logs.
+that cannot be paid for does not hold and the decision carries `regex_budget`. On a body up to 64 KiB this counts as any
+other text that could not be paid for: a GUI `allow` rule does not apply and `on_uninspected: block` may block. On a body
+over 64 KiB it only logs, and a rule that blocks, challenges or logs reads such a target as if nothing of the body had
+been read, so a condition that says what a value is not still holds. All other text has 512 Ki, counted as compiled
+instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does not apply, and
+`on_uninspected: block` may block. Testing single values has a budget too, about two million short values for one
+request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only logs.
 
 ## Script rules
 
@@ -407,12 +408,15 @@ causes (an error, a limit or a panic) may be raised to a block by `on_uninspecte
 (the deadline, the budget) never is. A script that read the JSON of a body over 64 KiB is only logged when it does not
 finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script.
 
-A script rule that does not finish on a JSON body over 64 KiB runs once more with nothing of the body read, in 15 ms of
-its own for all such runs of a request, and a `block` or `log` verdict from that run stands. `waf_json()` of a document
-of more than 262,144 members and elements returns nothing, since it cannot fit the memory limit of a script. A document
-over 64 KiB is converted only while the process holds at most 4 MiB of such documents, counted as sent; past that
-`waf_json()` returns nothing too. In both cases the decision carries `rule_body_unread`. Nothing a script does changes
-the request: the variables are copies and the `waf_*` builtins only read.
+`waf_json()` of a document of more than 262,144 members and elements returns nothing, since it cannot fit the memory
+limit of a script. A document over 64 KiB is converted only while the process holds at most 4 MiB of such documents,
+counted as sent; past that `waf_json()` returns nothing too. In both cases the decision carries `rule_body_unread`, and
+`on_uninspected: block` blocks it.
+
+A script rule that was not given the document, or that does not finish on a JSON body over 64 KiB, runs once more with
+nothing of the body read, in 15 ms of its own for all such runs of a request. The stronger verdict of the two runs counts,
+an `allow` only when both allow. A second run that does not finish counts as any script that did not finish. Nothing a
+script does changes the request: the variables are copies and the `waf_*` builtins only read.
 
 ## Without an engine
 

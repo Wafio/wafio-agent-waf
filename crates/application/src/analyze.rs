@@ -258,7 +258,10 @@ impl Defers {
         }
         let body_unread =
             !self.rule_body_owned && self.rule_body.as_ref().is_some_and(RuleBody::unread);
-        if let Some(floor) = self.floor {
+        if let Some(mut floor) = self.floor {
+            floor.document_refused = floor.action == UNINSPECTED_POLICY_BLOCK
+                && !self.rule_body_owned
+                && self.rule_body.as_ref().is_some_and(RuleBody::refused);
             floor.apply(&mut result);
         }
         if let Some(marker) = &self.marker
@@ -299,7 +302,7 @@ impl Defers {
                 result.match_detail.extend_from_slice(&scan.match_detail);
             }
         }
-        // These only log: none of them raises what `on_uninspected` blocks.
+        // These marks only log: what `on_uninspected: block` blocks is the floor's to say.
         let budgets = self.body_budgets.as_deref();
         if self.regex_budget || budgets.is_some_and(|b| b.regex().exhausted()) {
             mark_rules_incomplete(&mut result, COVERAGE_FLAG_REGEX_BUDGET);
