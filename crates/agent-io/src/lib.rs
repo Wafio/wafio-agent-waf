@@ -11,6 +11,8 @@ pub mod ip_jail_guard;
 pub mod metrics;
 mod sha1;
 pub mod store_limits;
+#[cfg(test)]
+mod test_dir;
 pub mod url_parse;
 pub mod utf8;
 pub mod websocket_config;

@@ -127,8 +127,7 @@ impl Drop for Kill {
 
 #[test]
 fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
-    let dir: PathBuf = std::env::temp_dir().join(format!("wafio-ops-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::Scratch::new(&format!("wafio-ops-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("state")).unwrap();
     let data = dir.join("data.txt");
     std::fs::write(&data, "x\n").unwrap();
@@ -184,7 +183,7 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
             pid_file.to_str().unwrap(),
         ])
         .env("NOTIFY_SOCKET", &notify_path)
-        .env("RUNTIME_DIRECTORY", &dir)
+        .env("RUNTIME_DIRECTORY", dir.as_os_str())
         // A key directory of its own: the fixed one may belong to an agent installed on this host.
         .env("WAFIO_TEST_TLS_DIR", dir.join("tls"))
         .env("WAFIO_METRICS_ADDR", format!("127.0.0.1:{metrics}"))
@@ -283,14 +282,11 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
         "successor did not exit on SIGTERM"
     );
     assert!(TcpStream::connect(("127.0.0.1", listen)).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn refuses_to_start_without_cache_or_control_plane() {
-    let dir = std::env::temp_dir().join(format!("wafio-ops-nocache-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::Scratch::new(&format!("wafio-ops-nocache-{}", std::process::id()));
     let data = dir.join("data.txt");
     std::fs::write(&data, "x\n").unwrap();
     let d = data.to_str().unwrap();
@@ -377,15 +373,13 @@ fn refuses_to_start_without_cache_or_control_plane() {
         ),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A path in a fresh directory that holds no library: naming it keeps a library installed on this host out of the probe.
-fn absent_library(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafio-ops-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("no-engine.so")
+fn absent_library(tag: &str) -> (common::Scratch, PathBuf) {
+    let dir = common::Scratch::new(&format!("wafio-ops-{tag}-{}", std::process::id()));
+    let lib = dir.join("no-engine.so");
+    (dir, lib)
 }
 
 /// `--features` of the open agent with a clean environment plus `env`.
@@ -401,7 +395,7 @@ fn features(env: &[(&str, &str)]) -> std::process::Output {
 /// `--features` is a hidden flag: the release script and operators read it, `--help` does not list it.
 #[test]
 fn features_names_the_engine_and_help_does_not_list_the_flag() {
-    let lib = absent_library("features");
+    let (_dir, lib) = absent_library("features");
     let out = features(&[("WAFIO_ENGINE_LIB", lib.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
@@ -412,7 +406,6 @@ fn features_names_the_engine_and_help_does_not_list_the_flag() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("--features"));
-    let _ = std::fs::remove_dir_all(lib.parent().unwrap());
 }
 
 /// A probe that names nothing looks at the default path, as a start does. Where nothing is installed there, it still
@@ -432,7 +425,7 @@ fn features_with_nothing_named_and_nothing_at_the_default_path_prints_none() {
 /// successor of a reload has a process it replaces.
 #[test]
 fn features_with_a_required_library_that_is_absent_says_why_for_a_cold_start_and_for_a_successor() {
-    let lib = absent_library("required");
+    let (_dir, lib) = absent_library("required");
     let named = ("WAFIO_ENGINE_LIB", lib.to_str().unwrap());
     let cold = features(&[named, ("WAFIO_ENGINE_LIB_REQUIRED", "1")]);
     assert_eq!(cold.status.code(), Some(1), "{cold:?}");
@@ -456,5 +449,4 @@ fn features_with_a_required_library_that_is_absent_says_why_for_a_cold_start_and
         "{err}"
     );
     assert!(!err.contains("WAFIO_ENGINE_LIB_REQUIRED"), "{err}");
-    let _ = std::fs::remove_dir_all(lib.parent().unwrap());
 }

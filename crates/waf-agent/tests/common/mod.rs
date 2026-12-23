@@ -1,8 +1,9 @@
-//! What the test files of this crate share: ports that stay reserved, and the wait for the bundle
-//! cache.
+//! What the test files of this crate share: ports that stay reserved, the wait for the bundle
+//! cache and a scratch folder that removes itself.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,5 +42,39 @@ pub async fn cached_bundle(state: &Path, generation: i64) -> String {
             file.display()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A folder in the system temp directory, empty when made and removed when dropped, so a test that
+/// panics leaves nothing behind. Make it before a guard that stops a process which writes into it:
+/// locals drop in reverse order.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

@@ -169,8 +169,7 @@ mod tests {
 
     #[test]
     fn malware_snapshot_replace_keeps_previous_and_refuses_garbage() {
-        let d = std::env::temp_dir().join(format!("wafio-malware-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::test_dir::TestDir::new(&format!("wafio-malware-{}", std::process::id()));
         let one = format!("{} Test.One\n", "ab".repeat(32));
         let two = format!(
             "# Updated: 2026-01-01T00:00:00Z\n{} Test.Two\n",
@@ -203,6 +202,5 @@ mod tests {
             two,
             "last good kept"
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

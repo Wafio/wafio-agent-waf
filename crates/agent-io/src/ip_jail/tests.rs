@@ -269,10 +269,12 @@ fn kernel_push_keeps_the_guard_exemptions_and_survives_no_enforcer() {
     report_kernel_block_to_jail(None, until_in(MIN), false, false, "203.0.113.63");
 }
 
-fn scratch_file(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafio-agent-io-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("host-agent.token")
+/// The path of a token file in a folder of its own, which goes with the first value.
+fn scratch_file(name: &str) -> (crate::test_dir::TestDir, std::path::PathBuf) {
+    let dir =
+        crate::test_dir::TestDir::new(&format!("wafio-agent-io-{}-{name}", std::process::id()));
+    let file = dir.join("host-agent.token");
+    (dir, file)
 }
 
 #[test]
@@ -312,7 +314,7 @@ fn http_jail_enforcer_wire_format() {
             tx.send(String::from_utf8(req).unwrap()).unwrap();
         }
     });
-    let token_file = scratch_file("wire");
+    let (_dir, token_file) = scratch_file("wire");
     let _ = std::fs::remove_file(&token_file);
     let enforce = host_agent_jail_enforcer(
         &format!("http://{addr}/api/ebpf/blocklist"),
@@ -408,7 +410,7 @@ fn jail_post_follows_the_proxy_environment() {
 fn enforcer_selection_and_token_usable() {
     assert!(jail_enforcer_from_config("", "").is_none());
     assert!(jail_enforcer_from_config("k", "http://127.0.0.1:1/x").is_some());
-    let path = scratch_file("usable");
+    let (_dir, path) = scratch_file("usable");
     let _ = std::fs::remove_file(&path);
     let p = path.to_str().unwrap();
     assert!(check_host_agent_token(true, p).is_ok());
