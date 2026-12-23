@@ -35,7 +35,7 @@ pub struct BodySpool {
     /// `resident_bytes` has room for all of it.
     pub memory_per_body: usize,
     /// The bytes of longer bodies with a declared length that stay in memory all the same, all
-    /// together. One of them never touches the disk; many at once mostly do.
+    /// together. One alone, up to this size, never touches the disk; many at once mostly do.
     pub resident_bytes: usize,
     /// The bytes all the files together may take.
     pub disk_bytes: u64,
@@ -51,7 +51,7 @@ impl BodySpool {
         BodySpool {
             dir,
             memory_per_body: 64 << 10,
-            resident_bytes: 64 << 20,
+            resident_bytes: 80 << 20,
             disk_bytes: 4 << 30,
             disk_margin: 1 << 30,
             inspect_bytes: 128 << 20,
