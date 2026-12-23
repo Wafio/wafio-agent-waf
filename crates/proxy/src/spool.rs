@@ -267,22 +267,30 @@ impl SpoolFile {
 
     /// Takes back the buffer [`SpoolFile::load`] filled and gives up its room, in that order, so
     /// that the body waiting for the room finds the buffer and no new one is made beside it. All
-    /// are freed once no body is being inspected.
+    /// are freed once no body is in a file any more. Not sooner: a short inspection leaves no body
+    /// being inspected between one upload and the next, and each new buffer of this length is new
+    /// memory while the allocator still holds the old one.
     pub fn recycle(&self, mut data: Vec<u8>, room: OwnedSemaphorePermit) {
-        let spool = &self.spool;
-        let mut kept = spool.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         data.clear();
+        let mut kept = self
+            .spool
+            .buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         kept.push(data);
         drop(room);
-        if spool.inspect.available_permits() == spool.inspect_kib as usize {
-            kept.clear();
-        }
     }
 }
 
 impl Drop for SpoolFile {
     fn drop(&mut self) {
-        self.spool.used.fetch_sub(self.taken, Ordering::Relaxed);
+        if self.spool.used.fetch_sub(self.taken, Ordering::Relaxed) == self.taken {
+            self.spool
+                .buffers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         // Closing a large file that has no name frees its blocks: not on a worker thread.
         if let Some(file) = self.file.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -509,7 +517,12 @@ mod tests {
         file.recycle(first, room);
         assert_eq!(kept(), 1);
         assert!(waiting.await.unwrap());
-        assert_eq!(kept(), 0, "nothing is kept once no body is inspected");
+        assert_eq!(kept(), 1, "kept for the next body in a file");
+        let other = written(&spool, &pattern(8)).await;
+        drop(file);
+        assert_eq!(kept(), 1, "another body is still in a file");
+        drop(other);
+        assert_eq!(kept(), 0, "nothing is kept once no body is in a file");
     }
 
     #[tokio::test]

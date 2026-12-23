@@ -6,6 +6,7 @@ mod common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use tokio::io::AsyncWriteExt;
@@ -339,4 +340,26 @@ async fn an_app_can_keep_its_bodies_off_the_disk() {
     }
     assert_eq!(up.count(), 2);
     assert!(up.last().body == body);
+}
+
+#[tokio::test]
+async fn the_pages_of_a_very_long_body_are_given_back() {
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    let _ = wafio_proxy::AFTER_LONG_BODY.set(|| {
+        RAN.fetch_add(1, Ordering::Relaxed);
+    });
+    let up = http_upstream().await;
+    let (_h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
+        None,
+    );
+    // The other bodies of these tests are shorter, so only this test can run it.
+    for (len, want) in [(LONG, 0), (17 << 20, 1)] {
+        let resp = one(addr, &post("/u", "application/octet-stream", &vec![0; len])).await;
+        assert_eq!(
+            (resp.status, RAN.load(Ordering::Relaxed)),
+            (200, want),
+            "{len}"
+        );
+    }
 }

@@ -314,7 +314,8 @@ memory only while such bodies together fit 80 MiB, so a single upload of 64 MiB 
 past 64 KiB, the body is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
 0600) and lies in the cache directory `/var/cache/wafio-waf`, so nothing is left after a restart. Before the verdict the agent
 reads the body back into memory and inspects it as before; the application gets nothing until then, and then gets it from the
-file. Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. A body that a
+file. Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. The agent
+keeps those buffers for the next body while bodies are in files. A body that a
 decrypt or encrypt field rule rewrites is sent from memory. The files together take at most 4 GiB (`WAFIO_BODY_SPOOL_BYTES`, in
 bytes; `0` keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Past a limit, or when a
 file cannot be written or read, the request gets 503 and the agent logs one line a minute. An agent that cannot use the cache

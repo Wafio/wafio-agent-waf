@@ -52,6 +52,8 @@ instant-acme = { version = "0.8.5", default-features = false, features = ["ring"
 libc = "0.2"
 # Loads the engine library. 0.9.0 and not the 0.9.1 of 2026-11-13, which was three days old at the review of 2026-11-16; OSV listed no advisory for any version.
 libloading = "0.9"
+# The bindings under `mimalloc`, for `mi_collect`.
+libmimalloc-sys = { version = "0.1", features = ["v2"] }
 maxminddb = "0.32"
 memchr = "2.8"
 # The 2.x line of mimalloc: about a quarter less resident memory than the default 3.x line at the same speed on this workload.

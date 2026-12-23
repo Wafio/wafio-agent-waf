@@ -224,6 +224,13 @@ impl RouteApp {
         let done = pipeline::handle(&self.shared, &route, req, body.data, size, peer.ip).await;
         // The body has reached the application or is gone: its room is free for the next one.
         drop(body.room);
+        // The allocator gives a block this long pages of its own. Freed by another thread than the one
+        // that made it, they stay counted in the process until that thread is told to collect.
+        if size > OWN_PAGES_BYTES
+            && let Some(release) = crate::AFTER_LONG_BODY.get()
+        {
+            release();
+        }
         let r = match done {
             Ok(Done::Respond(r)) => r,
             Ok(Done::Stream(s)) => {
@@ -576,6 +583,8 @@ async fn reject(stream: Stream, r: OutboundResponse, write_ms: i64) {
 
 /// Largest read buffer a kept-alive connection holds while it waits for its next request.
 const IDLE_BUFFER_MAX: usize = 64 << 10;
+/// A block over this has pages of its own in the allocator.
+const OWN_PAGES_BYTES: usize = 16 << 20;
 
 /// The read buffer a connection keeps for its next request. A long head leaves it big; with
 /// hundreds of connections that is memory held for nothing, so a request that may have filled a big

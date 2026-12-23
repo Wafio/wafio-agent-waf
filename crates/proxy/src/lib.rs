@@ -61,6 +61,10 @@ pub use siem::{SiemEvent, SiemEventSender};
 pub use spool::BodySpool;
 pub use static_files::{MAX_BROWSER_CACHE_S, RefusalCode, StaticRefusal, StaticSpec};
 
+/// Run once the agent is done with a request body long enough to have pages of its own. The agent
+/// sets it to hand those pages back to the system.
+pub static AFTER_LONG_BODY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
 use std::cell::Cell;
 
 /// Stack size of every thread that runs detection (bodyinspect + Analyze). Engine parsers recurse
