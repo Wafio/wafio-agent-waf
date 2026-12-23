@@ -17,11 +17,15 @@ use nix::libc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wafio_agent_io::fastcgi_client::BodyPieces;
 
-use crate::static_files::{DISK_DEADLINE, DiskGate};
+use crate::static_files::DiskGate;
 
 /// The bytes written to a file at once and read from it for the application, which is what a body
 /// in a file holds in memory. A multiple of 8 below 64 KiB: one FastCGI record without padding.
 pub(crate) const PIECE: usize = (64 << 10) - 8;
+
+/// How long one write or read may wait for its turn and then take. Longer than for the folders:
+/// a disk that is only busy holds an upload up for seconds, and 503 would lose it.
+const SPOOL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The bytes of one read back for inspection.
 const LOAD_PIECE: usize = 4 << 20;
@@ -133,7 +137,7 @@ impl Spool {
             inspect: Arc::new(Semaphore::new(inspect_kib as usize)),
             inspect_kib,
             buffers: Mutex::default(),
-            gate: DiskGate::new(DiskGate::default_slots(), DISK_DEADLINE),
+            gate: DiskGate::new(DiskGate::default_slots(), SPOOL_DEADLINE),
         })
     }
 
@@ -178,7 +182,7 @@ impl Spool {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Refused> {
         self.gate
-            .run_counting(DISK_DEADLINE, || {}, work)
+            .run_counting(SPOOL_DEADLINE, || {}, work)
             .await
             .ok_or_else(|| Refused::Failed(io::ErrorKind::TimedOut.into()))
     }
@@ -506,6 +510,14 @@ mod tests {
         assert_eq!(kept(), 1);
         assert!(waiting.await.unwrap());
         assert_eq!(kept(), 0, "nothing is kept once no body is inspected");
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_is_only_busy_is_waited_for() {
+        let spool = Dir::new("busy").spool(|_| {});
+        let slow =
+            || std::thread::sleep(crate::static_files::DISK_DEADLINE + Duration::from_millis(200));
+        spool.run(slow).await.unwrap();
     }
 
     #[test]
