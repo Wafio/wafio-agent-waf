@@ -28,6 +28,8 @@ pub struct Operand {
     operator: String,
     value: String,
     case_sensitive: bool,
+    /// A value shorter than this cannot match the wildcard.
+    shortest: usize,
     check: Check,
 }
 
@@ -87,10 +89,20 @@ impl Operand {
             "num_gt" | "num_ge" | "num_lt" | "num_le" => Check::Number(number(raw)),
             _ => Check::Never,
         };
+        // Each byte of a pattern without a class or an escape takes a byte or more of the value.
+        let shortest = match &check {
+            Check::Text(text)
+                if operator == "wildcard" && !text.iter().any(|b| b"[\\".contains(b)) =>
+            {
+                text.iter().filter(|&&b| b != b'*').count()
+            }
+            _ => 0,
+        };
         Operand {
             operator: operator.to_string(),
             value: value.to_string(),
             case_sensitive,
+            shortest,
             check,
         }
     }
@@ -117,7 +129,10 @@ impl Operand {
                 "not_contains" => !strings::contains(&folded(), text),
                 "starts_with" => folded().starts_with(text),
                 "ends_with" => folded().ends_with(text),
-                "wildcard" => glob_match(text, &folded()).unwrap_or(false),
+                "wildcard" => {
+                    let value = folded();
+                    value.len() >= self.shortest && glob_match(text, &value).unwrap_or(false)
+                }
                 _ => contains_whole_word(&folded(), text),
             },
             Check::Equals => {

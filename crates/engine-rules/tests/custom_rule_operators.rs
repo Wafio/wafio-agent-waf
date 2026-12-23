@@ -123,6 +123,22 @@ fn wildcard_follows_glob_match() {
             "{pattern} {name}"
         );
     }
+    // Values shorter than the pattern's plain bytes.
+    for (p, v, want) in [
+        ("*ab*", "ab", true),
+        ("a?c", "abc", true),
+        ("*??*", "é", false),
+        ("?*", "é", true),
+        ("*abc", "bc", false),
+        ("[a]", "a", true),
+        ("\\*", "*", true),
+    ] {
+        assert_eq!(
+            evaluate_operator("wildcard", p.as_bytes(), v.as_bytes(), false),
+            want,
+            "{p} {v}"
+        );
+    }
     // A long run of the byte a part is made of.
     let name = vec![b'p'; 1 << 20];
     let pattern = [b"*".as_slice(), &[b'p'; 100], b"7*"].concat();
