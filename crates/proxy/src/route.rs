@@ -145,6 +145,13 @@ impl RouteApp {
         {
             Ok(Ok(b)) => b,
             Ok(Err(Stop::TooLong { data, size })) => {
+                // What the policy refuses is dropped for as long as its read may last; a body over
+                // `max_body_bytes` for the plain drain time.
+                let drain = if size <= limits.max {
+                    linger::Drain::until(deadline)
+                } else {
+                    linger::DRAIN
+                };
                 // Only a policy refusal of a declared length that was asked for reads on; the
                 // others close.
                 let rest =
@@ -160,12 +167,11 @@ impl RouteApp {
                 let Some(rest) = rest.filter(|_| !close) else {
                     drop(buf);
                     let wire = wire(&r, &head, true);
-                    linger::close_refused(stream, wire, write_ms, linger::DRAIN).await;
+                    linger::close_refused(stream, wire, write_ms, drain).await;
                     return None;
                 };
                 let wire = wire(&r, &head, false);
-                let limits = linger::DRAIN;
-                return linger::skip_rest(stream, buf, rest, wire, write_ms, deadline, limits)
+                return linger::skip_rest(stream, buf, rest, wire, write_ms, drain)
                     .await
                     .map(|(stream, next)| (stream, shrink_idle_buffer(next, consumed)));
             }

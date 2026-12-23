@@ -26,6 +26,16 @@ pub(crate) const DRAIN: Drain = Drain {
 };
 const SINK: usize = 16 << 10;
 
+impl Drain {
+    /// [`DRAIN`] for a body the policy refuses: what is left of it is dropped for as long as the
+    /// read of the request may last, so that a slow client still gets the answer. Without a
+    /// deadline the total of [`DRAIN`] holds.
+    pub(crate) fn until(deadline: Option<Instant>) -> Drain {
+        let total = deadline.map_or(DRAIN.total, |d| d.saturating_duration_since(Instant::now()));
+        Drain { total, ..DRAIN }
+    }
+}
+
 /// Writes `wire` (a `Connection: close` answer), then closes the way nginx's lingering close does:
 /// FIN first and a bounded drain.
 pub(crate) async fn finish_close(mut stream: Stream, wire: Vec<u8>, write_ms: i64) {
@@ -78,15 +88,13 @@ pub(crate) async fn close_refused<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Writes `wire`, an answer that keeps the connection, while the `rest` bytes of the body still to
 /// come are read to nowhere, so that the next request is read from where this one ends. The read
-/// ends at the request's `deadline` or at the drain's `limits`, whichever comes first. `None`: the
-/// connection is done.
+/// ends at the drain's `limits`. `None`: the connection is done.
 pub(crate) async fn skip_rest<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     mut buf: BytesMut,
     rest: usize,
     wire: Vec<u8>,
     write_ms: i64,
-    deadline: Option<Instant>,
     limits: Drain,
 ) -> Option<(S, BytesMut)> {
     let buffered = buf.len().min(rest);
@@ -105,8 +113,7 @@ pub(crate) async fn skip_rest<S: AsyncRead + AsyncWrite + Unpin>(
     let drain = async {
         let mut left = rest - buffered;
         let mut sink = vec![0; left.min(SINK)];
-        let last = Instant::now() + limits.total;
-        let end = Some(deadline.map_or(last, |d| d.min(last)));
+        let end = Some(Instant::now() + limits.total);
         while left > 0 {
             let want = left.min(sink.len());
             let read = tokio::time::timeout(limits.idle, from.read(&mut sink[..want]));
@@ -169,13 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_read_of_the_rest_of_a_body_ends() {
-        // (idle, total, the request's deadline from now, the client sends)
-        let cases = [
-            (SHORT, LONG, None, false),
-            (LONG, SHORT, None, true),
-            (LONG, LONG, Some(SHORT), true),
-        ];
-        for (idle, total, deadline, sends) in cases {
+        for (idle, total, sends) in [(SHORT, LONG, false), (LONG, SHORT, true)] {
             let (client, server) = duplex(1024);
             let silent = if sends {
                 flood(client);
@@ -183,23 +184,20 @@ mod tests {
             } else {
                 Some(client)
             };
-            let deadline = deadline.map(|d| Instant::now() + d);
             let limits = Drain { idle, total };
             let rest = usize::MAX / 2;
-            let kept = skip_rest(
-                server,
-                BytesMut::new(),
-                rest,
-                Vec::new(),
-                0,
-                deadline,
-                limits,
-            );
-            assert!(
-                ends(kept).await.is_none(),
-                "{idle:?} {total:?} {deadline:?}"
-            );
+            let kept = skip_rest(server, BytesMut::new(), rest, Vec::new(), 0, limits);
+            assert!(ends(kept).await.is_none(), "{idle:?} {total:?}");
             drop(silent);
         }
+    }
+
+    #[test]
+    fn the_drain_of_a_policy_refusal_lasts_as_long_as_the_read_of_the_request_may() {
+        let in_secs = |s| Some(Instant::now() + Duration::from_secs(s));
+        assert_eq!(Drain::until(None).total, DRAIN.total);
+        assert!(Drain::until(in_secs(90)).total > Duration::from_secs(89));
+        assert!(Drain::until(in_secs(1)).total <= Duration::from_secs(1));
+        assert_eq!(Drain::until(in_secs(90)).idle, DRAIN.idle);
     }
 }

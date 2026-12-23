@@ -4,6 +4,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -216,6 +217,50 @@ async fn a_client_that_is_still_sending_reads_the_refusal_and_no_reset() {
         let line = upload_all(addr, head, body).await;
         assert!(line.contains(status), "{line}");
     }
+}
+
+/// A slow upload that the policy refuses still ends inside `read_ms` (60 s here): it is read to
+/// its end, past the 30 s that hold without a timeout, so the client gets the answer and not a
+/// reset, and a kept connection goes on. The test takes as long as the upload.
+#[tokio::test]
+async fn a_slow_refused_upload_is_read_for_as_long_as_the_request_may_take() {
+    const PIECES: usize = 9;
+    /// Under the 5 s the drain waits for more, and well over 30 s in all.
+    const PAUSE: Duration = Duration::from_secs(4);
+    let up = http_upstream().await;
+    let (_h, addr) = Harness::serve(vec![limited(free_port(), &up, 8 * MIB, POLICY)]);
+    let body = vec![b'x'; 200 * KIB];
+    let (start, slow) = body.split_at(body.len() - PIECES);
+    let kept = async {
+        let mut c = Client::connect(addr).await.unwrap();
+        let sent = [head("/u", Some(body.len()), ""), start.to_vec()].concat();
+        assert_eq!(answered(&mut c, &sent).await, (403, None));
+        for byte in slow {
+            tokio::time::sleep(PAUSE).await;
+            c.0.get_mut().write_all(&[*byte]).await.unwrap();
+        }
+        assert_eq!(answered(&mut c, &get("/next")).await, (200, None));
+    };
+    let closing = async {
+        let (mut from, mut to) = TcpStream::connect(addr).await.unwrap().into_split();
+        let send = async {
+            let head = head("/u", Some(body.len()), "Connection: close\r\n");
+            to.write_all(&[head, start.to_vec()].concat())
+                .await
+                .unwrap();
+            for byte in slow {
+                tokio::time::sleep(PAUSE).await;
+                to.write_all(&[*byte]).await.unwrap();
+            }
+        };
+        let read = async {
+            let mut got = Vec::new();
+            from.read_to_end(&mut got).await.unwrap();
+            assert!(got.starts_with(b"HTTP/1.1 403"));
+        };
+        tokio::join!(send, read);
+    };
+    tokio::join!(kept, closing);
 }
 
 #[tokio::test]
