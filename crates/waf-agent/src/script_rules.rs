@@ -3,12 +3,13 @@
 //! A bundle's rules are compiled once, when it is applied, into the runner of their app. A request runs them in
 //! rule order on its own thread, each under the script deadline and all under the request's script budget. A rule
 //! that does not finish (runtime error, limit, deadline, panic, budget spent) is marked unfinished: the verdict is
-//! LOG at worst and the coverage says script_error or script_timeout, never a silent allow.
+//! LOG at worst and the coverage says script_error or script_timeout, never a silent allow. On a JSON body over
+//! 64 KiB such a rule runs once more with nothing of the body read, and a verdict that restricts then stands.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::slice;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,31 @@ use wafio_engine_rules::{
 
 /// The `Hello.features` entry of this agent: it runs script rules itself.
 pub const FEATURE_SCRIPT_RULES: &str = "script_rules";
+
+/// Documents over 64 KiB that may be in the interpreter's form at one time, by their length as sent. That form
+/// takes up to about a hundred bytes for a byte of the document.
+const CONVERTED_BYTES_AT_ONCE: usize = 4 << 20;
+/// How much of [`CONVERTED_BYTES_AT_ONCE`] is taken.
+static CONVERTED: AtomicUsize = AtomicUsize::new(0);
+
+/// A share of the limit, given back when the request's document is dropped.
+struct Held(&'static AtomicUsize, usize);
+
+impl Held {
+    fn take(taken: &'static AtomicUsize, bytes: usize) -> Option<Held> {
+        let room = |held: usize| (held + bytes <= CONVERTED_BYTES_AT_ONCE).then_some(held + bytes);
+        taken
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, room)
+            .ok()?;
+        Some(Held(taken, bytes))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 
 /// Heartbeat field 11 / `wafio_waf_script_incomplete`: rules that did not finish, one per rule and request.
 static INCOMPLETE: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +162,17 @@ fn unfinished(res: &mut ScriptResult, id: &str, reason: &str) {
 
 impl ScriptRunner for Scripts {
     fn run_script_rules(&self, ctx: &RequestRuleContext, budget: ScriptBudget) -> ScriptResult {
+        self.run_within(ctx, budget, &CONVERTED)
+    }
+}
+
+impl Scripts {
+    fn run_within(
+        &self,
+        ctx: &RequestRuleContext,
+        budget: ScriptBudget,
+        converted: &'static AtomicUsize,
+    ) -> ScriptResult {
         let mut res = ScriptResult::default();
         if self.rules.is_empty() {
             return res;
@@ -144,56 +181,76 @@ impl ScriptRunner for Scripts {
         let mut end = Instant::now() + budget.total;
         let mut limits = sandbox().1.clone();
         limits.deadline = Some(budget.per_script);
-        let view = View {
-            ctx,
-            read_large_json: Cell::new(false),
-            converting: Cell::new(Duration::ZERO),
-        };
+        let view = View::new(ctx, converted);
         // Time spent making the body ready: once a request, and not the time of any script.
         let prepared = || {
             let parsing = (ctx.parsed.as_ref()).map_or(Duration::ZERO, RuleBody::parse_time);
             parsing + view.converting.get()
         };
+        // For the rules that do not finish on a long body, which must not keep them from what they
+        // decide without it.
+        let bare = (ctx.parsed.as_ref())
+            .is_some_and(|b| b.is_json() && b.is_large())
+            .then(|| ctx.without_body());
+        let mut bare_left = budget.total;
+        let run = |rule: &Compiled, view: &View, until| {
+            IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+            let run = RUNNER.with_borrow_mut(|r| r.run(&rule.script, view, &limits, Some(until)));
+            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+            run
+        };
         for rule in &self.rules {
-            if Instant::now() >= end {
+            let verdict = if Instant::now() >= end {
                 unfinished(&mut res, &rule.id, "budget");
-                continue;
-            }
-            let attempt = |until| {
-                IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-                let run =
-                    RUNNER.with_borrow_mut(|r| r.run(&rule.script, &view, &limits, Some(until)));
-                IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
-                run
+                None
+            } else {
+                let (before, started) = (prepared(), Instant::now());
+                let mut done = run(rule, &view, end);
+                // The budget gets back what the script spent making the body ready, and a script
+                // that stopped for that, not for its own time, runs again with the body ready.
+                let taken = prepared() - before;
+                if !taken.is_zero() {
+                    end += taken;
+                    if done.incomplete() == Some("timeout")
+                        && started.elapsed() < taken + budget.per_script
+                    {
+                        done = run(rule, &view, end);
+                    }
+                }
+                let read_large_json = view.read_large_json.take();
+                match done.incomplete() {
+                    None => match done.verdict {
+                        Some(verdict) => Some(verdict),
+                        None => continue,
+                    },
+                    Some(reason) => {
+                        let content = res.content_incomplete;
+                        unfinished(&mut res, &rule.id, reason);
+                        // A limit that the text of a long body runs into only logs.
+                        if read_large_json {
+                            res.content_incomplete = content;
+                        }
+                        None
+                    }
+                }
             };
-            let (before, started) = (prepared(), Instant::now());
-            let mut run = attempt(end);
-            // The budget gets back what the script spent making the body ready, and a script that stopped
-            // for that, not for its own time, runs again with the body ready.
-            let taken = prepared() - before;
-            if !taken.is_zero() {
-                end += taken;
-                if run.incomplete() == Some("timeout")
-                    && started.elapsed() < taken + budget.per_script
-                {
-                    run = attempt(end);
+            let verdict = match (verdict, &bare) {
+                // An allow after a rule that did not finish proves nothing: that rule might have
+                // blocked.
+                (Some(Verdict::Allow), _) if res.incomplete => continue,
+                (Some(verdict), _) => verdict,
+                (None, Some(bare)) if !bare_left.is_zero() => {
+                    let started = Instant::now();
+                    let view = View::new(bare, converted);
+                    let done = run(rule, &view, started + bare_left);
+                    bare_left = bare_left.saturating_sub(started.elapsed());
+                    match done.verdict {
+                        Some(v) if done.incomplete().is_none() && v != Verdict::Allow => v,
+                        _ => continue,
+                    }
                 }
-            }
-            let read_large_json = view.read_large_json.take();
-            if let Some(reason) = run.incomplete() {
-                let content = res.content_incomplete;
-                unfinished(&mut res, &rule.id, reason);
-                // A document this long was not read before: a limit it runs into only logs.
-                if read_large_json {
-                    res.content_incomplete = content;
-                }
-                continue;
-            }
-            let Some(verdict) = run.verdict else { continue };
-            // An allow after a rule that did not finish proves nothing: that rule might have blocked.
-            if verdict == Verdict::Allow && res.incomplete {
-                continue;
-            }
+                (None, _) => continue,
+            };
             res.action = verdict.as_str().into();
             res.rule_id = rule.id.clone();
             return res;
@@ -209,9 +266,20 @@ struct View<'a> {
     read_large_json: Cell<bool>,
     /// How long turning the document into the interpreter's form took.
     converting: Cell<Duration>,
+    /// The limit on documents in the interpreter's form.
+    converted: &'static AtomicUsize,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    fn new(ctx: &'a RequestRuleContext, converted: &'static AtomicUsize) -> View<'a> {
+        View {
+            ctx,
+            read_large_json: Cell::new(false),
+            converting: Cell::new(Duration::ZERO),
+            converted,
+        }
+    }
+
     fn note_read(&self, field: &str) {
         let base = field.split(':').next().unwrap_or_default().trim();
         if (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))
@@ -282,14 +350,23 @@ impl RequestContext for View<'_> {
         // Parsed first, so that its time is not counted as part of the conversion.
         body.json()?;
         let mut converting = Duration::ZERO;
+        // None when there is no room for one more long document.
         let doc = body.converted(|root| {
+            let held = match body.is_large() {
+                true => Some(Held::take(self.converted, body.len())?),
+                false => None,
+            };
             let started = Instant::now();
             let doc = json_of(root);
             converting = started.elapsed();
-            doc
+            Some((doc, held))
         });
         self.converting.set(self.converting.get() + converting);
-        doc.map(Cow::Borrowed)
+        let doc: &Option<(Json, Option<Held>)> = doc?;
+        if doc.is_none() {
+            body.withhold();
+        }
+        doc.as_ref().map(|(doc, _)| Cow::Borrowed(doc))
     }
 
     fn field(&self, name: &[u8]) -> Cow<'_, [u8]> {
@@ -522,10 +599,10 @@ end"#;
     }
 
     #[test]
-    fn a_large_document_that_stops_a_script_only_logs() {
+    fn a_large_document_that_stops_a_script_is_not_a_reason_to_block() {
         let body = format!("[{}1]", "1,".repeat(500_000));
         for (script, per_script_ms) in [
-            ("x = waf_json()\nwaf_block()", 5_000),
+            ("x = waf_json()\nwhile (true):\n    y = 1\nend", 5_000),
             ("x = waf_field(\"json\")\nwhile (true):\n    y = 1\nend", 2),
         ] {
             let scripts = compile("a", vec![rule("r", 0, script)]).1;
@@ -533,6 +610,43 @@ end"#;
             assert!(r.incomplete, "{script}");
             assert!(!r.content_incomplete, "{script}");
         }
+    }
+
+    #[test]
+    fn a_script_that_a_long_document_stops_still_decides_without_it() {
+        let script = "if (waf_json() != null) then:\n    while (true):\n    end\nend\n\
+                      if (waf_field(\"json:/token\") == \"\") then:\n    waf_block()\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        for (numbers, action) in [(40_000, "block"), (10, "")] {
+            let body = format!("{{\"token\":\"x\",\"n\":[{}1]}}", "1,".repeat(numbers));
+            let r = scripts.run_script_rules(&json_context(body.as_bytes()), budget(5_000));
+            assert_eq!(
+                (r.action.as_str(), r.incomplete),
+                (action, true),
+                "{numbers}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_documents_are_converted_up_to_a_limit_for_the_process() {
+        static FULL: AtomicUsize = AtomicUsize::new(CONVERTED_BYTES_AT_ONCE);
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        let script = "if (waf_json() == null) then:\n    waf_log()\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        let long = format!("{{\"a\":[{}1]}}", "1,".repeat(40_000));
+        for (body, taken, action) in [
+            (&*long, &FULL, "log"),
+            (&*long, &FREE, ""),
+            ("{}", &FULL, ""),
+        ] {
+            let ctx = json_context(body.as_bytes());
+            let r = scripts.run_within(&ctx, budget(5_000), taken);
+            assert_eq!((r.action.as_str(), r.incomplete), (action, false));
+            assert_eq!(ctx.parsed.as_ref().unwrap().unread(), action == "log");
+        }
+        // A share is given back with the request's document.
+        assert_eq!(FREE.load(Ordering::Relaxed), 0);
     }
 
     #[test]
