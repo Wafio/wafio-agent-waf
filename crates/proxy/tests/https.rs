@@ -1320,7 +1320,7 @@ async fn on_a_shared_listener_each_app_has_its_own_body_limit_and_limits_change_
     };
     for (name, len, status) in [
         ("a.test", 1000, 200),
-        ("a.test", 4096, 400),
+        ("a.test", 4096, 413),
         ("b.test", 4096, 200),
     ] {
         let r = pair

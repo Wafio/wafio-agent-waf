@@ -1,8 +1,9 @@
 //! A listener's connection handler, for the plain listener of one app and for an HTTPS listener
 //! shared by several: the request read on the raw stream (read buffer size
 //! and read timeout, the head parsed by `head_parser`, the body framed and read by `body_reader`),
-//! the maintenance gate at the head, the whole body read before anything else is decided, then
-//! the pipeline. Nothing of Pingora's HTTP/1 session is used: the stream is read and written
+//! the maintenance gate at the head, then the body limits (`body_limit`): a body over one is
+//! refused without being read whole, every other one is read before anything else is decided,
+//! then the pipeline. Nothing of Pingora's HTTP/1 session is used: the stream is read and written
 //! here. The route is swapped in place on a bundle apply; a running request keeps the route it
 //! loaded, and a WebSocket session or event stream follows later swaps through a subscription.
 
@@ -18,10 +19,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::body_reader::{self, BodyState};
+use crate::body_limit;
+use crate::body_reader::{self, BodyState, Stop};
 use crate::config::Route;
 use crate::head_parser::{self, HeadError, UriParts};
 use crate::https::RedirectTable;
+use crate::linger::{self, finish_close};
 use crate::maintenance::{self, Watch};
 use crate::pipeline::{self, Done};
 use crate::proxy::Shared;
@@ -101,8 +104,12 @@ impl RouteApp {
         if let Some(r) = maintenance::gate(&route, &head, peer.ip) {
             return write_answer(stream, buf, &head, r, head.len, write_ms, shutdown).await;
         }
-        // `Expect: 100-continue` (the exact value) is answered before the body is read.
-        if head.expect_continue {
+        let limits = body_limit::Limits::of(&route, &head);
+        // A declared length over a limit: the body is not asked for.
+        let declared = usize::try_from(head.content_length).unwrap_or(0);
+        let over = declared > limits.stop;
+        // `Expect: 100-continue` is answered before the body is read.
+        if head.expect_continue && !over {
             let send = async {
                 stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                 stream.flush().await
@@ -114,11 +121,13 @@ impl RouteApp {
                 return None;
             }
         }
-        // Body size limit (0 = the 4 MiB default).
-        let limit = usize::try_from(route.proxy_config.max_body_bytes)
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(4 << 20);
+        // Only a policy refusal looks at the start of the body, and a client that was not told to
+        // go on may never send it.
+        let keep = if declared > limits.max || (head.expect_continue && over) {
+            0
+        } else {
+            limits.keep
+        };
         let st = BodyState::default();
         let body = match run_until_deadline(
             deadline,
@@ -126,7 +135,8 @@ impl RouteApp {
                 &mut stream,
                 &mut buf,
                 head.content_length,
-                limit,
+                limits.stop,
+                keep,
                 route.header_buffer_size(),
                 &st,
             ),
@@ -134,10 +144,35 @@ impl RouteApp {
         .await
         {
             Ok(Ok(b)) => b,
+            Ok(Err(Stop::TooLong { data, size })) => {
+                // Only a policy refusal of a declared length that was asked for reads on; the
+                // others close.
+                let rest =
+                    (size <= limits.max && head.content_length >= 0 && !head.expect_continue)
+                        .then(|| size - data.len());
+                let consumed = head.len + data.len();
+                let mut req = InboundRequest::from_parsed(&head, parts, &[], false);
+                req.tls = peer.tls.clone();
+                let refusal =
+                    body_limit::refuse(&self.shared, &route, req, data, size, limits.max, peer.ip);
+                let r = Box::pin(refusal).await?;
+                let close = closes(&r, &head, shutdown);
+                let Some(rest) = rest.filter(|_| !close) else {
+                    drop(buf);
+                    let wire = wire(&r, &head, true);
+                    linger::close_refused(stream, wire, write_ms, linger::DRAIN).await;
+                    return None;
+                };
+                let wire = wire(&r, &head, false);
+                let limits = linger::DRAIN;
+                return linger::skip_rest(stream, buf, rest, wire, write_ms, deadline, limits)
+                    .await
+                    .map(|(stream, next)| (stream, shrink_idle_buffer(next, consumed)));
+            }
             // A bare EOF at a chunk boundary ends the connection silently, except after `Expect:
             // 100-continue`: every error of that body gets the 400.
-            Ok(Err(())) if st.closed_silently() && !head.expect_continue => return None,
-            Ok(Err(())) => {
+            Ok(Err(Stop::Failed)) if st.closed_silently() && !head.expect_continue => return None,
+            Ok(Err(Stop::Failed)) => {
                 let r = if st.too_big() {
                     too_big_request()
                 } else {
@@ -160,7 +195,8 @@ impl RouteApp {
         let mut req =
             InboundRequest::from_parsed(&head, parts, &body.trailers, body.data.is_empty());
         req.tls = peer.tls.clone();
-        let r = match pipeline::handle(&self.shared, &route, req, body.data, peer.ip).await {
+        let size = body.data.len();
+        let r = match pipeline::handle(&self.shared, &route, req, body.data, size, peer.ip).await {
             Ok(Done::Respond(r)) => r,
             Ok(Done::Stream(s)) => {
                 let close = head.connection_close || *shutdown.borrow();
@@ -215,12 +251,8 @@ async fn write_answer(
     write_ms: i64,
     shutdown: &ShutdownWatch,
 ) -> Option<(Stream, BytesMut)> {
-    let close = r.close || head.connection_close || *shutdown.borrow();
-    let no_body = head.method == b"HEAD"
-        || (100..200).contains(&r.status)
-        || r.status == 204
-        || r.status == 304;
-    let wire = r.wire(head.http10, no_body, close, now_unix());
+    let close = closes(&r, head, shutdown);
+    let wire = wire(&r, head, close);
     if close {
         finish_close(stream, wire, write_ms).await;
         return None;
@@ -233,6 +265,19 @@ async fn write_answer(
         Ok(Ok(())) => Some((stream, shrink_idle_buffer(buf, consumed))),
         _ => None,
     }
+}
+
+fn closes(r: &OutboundResponse, head: &head_parser::Head, shutdown: &ShutdownWatch) -> bool {
+    r.close || head.connection_close || *shutdown.borrow()
+}
+
+/// `r` as the client of `head` reads it.
+fn wire(r: &OutboundResponse, head: &head_parser::Head, close: bool) -> Vec<u8> {
+    let no_body = head.method == b"HEAD"
+        || (100..200).contains(&r.status)
+        || r.status == 204
+        || r.status == 304;
+    r.wire(head.http10, no_body, close, now_unix())
 }
 
 /// Writes `parts` and flushes them within the write deadline; false when that fails.
@@ -388,7 +433,7 @@ fn now_unix() -> u64 {
 pub(crate) const CONNECTION_LIMIT: usize = 256 * 1024;
 
 /// Runs `f` until `deadline` (none = unbounded); `Err` = the deadline passed.
-async fn run_until_deadline<F: Future>(
+pub(crate) async fn run_until_deadline<F: Future>(
     deadline: Option<Instant>,
     f: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -493,33 +538,6 @@ async fn read_head(
             Err(_) => return Head::Answer(malformed_request_response()),
         }
     }
-}
-
-/// Writes `wire` (a `Connection: close` answer), then closes the way nginx's lingering close does:
-/// FIN first and a bounded drain of what the client is still sending, since closing with unread
-/// data resets the connection and the client may lose the answer.
-async fn finish_close(mut stream: Stream, wire: Vec<u8>, write_ms: i64) {
-    let send = async {
-        stream.write_all(&wire).await?;
-        stream.flush().await?;
-        stream.shutdown().await
-    };
-    if !matches!(
-        run_until_deadline(ms(write_ms).map(|d| Instant::now() + d), send).await,
-        Ok(Ok(()))
-    ) {
-        return;
-    }
-    let drain = async {
-        let (mut sink, mut left) = ([0u8; 4096], 256 * 1024usize);
-        while left > 0 {
-            match stream.read(&mut sink).await {
-                Ok(n) if n > 0 => left = left.saturating_sub(n),
-                _ => break,
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(1), drain).await;
 }
 
 /// An error answer written with `Connection: close`, then the lingering close.

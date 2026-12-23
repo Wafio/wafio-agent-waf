@@ -48,7 +48,7 @@ pub struct Head {
     /// The connection closes after this request: an exact `Connection: close` (a later other
     /// `Connection` value clears it), or a non-HTTP/1.1 request without `keep-alive`.
     pub connection_close: bool,
-    /// `Expect: 100-continue` (the exact value).
+    /// `Expect: 100-continue`, in any case.
     pub expect_continue: bool,
 }
 
@@ -547,7 +547,7 @@ pub fn parse_head(buf: &[u8]) -> Result<Head, HeadError> {
         .lines
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(b"expect"))
-        .is_some_and(|(_, v)| v == b"100-continue");
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case(b"100-continue"));
     Ok(head)
 }
 
@@ -1036,7 +1036,8 @@ mod tests {
         }
         bad("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n");
         assert!(ok(&post("Expect: 100-continue\r\n")).expect_continue);
-        assert!(!ok(&post("Expect: 100-Continue\r\n")).expect_continue);
+        assert!(ok(&post("Expect: 100-Continue\r\n")).expect_continue);
+        assert!(!ok(&post("Expect: 100-continued\r\n")).expect_continue);
     }
 
     #[test]

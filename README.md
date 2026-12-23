@@ -287,6 +287,21 @@ them. The counter `wafio_waf_maintenance_responses_total` counts the answers, pr
 The agent accepts control messages of at most 4 MiB, a bundle included (tonic's limit, set explicitly). The control plane keeps a bundle
 under it; a larger one would end the stream and the agent would keep its last bundle.
 
+## Request body limits
+
+`proxy_config.max_body_bytes` of the app (default 64 MiB) holds in block and monitor mode: a longer body gets 413 and a decision
+event of category `BodyLimit`, and a change applies to a running listener. `request_body_limit` of the policy (default 5 MB) holds
+in block mode: a longer body gets the 403 block page and the same category. Monitor mode records it and forwards the request.
+
+A declared `Content-Length` over a limit is answered before the body is read; a chunked body is read up to the limit. For a policy
+refusal the agent reads the first 64 KiB, which holds the body preview of the event. A body with a `Content-Encoding`, or one whose
+client waits for `100 Continue`, is refused without reading it and has no preview. The rest of a refused body is read and dropped,
+so the client gets the answer and not a reset, for at most 30 s and 5 s without data. A 403 for a declared length then keeps the
+connection; any other refusal closes it.
+
+A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
+Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.
+
 ## FastCGI upstreams
 
 An app whose upstream starts with `fcgi:` talks FastCGI to PHP-FPM or another FastCGI server, over a Unix socket

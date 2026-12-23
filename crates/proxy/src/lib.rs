@@ -16,6 +16,7 @@
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod body_limit;
 pub mod body_reader;
 mod cache;
 pub mod cert_store;
@@ -27,6 +28,7 @@ mod edge_stats;
 pub mod fastcgi;
 pub mod head_parser;
 pub(crate) mod https;
+mod linger;
 pub mod listeners;
 pub(crate) mod maintenance;
 pub mod metrics;

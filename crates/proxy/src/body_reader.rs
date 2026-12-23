@@ -2,9 +2,10 @@
 //! stream, framed by what the head declared (`Head::content_length`), and the bytes after it
 //! stay in the buffer for the next request. Every failure is `Error when parsing request` (400),
 //! except a deadline that passes while waiting for the bytes of a fixed-length read or for the
-//! digits of a chunk size, which is answered `408 Request timeout`, and a trailer block that
-//! does not fit the read buffer (431); [`BodyState::timeout_is_408`] and
-//! [`BodyState::too_big`] tell the caller which one it was.
+//! digits of a chunk size, which is answered `408 Request timeout`, a trailer block that
+//! does not fit the read buffer (431), and a body over the limit, which the caller answers
+//! ([`Stop::TooLong`]); [`BodyState::timeout_is_408`] and [`BodyState::too_big`] tell the caller
+//! which one of the others it was.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +19,22 @@ use crate::head_parser::{self, HeadError};
 pub struct Body {
     pub data: Vec<u8>,
     pub trailers: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Why a body was not read to its end.
+#[derive(Debug)]
+pub enum Stop {
+    /// Broken framing, a cut stream or a trailer block that does not fit: [`BodyState`] says which.
+    Failed,
+    /// The body is longer than the limit. `data` holds its first bytes, as many as were asked for;
+    /// `size` is the declared length, or what the chunk sizes read so far add up to.
+    TooLong { data: Vec<u8>, size: usize },
+}
+
+impl From<()> for Stop {
+    fn from((): ()) -> Stop {
+        Stop::Failed
+    }
 }
 
 /// Where a read stands, for the caller to classify a deadline that passed meanwhile.
@@ -167,18 +184,18 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
     }
 }
 
-/// Reads the body the head declares from `buf` (bytes already read) and then `io`. `limit` is
-/// the listener's body size limit, `cap` its read buffer size; `st` classifies a deadline that
-/// cuts the read off and a trailer that is too big.
-#[allow(clippy::result_unit_err)]
+/// Reads the body the head declares from `buf` (bytes already read) and then `io`. A body over
+/// `limit` is not read past its first `keep` bytes; `cap` is the read buffer size; `st`
+/// classifies a deadline that cuts the read off and a trailer that is too big.
 pub async fn read_framed_body<R: AsyncRead + Unpin>(
     io: &mut R,
     buf: &mut BytesMut,
     content_length: i64,
     limit: usize,
+    keep: usize,
     cap: usize,
     st: &BodyState,
-) -> Result<Body, ()> {
+) -> Result<Body, Stop> {
     let mut rd = Rd {
         io,
         buffer: buf,
@@ -194,13 +211,18 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
                 if size == 0 {
                     break;
                 }
-                if data.len() + size > limit {
-                    return Err(());
-                }
                 st.in_raw_read.store(true, Ordering::Relaxed);
+                if data.len() + size > limit {
+                    let total = data.len() + size;
+                    let more = keep.saturating_sub(data.len()).min(size);
+                    rd.need(more).await?;
+                    data.extend_from_slice(&rd.buffer[..more]);
+                    data.truncate(keep);
+                    return Err(Stop::TooLong { data, size: total });
+                }
                 rd.need(size + 2).await?;
                 if &rd.buffer[size..size + 2] != b"\r\n" {
-                    return Err(());
+                    return Err(Stop::Failed);
                 }
                 data.extend_from_slice(&rd.buffer[..size]);
                 rd.buffer.advance(size + 2);
@@ -211,10 +233,13 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
         }
         n => {
             let n = usize::try_from(n).map_err(|_| ())?;
-            if n > limit {
-                return Err(());
-            }
             st.in_raw_read.store(true, Ordering::Relaxed);
+            if n > limit {
+                let keep = keep.min(n);
+                rd.need(keep).await?;
+                let data = rd.buffer.split_to(keep).to_vec();
+                return Err(Stop::TooLong { data, size: n });
+            }
             rd.need(n).await?;
             let data = rd.buffer.split_to(n).to_vec();
             Ok(Body {
@@ -229,11 +254,11 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
 mod tests {
     use super::*;
 
-    async fn run(input: &[u8], cl: i64, limit: usize) -> (Result<Body, ()>, Vec<u8>) {
+    async fn run(input: &[u8], cl: i64, limit: usize) -> (Result<Body, Stop>, Vec<u8>) {
         let mut io = input;
         let mut buf = BytesMut::new();
         let st = BodyState::default();
-        let r = read_framed_body(&mut io, &mut buf, cl, limit, 16 << 10, &st).await;
+        let r = read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, &st).await;
         (r, buf.to_vec())
     }
 
@@ -284,7 +309,7 @@ mod tests {
             let mut io = input;
             let mut buf = BytesMut::new();
             let st = BodyState::default();
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, 16 << 10, &st).await;
+            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, 16 << 10, &st).await;
             (r.is_err(), st.closed_silently())
         };
         assert_eq!(silent(b"").await, (true, true));
@@ -305,7 +330,7 @@ mod tests {
             let mut buf = BytesMut::from(&b"0\r\n"[..]);
             buf.extend_from_slice(&tail);
             let mut io: &[u8] = b"";
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, cap, &st).await;
+            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, cap, &st).await;
             (r.is_ok(), st.too_big())
         };
         // X-T: <pad>\r\n\r\n is `pad + 9` bytes from the trailer's first byte.
@@ -324,9 +349,32 @@ mod tests {
     async fn fixed_and_none() {
         let (r, rest) = run(b"abcNEXT", 3, 100).await;
         assert_eq!((r.unwrap().data, rest), (b"abc".to_vec(), b"NEXT".to_vec()));
-        assert!(run(b"abc", 5000, 100).await.0.is_err());
+        assert!(matches!(
+            run(b"abc", 5000, 100).await.0,
+            Err(Stop::TooLong { size: 5000, .. })
+        ));
         assert!(run(b"ab", 3, 100).await.0.is_err());
         let (r, rest) = run(b"GET /next", -2, 100).await;
         assert_eq!((r.unwrap().data.len(), rest), (0, b"".to_vec()));
+    }
+
+    /// A body over the limit gives its first `keep` bytes and the length it is known to have, and
+    /// nothing after them is taken from the buffer: the rest is the caller's to read or drop.
+    #[tokio::test]
+    async fn a_body_over_the_limit_gives_its_start() {
+        let over = |input: &'static [u8], cl: i64| async move {
+            let mut io = input;
+            let mut buf = BytesMut::new();
+            let st = BodyState::default();
+            match read_framed_body(&mut io, &mut buf, cl, 4, 3, 16 << 10, &st).await {
+                Err(Stop::TooLong { data, size }) => (data, size),
+                _ => panic!("not too long"),
+            }
+        };
+        assert_eq!(over(b"abcdefgh", 8).await, (b"abc".to_vec(), 8));
+        // The chunk that passes the limit is read only for the bytes still to keep.
+        assert_eq!(over(b"9\r\nabc", -1).await, (b"abc".to_vec(), 9));
+        assert_eq!(over(b"2\r\nab\r\n7\r\nc", -1).await, (b"abc".to_vec(), 9));
+        assert_eq!(over(b"4\r\nabcd\r\n1\r\n", -1).await, (b"abc".to_vec(), 5));
     }
 }

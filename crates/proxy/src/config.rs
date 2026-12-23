@@ -258,11 +258,10 @@ impl Route {
     }
 
     /// The listener-level settings that cannot change on a running listener.
-    pub(crate) fn listener_limits(&self) -> (i64, i64, i64, usize) {
+    pub(crate) fn listener_limits(&self) -> (i64, i64, usize) {
         (
             self.proxy_config.timeouts.read_ms,
             self.proxy_config.timeouts.write_ms,
-            self.proxy_config.max_body_bytes,
             self.header_buffer_size(),
         )
     }
