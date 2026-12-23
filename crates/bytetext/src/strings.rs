@@ -27,6 +27,27 @@ pub fn map_chars(mapping: impl Fn(CodePoint) -> CodePoint, s: &[u8]) -> Vec<u8> 
     out
 }
 
+/// `s` in a form that two strings share exactly when [`eq_ignore_case`] holds for them: each rune as
+/// the lowest of its case-fold orbit. For looking a string up in a set.
+pub fn fold_key(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if s.is_ascii() {
+        return if s.iter().any(u8::is_ascii_lowercase) {
+            s.to_ascii_uppercase().into()
+        } else {
+            s.into()
+        };
+    }
+    let lowest = |r| {
+        let (mut low, mut next) = (r, unicode::next_case_fold_equivalent(r));
+        while next != r {
+            low = low.min(next);
+            next = unicode::next_case_fold_equivalent(next);
+        }
+        low
+    };
+    map_chars(lowest, s).into()
+}
+
 /// `Map(mapping, s)` for a mapping that is the identity on ASCII except `ascii`: ASCII bytes
 /// skip the rune decode and the table lookup.
 fn map_ascii_fast(s: &[u8], ascii: fn(u8) -> u8, mapping: fn(CodePoint) -> CodePoint) -> Vec<u8> {
@@ -657,6 +678,31 @@ mod tests {
         assert_eq!(to_uppercase("ſ".as_bytes()), b"S");
         assert_eq!(to_lowercase(b"\xff"), "\u{FFFD}".as_bytes()); // non-ASCII path
         assert_eq!(to_lowercase("\u{FFFD}".as_bytes()), "\u{FFFD}".as_bytes());
+    }
+
+    #[test]
+    fn fold_keys_are_equal_exactly_when_the_strings_are() {
+        let utf8 = |c: char| c.to_string().into_bytes();
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let next = unicode::next_case_fold_equivalent(c as CodePoint);
+            for other in [
+                Some(c),
+                char::from_u32(next as u32),
+                c.to_lowercase().next(),
+                c.to_uppercase().next(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let (a, b) = (utf8(c), utf8(other));
+                assert_eq!(
+                    fold_key(&a) == fold_key(&b),
+                    eq_ignore_case(&a, &b),
+                    "{c:?} {other:?}"
+                );
+            }
+        }
+        assert_eq!(fold_key(b"\xffa"), fold_key("\u{FFFD}A".as_bytes()));
     }
 
     #[test]

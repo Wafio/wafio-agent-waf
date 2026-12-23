@@ -29,6 +29,8 @@ pub(crate) struct UnscannedContentFloor {
     pub semantic_marked: bool,
     pub script_incomplete: bool,
     pub script_content: bool,
+    /// A script was refused the JSON document of the body.
+    pub document_refused: bool,
 }
 
 pub(crate) fn apply_uninspected_action(sp: Option<&SemanticPoliciesConfig>) -> &'static str {
@@ -48,7 +50,7 @@ impl UnscannedContentFloor {
         if !self.withheld.is_empty() && !body_owned {
             (raise, hard) = (true, !load_body);
         }
-        if self.other_gap {
+        if self.other_gap || self.document_refused {
             (raise, hard) = (true, true);
         }
         if self.body_gap && !body_owned {

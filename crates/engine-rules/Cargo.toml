@@ -11,6 +11,7 @@ wafio-domain.workspace = true
 wafio-bytetext.workspace = true
 tracing.workspace = true
 memchr.workspace = true
+regex-automata.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

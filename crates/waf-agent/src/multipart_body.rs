@@ -123,4 +123,19 @@ mod tests {
         extract_multipart_fields(b"multipart/form-data", body, &mut q);
         assert_eq!(q.parse_error, "multipart boundary missing");
     }
+
+    #[test]
+    fn an_upload_over_the_parse_limit_is_read_to_it_without_a_mark() {
+        use wafio_engine_rules::{BODY_PARSE_LIMIT_BYTES, RuleBody};
+        install_engine_hooks();
+        let body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\n{}\r\n--b--\r\n",
+            "x".repeat(BODY_PARSE_LIMIT_BYTES)
+        );
+        for cut in [false, true] {
+            let parsed = RuleBody::new(b"multipart/form-data; boundary=b", body.as_bytes(), cut);
+            assert_eq!(parsed.get().multipart_parts[0].value, b"1");
+            assert!(!parsed.unread());
+        }
+    }
 }

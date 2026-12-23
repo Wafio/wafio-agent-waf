@@ -64,6 +64,7 @@ instant-acme.workspace = true
 libc.workspace = true
 nix.workspace = true
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
 pingora.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
