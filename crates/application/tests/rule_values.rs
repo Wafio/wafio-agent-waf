@@ -250,6 +250,23 @@ fn array_positions_and_empty_values_are_not_values() {
 }
 
 #[test]
+fn the_only_value_of_a_json_container_is_a_value() {
+    // The joined text of a container also has its member names or array positions.
+    for (field, json) in [
+        ("json:/user", r#"{"user":{"role":"admin"}}"#),
+        ("json:/roles", r#"{"roles":["admin"]}"#),
+        (
+            "json:/items/*/roles",
+            r#"{"items":[{"roles":["admin"]},{"roles":[]}]}"#,
+        ),
+    ] {
+        assert!(blocks(field, "equals", "admin", json), "{field}");
+        let c = [condition(field, "equals", "admin")];
+        assert!(!matches("allow", &c, &request("", &[], json)), "{field}");
+    }
+}
+
+#[test]
 fn a_body_the_rules_cannot_read_only_logs() {
     let lines = "{\"a\":1}\n{\"a\":2}\n";
     let role = condition("json:/role", "equals", "admin");

@@ -483,8 +483,13 @@ impl<'a> Matcher<'a> {
         if !self.looks_for_something() || !partial && (implied || unpaid) {
             return false;
         }
-        // With one value and nothing left out, the joined text is that value.
-        let mut seen = usize::from(partial);
+        // With one value and nothing left out, the joined text is that value. Not so under a JSON
+        // pointer: a container has its member names or positions in the joined text too.
+        let under_pointer = c
+            .field
+            .split_once(':')
+            .is_some_and(|(base, name)| base.eq_ignore_ascii_case("json") && !name.is_empty());
+        let mut seen = usize::from(partial || under_pointer);
         if !any_value(&c.field, &c.body_scope, ctx, &mut |_| {
             seen += 1;
             seen > 1
