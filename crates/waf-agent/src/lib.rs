@@ -29,6 +29,8 @@ mod setup_ja4;
 mod setup_malware;
 pub mod siem;
 pub mod stderr_log;
+#[cfg(test)]
+mod test_dir;
 pub mod tls;
 
 use std::process::ExitCode;

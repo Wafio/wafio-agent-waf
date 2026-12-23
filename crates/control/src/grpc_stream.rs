@@ -1656,10 +1656,11 @@ mod tests {
         tag: &str,
         sink: Arc<BindThenOk>,
         generation: i64,
-    ) -> (Arc<ControlLink>, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("wafio-cache-retry-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    ) -> (Arc<ControlLink>, crate::test_dir::TestDir) {
+        let dir = crate::test_dir::TestDir::new(&format!(
+            "wafio-cache-retry-{tag}-{}",
+            std::process::id()
+        ));
         let bundle = format!(r#"{{"agent_id":"a","generation":{generation},"apps":[]}}"#);
         crate::bundle_cache::save_bundle_cache(
             &dir,
@@ -1681,7 +1682,7 @@ mod tests {
             calls: AtomicU32::new(0),
             bind_failures: 2,
         });
-        let (l, dir) = link_with_cache("until-bound", sink.clone(), 5);
+        let (l, _dir) = link_with_cache("until-bound", sink.clone(), 5);
         let task = l.start();
         let calls = || sink.calls.load(Ordering::SeqCst);
 
@@ -1698,7 +1699,6 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(calls(), 3, "applied once, not again");
         task.abort();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1707,7 +1707,7 @@ mod tests {
             calls: AtomicU32::new(0),
             bind_failures: 2,
         });
-        let (l, dir) = link_with_cache("superseded", sink.clone(), 5);
+        let (l, _dir) = link_with_cache("superseded", sink.clone(), 5);
         let task = l.start();
         let calls = || sink.calls.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(61)).await;
@@ -1731,7 +1731,6 @@ mod tests {
         task.abort();
         // The live bundle's cache write runs on its own thread: wait for it before the directory goes.
         l.cache_writer.finish();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1757,7 +1756,7 @@ mod tests {
 
     #[test]
     fn security_data_report_includes_malware() {
-        let dir = std::env::temp_dir().join(format!("wafio-secdata-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-secdata-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("malware")).unwrap();
         std::fs::write(dir.join("malware/malware_hashes.txt"), b"test").unwrap();
         let d = dir.to_string_lossy().to_string();
@@ -1778,7 +1777,6 @@ mod tests {
         assert_eq!(v.as_object().unwrap().len(), 9);
         let m = v["malware"]["modified_at"].as_str().unwrap();
         assert!(Timestamp::parse_rfc3339(m).is_ok(), "{m}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

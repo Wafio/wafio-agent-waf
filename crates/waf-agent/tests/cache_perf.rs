@@ -15,7 +15,7 @@
 //! (default 2; every round runs each variant once, the order reversed in the next one).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -32,6 +32,8 @@ use wafio_proto::v1::agent_control_server::{AgentControl, AgentControlServer};
 use wafio_proto::v1::agent_message::Kind as Out;
 use wafio_proto::v1::server_message::Kind as In;
 use wafio_proto::v1::*;
+
+mod common;
 
 const FX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../control/tests/fixtures");
 const KEYS: usize = 64;
@@ -354,8 +356,7 @@ async fn what_the_cache_costs_and_saves_per_request() {
     let body = env_number("WAFIO_PERF_BODY", 4096) as usize;
     let secs = env_number("WAFIO_PERF_STEP_SECS", 6);
     let rounds = env_number("WAFIO_PERF_ROUNDS", 2);
-    let dir: PathBuf = std::env::temp_dir().join(format!("wafio-perf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::Scratch::new(&format!("wafio-perf-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("state")).unwrap();
     std::fs::write(dir.join("data.txt"), "x\n").unwrap();
 
@@ -500,5 +501,4 @@ async fn what_the_cache_costs_and_saves_per_request() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::io::stderr().flush();
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -131,9 +131,7 @@ mod tests {
 
     #[test]
     fn signal_runs_once_in_handover_order() {
-        let dir = std::env::temp_dir().join(format!("wafio-ready-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-ready-{}", std::process::id()));
         let notify = dir.join("notify.sock");
         let systemd = std::os::unix::net::UnixDatagram::bind(&notify).unwrap();
         let pred = dir.join("pred.sock");
@@ -167,7 +165,6 @@ mod tests {
             systemd.recv(&mut buf).is_err(),
             "second signal sends nothing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
