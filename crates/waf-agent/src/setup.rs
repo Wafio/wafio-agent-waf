@@ -724,8 +724,7 @@ mod tests {
 
     #[test]
     fn download_components_ignores_the_retired_crs_name_and_keeps_existing_files() {
-        let dir = std::env::temp_dir().join(format!("wafio-fetch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-fetch-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("user-agents")).unwrap();
         std::fs::write(dir.join("user-agents/bot.txt"), "^x.*\n").unwrap();
         let mut c = fetch_options(&["crs", "ua", "ja4"]);
@@ -742,7 +741,6 @@ mod tests {
             !dir.join("crs").exists(),
             "a retired component name downloads nothing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -772,13 +770,13 @@ mod tests {
             tar.resize(tar.len().div_ceil(512) * 512, 0);
         }
         tar.extend_from_slice(&[0u8; 1024]);
-        let dst = std::env::temp_dir().join(format!("wafio-tar-{}.mmdb", std::process::id()));
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-tar-{}", std::process::id()));
+        let dst = dir.join("GeoLite2-City.mmdb");
         assert_eq!(
             tar_extract(tar.as_slice(), "GeoLite2-City.mmdb", &dst).unwrap(),
             9
         );
         assert_eq!(std::fs::read(&dst).unwrap(), b"MMDB-DATA");
         assert!(tar_extract(tar.as_slice(), "GeoLite2-ASN.mmdb", &dst).is_err());
-        let _ = std::fs::remove_file(&dst);
     }
 }

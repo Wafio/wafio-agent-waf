@@ -541,8 +541,7 @@ fn a_folder_script_sets_the_script_and_leaves_the_request_uri() {
 
 #[test]
 fn a_folder_index_is_a_file_below_the_site_root() {
-    let dir = std::env::temp_dir().join(format!("wafio-fcgi-index-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::test_dir::TestDir::new(&format!("wafio-fcgi-index-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("site/blog")).unwrap();
     std::fs::create_dir_all(dir.join("site/odd/index.php")).unwrap();
     std::fs::create_dir_all(dir.join("out")).unwrap();
@@ -570,7 +569,6 @@ fn a_folder_index_is_a_file_below_the_site_root() {
         assert!(!p.has_folder_index(&long));
     }
     assert!(!pool_at("", "index.php").has_folder_index(b"/blog/"));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
