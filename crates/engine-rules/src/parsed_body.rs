@@ -40,6 +40,8 @@ pub struct RuleBody(Arc<Source>);
 struct Source {
     content_type: Vec<u8>,
     raw: Vec<u8>,
+    /// The body is over the limit of its type, and `raw` is only its start.
+    over: bool,
     /// The body is over the limit of its type, or did not arrive whole.
     partial: bool,
     /// The content type says JSON.
@@ -48,8 +50,11 @@ struct Source {
     parse_time: OnceLock<Duration>,
     /// A condition or a script asked for the JSON.
     json_asked: AtomicBool,
-    /// Every scalar of the document in tree order, with every or the last value of a name.
-    scalars: [OnceLock<Vec<u8>>; 2],
+    /// Every scalar of the document by dotted name, with every or the last value of a repeated
+    /// name, and whether two of them have one dotted name.
+    scalars: [OnceLock<(Vec<u8>, bool)>; 2],
+    /// The same with the last value of a repeated name and one value to a dotted name.
+    by_name: OnceLock<Vec<u8>>,
     texts: [OnceLock<(TextKey, Vec<u8>)>; KEPT_TEXTS],
     text_bytes: AtomicUsize,
     /// What a script engine made of the document.
@@ -69,6 +74,7 @@ impl RuleBody {
         RuleBody(Arc::new(Source {
             content_type: content_type.to_vec(),
             raw: kept.to_vec(),
+            over,
             partial: over || cut && is_json(&media_type) && !is_framed_json(&media_type),
             json: is_json(&media_type),
             ..Default::default()
@@ -78,7 +84,7 @@ impl RuleBody {
     pub fn get(&self) -> &ParsedBody {
         self.0.parsed.get_or_init(|| {
             let started = Instant::now();
-            let mut p = read_body(&self.0.content_type, &self.0.raw);
+            let mut p = read_body(&self.0.content_type, &self.0.raw, self.0.over);
             if self.0.partial {
                 p.mark_partial();
             }
@@ -141,11 +147,28 @@ impl RuleBody {
 
     /// What `json` without a pointer reads: every scalar of the document, one a line. Joined once.
     pub fn all_scalars(&self, members: Members) -> &[u8] {
-        let Some(p) = self.json() else {
-            return &[];
-        };
-        let which = usize::from(members == Members::Last && p.repeats);
-        self.0.scalars[which].get_or_init(|| json_pointer_value(Some(p), "", "", members))
+        self.scalars(members).map_or(&[], |(text, _)| text)
+    }
+
+    /// [`RuleBody::all_scalars`] with the last value of a repeated name, and only the later of two
+    /// paths with one dotted name. None when no two paths share one.
+    pub fn scalars_by_name(&self) -> Option<&[u8]> {
+        let (_, shared) = self.scalars(Members::Last)?;
+        let root = self.json()?.json.as_ref()?;
+        let text = shared.then(|| {
+            self.0
+                .by_name
+                .get_or_init(|| dotted_text(root, Members::Last, true).0)
+        });
+        text.map(Vec::as_slice)
+    }
+
+    fn scalars(&self, members: Members) -> Option<(&[u8], bool)> {
+        let root = self.json()?.json.as_ref()?;
+        let which = usize::from(members == Members::Last);
+        let (text, shared) =
+            self.0.scalars[which].get_or_init(|| dotted_text(root, members, false));
+        Some((text, *shared))
     }
 
     /// The joined text of the target `(field, body scope, members)` names: made by `make` and kept
@@ -216,7 +239,7 @@ impl ParsedBody {
 
 pub fn parse_body_for_rules(content_type: &[u8], raw: &[u8]) -> ParsedBody {
     let (kept, over) = readable(&media_type_of(content_type), raw);
-    let mut p = read_body(content_type, kept);
+    let mut p = read_body(content_type, kept, over);
     if over {
         p.mark_partial();
     }
@@ -241,25 +264,26 @@ fn is_framed_json(media_type: &str) -> bool {
 
 /// The part of `body` to parse, and whether that leaves a JSON document unread.
 fn readable<'a>(media_type: &str, body: &'a [u8]) -> (&'a [u8], bool) {
+    let first = &body[..body.len().min(BODY_PARSE_LIMIT_BYTES)];
     if is_framed_json(media_type) {
-        let fits = body.len() <= BODY_PARSE_LIMIT_BYTES;
-        (if fits { body } else { &[] }, false)
+        (first, false)
     } else if is_json(media_type) {
-        // Half a JSON document does not parse, so none of a longer one is kept.
+        // Of a longer one only the first bytes are kept, and only a whole document in them is read:
+        // one that was padded with blanks.
         let over = body.len() > JSON_PARSE_LIMIT_BYTES;
-        (if over { &[] } else { body }, over)
+        (if over { first } else { body }, over)
     } else if media_type == "application/x-www-form-urlencoded"
         || media_type.starts_with("multipart/")
     {
         // shortcut: a longer form or multipart body is read up to here without a mark, until large
         // bodies are handled.
-        (&body[..body.len().min(BODY_PARSE_LIMIT_BYTES)], false)
+        (first, false)
     } else {
         (&[], false)
     }
 }
 
-fn read_body(content_type: &[u8], raw: &[u8]) -> ParsedBody {
+fn read_body(content_type: &[u8], raw: &[u8], over: bool) -> ParsedBody {
     let mut p = ParsedBody {
         content_type: media_type_of(content_type),
         ..Default::default()
@@ -268,7 +292,7 @@ fn read_body(content_type: &[u8], raw: &[u8]) -> ParsedBody {
         return p;
     }
     if is_json(&p.content_type) {
-        read_json_body(raw, &mut p);
+        read_json_body(raw, over, &mut p);
     } else if p.content_type == "application/x-www-form-urlencoded" {
         read_form_body(raw, &mut p);
     } else if p.content_type.starts_with("multipart/") {
@@ -288,9 +312,11 @@ fn media_type_of(ct: &[u8]) -> String {
     .into_owned()
 }
 
-fn read_json_body(mut raw: &[u8], p: &mut ParsedBody) {
+fn read_json_body(mut raw: &[u8], over: bool, p: &mut ParsedBody) {
     let framed = is_framed_json(&p.content_type);
-    if !framed {
+    // Frames, and the start of a longer body, are read as one whole document or not at all.
+    let whole_only = framed || over;
+    if !whole_only {
         // Most frameworks drop a byte order mark before they parse.
         raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
         // A client with nothing to send may still name the type.
@@ -304,7 +330,7 @@ fn read_json_body(mut raw: &[u8], p: &mut ParsedBody) {
     // Some frameworks read the first document and ignore the rest, so the rules read it too. The
     // body still counts as unread: it is not the JSON its type says.
     match json_text::parse_for_search(raw) {
-        Ok(found) if !(framed && found.trailing) => {
+        Ok(found) if !(whole_only && found.trailing) => {
             p.json = Some(found.value);
             p.repeats = found.repeats;
             p.trailing = found.trailing;
@@ -315,7 +341,10 @@ fn read_json_body(mut raw: &[u8], p: &mut ParsedBody) {
         _ => {}
     }
     p.unread = !framed;
-    p.parse_error = "invalid json body".into();
+    // For the start of a longer body the caller says why.
+    if !over {
+        p.parse_error = "invalid json body".into();
+    }
 }
 
 fn read_form_body(raw: &[u8], p: &mut ParsedBody) {
@@ -461,6 +490,135 @@ impl Lines {
     }
 }
 
+/// One step of the walk in [`in_dotted_name_order`].
+enum Walk<'a> {
+    One(&'a Value),
+    /// The nodes whose dotted names are equal so far, each with what is left of its last name.
+    Alike(Vec<(Cow<'a, [u8]>, usize, &'a Value)>),
+}
+
+/// Every scalar as `json` without a pointer joins them: by their dotted names ("a.b", "a.10", "a.2"),
+/// which is not the order of the tree. Two paths can have one name (a key "a.b", and "b" inside
+/// "a"): both values are given, or with `one_per_name` the later one, and the walk returns true. No
+/// name is built: the names of a deep document are far longer than it is.
+fn in_dotted_name_order<'a>(
+    root: &'a Value,
+    members: Members,
+    one_per_name: bool,
+    f: &mut dyn FnMut(&'a [u8]),
+) -> bool {
+    let mut shared = false;
+    let mut left = vec![Walk::One(root)];
+    while let Some(step) = left.pop() {
+        match step {
+            // A name that goes on past a sibling and then sorts before "." or ".x" comes between
+            // the sibling and what is inside it.
+            Walk::One(node @ Value::Object(m)) if names_interleave(m, members) => {
+                left.push(Walk::Alike(vec![(Cow::default(), 0, node)]));
+            }
+            Walk::One(Value::Object(m)) => {
+                let at = left.len();
+                left.extend(members.of(m).map(|(_, v)| Walk::One(v)));
+                left[at..].reverse();
+            }
+            Walk::One(Value::Array(a)) => {
+                let at = left.len();
+                left.extend(written_order(a.len()).map(|i| Walk::One(&a[i])));
+                left[at..].reverse();
+            }
+            Walk::One(v) => {
+                if let Some(s) = scalar_text(v) {
+                    f(s);
+                }
+            }
+            Walk::Alike(nodes) => {
+                let (mut here, mut values) = (None, 0);
+                let mut next = Vec::new();
+                for (name, at, node) in nodes {
+                    if let Some(&byte) = name.get(at) {
+                        next.push((byte, (name, at + 1, node)));
+                        continue;
+                    }
+                    match node {
+                        Value::Object(m) => next.extend(
+                            members
+                                .of(m)
+                                .map(|(k, v)| (b'.', (Cow::Borrowed(&k[..]), 0, v))),
+                        ),
+                        Value::Array(a) => {
+                            next.extend(a.iter().enumerate().map(|(i, v)| {
+                                (b'.', (Cow::Owned(i.to_string().into_bytes()), 0, v))
+                            }))
+                        }
+                        v => {
+                            if let Some(s) = scalar_text(v) {
+                                values += 1;
+                                match one_per_name {
+                                    true => here = Some(s),
+                                    false => f(s),
+                                }
+                            }
+                        }
+                    }
+                }
+                shared |= values > 1;
+                if let Some(s) = here {
+                    f(s);
+                }
+                // Stable, so nodes with one name stay in the order of the tree.
+                next.sort_by_key(|&(byte, _)| byte);
+                while let Some(&(byte, _)) = next.last() {
+                    let from = next.partition_point(|&(b, _)| b < byte);
+                    let alike: Vec<_> = next.drain(from..).map(|(_, node)| node).collect();
+                    // Alone with some of its name left, a node has nothing to sort against.
+                    let alone = matches!(&alike[..], [(name, at, _)] if *at < name.len());
+                    left.push(if alone {
+                        Walk::One(alike[0].2)
+                    } else {
+                        Walk::Alike(alike)
+                    });
+                }
+            }
+        }
+    }
+    shared
+}
+
+fn dotted_text(root: &Value, members: Members, one_per_name: bool) -> (Vec<u8>, bool) {
+    let mut all = Lines::default();
+    let shared = in_dotted_name_order(root, members, one_per_name, &mut |v| all.push(v));
+    (all.text, shared)
+}
+
+fn names_interleave(m: &[(Vec<u8>, Value)], members: Members) -> bool {
+    let mut names = members.of(m).map(|(k, _)| k);
+    let Some(mut before) = names.next() else {
+        return false;
+    };
+    names.any(|name| {
+        let longer = name.len() > before.len() && name.starts_with(before);
+        let hit = longer && name[before.len()] <= b'.';
+        before = name;
+        hit
+    })
+}
+
+/// `0..n` in the order of the numbers written out: 0, 1, 10, 11, .., 2.
+fn written_order(n: usize) -> impl Iterator<Item = usize> {
+    let max = n.saturating_sub(1);
+    let rest = std::iter::successors((max > 0).then_some(1), move |&i| {
+        if i * 10 <= max {
+            return Some(i * 10);
+        }
+        let mut i = i;
+        while i % 10 == 9 || i >= max {
+            i /= 10;
+        }
+        (i > 0).then_some(i + 1)
+    });
+    (n > 0).then_some(0).into_iter().chain(rest)
+}
+
 pub fn json_pointer_value(
     p: Option<&ParsedBody>,
     pointer: &str,
@@ -471,12 +629,7 @@ pub fn json_pointer_value(
         return Vec::new();
     };
     if pointer.is_empty() {
-        let mut all = Lines::default();
-        any_scalar(root, members, &mut |v| {
-            all.push(v);
-            false
-        });
-        return all.text;
+        return dotted_text(root, members, false).0;
     }
     let nodes = resolve_pointer_nodes(root, pointer, members);
     if let [node] = nodes[..] {
@@ -584,7 +737,9 @@ pub fn join_values_in_key_order(m: &BTreeMap<String, String>, skip_empty: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custom_rules::{RequestRuleContext, RuleCondition, evaluate_condition};
+    use crate::custom_rules::{
+        CustomGuiRule, RequestRuleContext, RuleCondition, evaluate_condition, gui_rule_matches,
+    };
     use crate::rule_values::{read_field, read_field_value};
 
     fn context(content_type: &[u8], body: &[u8]) -> RequestRuleContext {
@@ -599,27 +754,154 @@ mod tests {
     }
 
     #[test]
-    fn paths_that_share_a_name_keep_every_value() {
-        let contains = RuleCondition {
-            field: "json".into(),
-            operator: "contains".into(),
-            value: "attack".into(),
+    fn of_two_paths_with_one_name_a_rule_reads_both_values_and_the_later_alone() {
+        let rule = |operator: &str, value: &str| CustomGuiRule {
+            enabled: true,
+            action: "block".into(),
+            conditions: vec![RuleCondition {
+                field: "json".into(),
+                operator: operator.into(),
+                value: value.into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
-        // The join follows the tree, so the order of keys in the document does not matter.
-        for (body, want) in [
-            (r#"{"a":{"b":"attack"},"a.b":"x"}"#, "attack\nx"),
-            (r#"{"a.b":"x","a":{"b":"attack"}}"#, "attack\nx"),
-            (r#"{"a":{"b":"x"},"a.b":"attack"}"#, "x\nattack"),
-            (r#"{"a.b":"attack","a":{"b":"x"}}"#, "x\nattack"),
-            (r#"{"a":["attack"],"a.0":"x"}"#, "attack\nx"),
-            (r#"[{"a.b":"x","a":{"b":"attack"}}]"#, "attack\nx"),
-            (r#"{"a.":"x","a":{"":"attack"}}"#, "attack\nx"),
-            (r#"{"":{"":"attack"},".":"x"}"#, "attack\nx"),
+        // The order of keys in the document does not matter.
+        for (body, both, later) in [
+            (r#"{"a":{"b":"attack"},"a.b":"x"}"#, "attack\nx", "x"),
+            (r#"{"a.b":"x","a":{"b":"attack"}}"#, "attack\nx", "x"),
+            (r#"{"a":{"b":"x"},"a.b":"attack"}"#, "x\nattack", "attack"),
+            (r#"{"a.b":"attack","a":{"b":"x"}}"#, "x\nattack", "attack"),
+            (r#"{"a":["attack"],"a.0":"x"}"#, "attack\nx", "x"),
+            (r#"[{"a.b":"x","a":{"b":"attack"}}]"#, "attack\nx", "x"),
+            (r#"{"a.":"x","a":{"":"attack"}}"#, "attack\nx", "x"),
+            (r#"{"":{"":"attack"},".":"x"}"#, "attack\nx", "x"),
         ] {
             let ctx = context(b"application/json", body.as_bytes());
-            assert!(evaluate_condition(&contains, &ctx), "{body}");
-            assert_eq!(field(&ctx, "json", ""), want, "{body}");
+            assert_eq!(field(&ctx, "json", ""), both, "{body}");
+            assert!(gui_rule_matches(&rule("contains", "attack"), &ctx), "{body}");
+            assert!(gui_rule_matches(&rule("equals", both), &ctx), "{body}");
+            assert!(gui_rule_matches(&rule("equals", later), &ctx), "{body}");
+            assert!(!evaluate_condition(&rule("equals", later).conditions[0], &ctx));
+        }
+    }
+
+    /// What `json` without a pointer had when every name was built: the values of each name.
+    fn by_built_names<'a>(v: &'a Value, name: &str, out: &mut BTreeMap<String, Vec<&'a [u8]>>) {
+        match v {
+            Value::Object(m) => Members::Last.of(m).for_each(|(k, v)| {
+                by_built_names(v, &format!("{name}.{}", String::from_utf8_lossy(k)), out)
+            }),
+            Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, v)| by_built_names(v, &format!("{name}.{i}"), out)),
+            v => {
+                if let Some(s) = scalar_text(v) {
+                    out.entry(name.to_owned()).or_default().push(s);
+                }
+            }
+        }
+    }
+
+    /// A document whose names run into each other: dots, names that start alike, long arrays.
+    fn document(next: &mut impl FnMut(usize) -> usize, depth: usize, out: &mut String) {
+        const NAMES: [&str; 12] = [
+            "a", "b", "a.b", "a-", "a b", "a.", ".", "", "1", "a.1", "a.10", "ab",
+        ];
+        match if depth == 0 { 0 } else { next(4) } {
+            0 | 1 => out.push_str(&format!("\"{}\"", next(1000))),
+            2 => {
+                out.push('[');
+                for i in 0..[0, 1, 2, 13][next(4)] {
+                    out.push_str(if i == 0 { "" } else { "," });
+                    document(next, depth - 1, out);
+                }
+                out.push(']');
+            }
+            _ => {
+                out.push('{');
+                for i in 0..next(6) {
+                    out.push_str(if i == 0 { "" } else { "," });
+                    out.push_str(&format!("\"{}\":", NAMES[next(NAMES.len())]));
+                    document(next, depth - 1, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    #[test]
+    fn the_joined_order_is_that_of_the_dotted_names() {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..30_000 {
+            let mut body = String::new();
+            document(&mut next, 4, &mut body);
+            let parsed = parse_body_for_rules(b"application/json", body.as_bytes());
+            let root = parsed.json.as_ref().unwrap();
+            let mut built = BTreeMap::new();
+            by_built_names(root, "json", &mut built);
+            let walk = |members, one_per_name| {
+                let mut read = Vec::new();
+                let shared =
+                    in_dotted_name_order(root, members, one_per_name, &mut |v| read.push(v));
+                (read, shared)
+            };
+            let shared = built.values().any(|v| v.len() > 1);
+            let all: Vec<_> = built.values().flatten().copied().collect();
+            assert_eq!(walk(Members::Last, false), (all, shared), "{body}");
+            let later: Vec<_> = built.values().map(|v| v[v.len() - 1]).collect();
+            assert_eq!(walk(Members::Last, true), (later, shared), "{body}");
+            // With every member nothing is left out.
+            let mut every = walk(Members::Every, false).0;
+            let mut tree = Vec::new();
+            any_scalar(root, Members::Every, &mut |v| {
+                tree.push(v);
+                false
+            });
+            every.sort();
+            tree.sort();
+            assert_eq!(every, tree, "{body}");
+        }
+    }
+
+    #[test]
+    fn array_elements_come_as_their_positions_are_written() {
+        for n in [0, 1, 2, 9, 10, 11, 100, 101, 1234] {
+            let mut written: Vec<usize> = (0..n).collect();
+            written.sort_by_key(|i| i.to_string());
+            assert_eq!(written_order(n).collect::<Vec<_>>(), written, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_longer_body_is_read_when_it_is_a_whole_document() {
+        let doc = r#"{"cmd":"run"}"#;
+        let blanks = " ".repeat(JSON_PARSE_LIMIT_BYTES);
+        let framed = format!("{doc}{}x", " ".repeat(BODY_PARSE_LIMIT_BYTES));
+        for (content_type, body, value, unread) in [
+            ("application/json", format!("{doc}{blanks}"), "run", true),
+            ("application/json", format!("{doc}{blanks}x"), "run", true),
+            (
+                "application/json",
+                format!("\u{feff}{doc}{blanks}"),
+                "",
+                true,
+            ),
+            ("application/json", format!("{doc}x{blanks}"), "", true),
+            ("application/json", format!("{blanks}{doc}"), "", true),
+            ("application/grpc+json", framed, "run", false),
+        ] {
+            let ctx = context(content_type.as_bytes(), body.as_bytes());
+            assert_eq!(field(&ctx, "json:/cmd", ""), value);
+            let body = ctx.parsed.as_ref().unwrap();
+            assert_eq!(body.unread(), unread, "{content_type}");
         }
     }
 

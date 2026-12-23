@@ -1,6 +1,6 @@
-//! What custom rules read of a request. For a JSON body with more than one value behind a target, a
-//! rule that blocks or logs holds a condition that looks for something for any one of them; everything
-//! else reads the joined text only, and for a repeated JSON name the text with only its last value too.
+//! What custom rules read of a request. A target is one text, and a repeated JSON name has its last
+//! value in it. With `each_value`, a rule that blocks or logs also holds a condition that looks for
+//! something for any one value. What says that a value is missing or short reads every value too.
 
 use wafio_application::{AnalyzeConfig, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
@@ -13,6 +13,13 @@ fn condition(field: &str, operator: &str, value: &str) -> RuleCondition {
         operator: operator.into(),
         value: value.into(),
         ..Default::default()
+    }
+}
+
+fn each(field: &str, operator: &str, value: &str) -> RuleCondition {
+    RuleCondition {
+        each_value: true,
+        ..condition(field, operator, value)
     }
 }
 
@@ -68,13 +75,13 @@ fn matches(action: &str, conditions: &[RuleCondition], req: &IncomingRequest) ->
 }
 
 fn blocks(field: &str, operator: &str, value: &str, json: &str) -> bool {
-    let c = [condition(field, operator, value)];
+    let c = [each(field, operator, value)];
     matches("block", &c, &request("", &[], json))
 }
 
 #[test]
-fn restricting_rules_test_every_value_of_a_json_body() {
-    let admin = |field: &str| [condition(field, "equals", "admin")];
+fn each_value_tests_every_value_of_a_json_body() {
+    let admin = |field: &str| [each(field, "equals", "admin")];
     for (json, query) in [
         (r#"{"role":"admin","ROLE":"x"}"#, ""),
         (r#"{"ROLE":"x","role":"admin"}"#, ""),
@@ -125,14 +132,14 @@ fn fields_outside_a_json_body_keep_one_text() {
 
 #[test]
 fn values_are_the_parsed_ones_and_conditions_pick_their_own() {
-    let admin = condition("json:/role", "equals", "admin");
+    let admin = each("json:/role", "equals", "admin");
     // A newline inside a value does not make two values of it.
     let req = request("", &[], r#"{"role":"admin\nx","ROLE":"y"}"#);
     assert!(!matches("block", std::slice::from_ref(&admin), &req));
-    let whole = condition("json:/role", "equals", "admin\nx");
+    let whole = each("json:/role", "equals", "admin\nx");
     assert!(matches("block", &[whole], &req));
 
-    let both = [admin, condition("json:/dry", "num_lt", "1")];
+    let both = [admin, each("json:/dry", "num_lt", "1")];
     let req = |json| request("", &[], json);
     let one_low = r#"{"role":"admin","ROLE":"x","dry":1,"DRY":0}"#;
     assert!(matches("block", &both, &req(one_low)));
@@ -183,12 +190,15 @@ fn a_repeated_name_is_read_joined_and_by_its_last_value() {
 
     // Each holds for both values joined and not for the last one.
     let req = request("", &[], r#"{"event":"ping","event":"drop"}"#);
-    for (operator, value) in [("contains", "ping"), ("not_equals", "drop")] {
-        for field in ["json:/event", "param:event", "json"] {
-            let c = [condition(field, operator, value)];
-            assert!(matches("block", &c, &req), "block {field} {operator}");
-            assert!(!matches("allow", &c, &req), "allow {field} {operator}");
+    for field in ["json:/event", "param:event", "json"] {
+        let lacks = [condition(field, "not_equals", "drop")];
+        assert!(matches("block", &lacks, &req), "block {field}");
+        assert!(!matches("allow", &lacks, &req), "allow {field}");
+        let has = [condition(field, "contains", "ping")];
+        for action in ["block", "allow"] {
+            assert!(!matches(action, &has, &req), "{action} {field}");
         }
+        assert!(matches("block", &[each(field, "contains", "ping")], &req));
     }
     let both = request("", &[], r#"{"event":"x","event":"ping"}"#);
     assert!(matches(
@@ -222,16 +232,16 @@ fn array_positions_and_empty_values_are_not_values() {
     ] {
         assert!(!blocks(field, operator, value, json), "{field} {value}");
     }
-    let mut short = condition("json", "num_lt", "5");
+    let mut short = each("json", "num_lt", "5");
     short.transforms = vec!["length".into()];
     let req = request("", &[], r#"{"name":"long enough on its own","n":1}"#);
     assert!(!matches("block", &[short], &req));
-    let mut blank = condition("json", "equals", "");
+    let mut blank = each("json", "equals", "");
     blank.transforms = vec!["remove_whitespace".into()];
     let req = request("", &[], r#"{"name":"x","note":" "}"#);
     assert!(!matches("block", &[blank], &req));
     // Member names are values of their own when the condition asks for names.
-    let mut name = condition("json:/user", "equals", "admin");
+    let mut name = each("json:/user", "equals", "admin");
     let req = request("", &[], r#"{"user":{"admin":true,"other":1}}"#);
     assert!(!matches("block", std::slice::from_ref(&name), &req));
     name.body_scope = "key".into();
@@ -250,7 +260,7 @@ fn the_only_value_of_a_json_container_is_a_value() {
         ),
     ] {
         assert!(blocks(field, "equals", "admin", json), "{field}");
-        let c = [condition(field, "equals", "admin")];
+        let c = [each(field, "equals", "admin")];
         assert!(!matches("allow", &c, &request("", &[], json)), "{field}");
     }
 }
@@ -309,7 +319,7 @@ fn data_after_the_document_keeps_the_empty_reading() {
 fn past_the_value_budget_the_decision_is_logged() {
     let numbers = format!("[{}2]", "1,".repeat(100_000));
     let req = request("", &[], &numbers);
-    let lacking = |i| rule(&format!("r{i}"), "block", &[condition("json", "in", "7,8")]);
+    let lacking = |i| rule(&format!("r{i}"), "block", &[each("json", "in", "7,8")]);
     let v = decide(vec![lacking(0)], &req);
     assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
     let v = decide((0..30).map(lacking).collect(), &req);
@@ -403,6 +413,34 @@ fn a_long_body_that_cannot_be_paid_for_reads_as_nothing_to_a_rule_that_restricts
         (v.action.as_str(), v.coverage.as_str()),
         ("log", "regex_budget")
     );
+}
+
+#[test]
+fn the_shadowed_values_of_a_header_and_a_cookie_are_read_with_each_value() {
+    let headers = [
+        ("X-Role", "admin"),
+        ("x-role", "user"),
+        ("Cookie", "tier=gold; tier=free"),
+        ("Cookie", "beta=1"),
+    ];
+    let req = request("", &headers, "{}");
+    for (field, value) in [
+        ("header:x-role", "admin"),
+        ("header:x-role", "user"),
+        ("cookie:tier", "gold"),
+        ("cookie:tier", "free"),
+        ("cookie:beta", "1"),
+    ] {
+        assert!(matches("block", &[each(field, "equals", value)], &req));
+    }
+    // The text is the value shown before: the last equal name, and no second cookie line.
+    for (field, value) in [("cookie:tier", "gold"), ("cookie:beta", "1")] {
+        assert!(!matches(
+            "block",
+            &[condition(field, "equals", value)],
+            &req
+        ));
+    }
 }
 
 #[test]

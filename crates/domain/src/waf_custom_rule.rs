@@ -55,6 +55,9 @@ pub struct CustomRuleCondition {
     /// "key", "value" or "all" (default). GUI rules only.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub body_scope: String,
+    /// Also test each value of the target by itself. GUI rules that block, challenge or log only.
+    #[serde(skip_serializing_if = "is_false")]
+    pub each_value: bool,
 }
 
 /// The config payload of a mode="tuning" rule.

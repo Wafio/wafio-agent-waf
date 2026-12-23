@@ -343,9 +343,9 @@ and a second copy could run a POST twice.
 ## What custom rules read of a body
 
 A body is parsed when the first GUI rule, tuning rule or script rule asks for it: JSON up to 1 MiB, urlencoded and multipart
-up to 64 KiB (the first 64 KiB of a longer one). The `body` field stays the first 4 KiB. The members of a JSON object are
-read sorted by name, and a repeated name keeps every value: `json`, a `json:` pointer and `param:` join them with newlines,
-while `waf_json()` and `waf_field()` in script rules have the last one. A byte order mark before a JSON document is skipped.
+up to 64 KiB (the first 64 KiB of a longer one). The `body` field stays the first 4 KiB. Of a JSON body over 1 MiB the
+rules read only a document that ends within the first 64 KiB and has nothing but blank space after it there. A byte order
+mark before a JSON document is skipped.
 
 When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
 the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
@@ -359,18 +359,26 @@ frameworks ignore what follows. A tuning rule reads such a body as empty. `appli
 `application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
 they are read up to 64 KiB, as one document, and never marked.
 
-A JSON body can hold more than one value behind a target: a repeated name, names that differ only in case, a `*` pointer,
-or bare `json`. In a GUI rule that blocks, challenges or logs, a condition that looks for something (`contains`,
-`starts_with`, `ends_with`, `equals`, `matches`, `wildcard`, `contains_word`, `cidr`, `in`, `len_gt` and the `num_`
-comparisons, not negated and without the `length` transform) holds when it holds for the joined text or for any one value of
-the body behind `json`, `json:` or `param:`. A position in an array is not a value, the member names of an object are values
-only with the body scope `key`, a blank value never holds, and a member sent twice with the same value is one value. Negated
-conditions, `len_eq`, `len_lt` and `exists`, and every condition of an `allow` or tuning rule, compare the joined text only.
-Query, form, cookie and header fields with more than one value are compared as one text: the values of a query parameter or
-form field joined with commas, one of the values of a header or cookie, and for `multipart:filename` and
-`multipart:content_type` the last part of each field. When a JSON body repeats a name, a rule that blocks, challenges or
-logs also holds a condition that holds for the text with only the last value of each name, and a condition of an `allow` or
-tuning rule must hold for both texts. This does not apply to script rules.
+A condition reads its target as one text. In a JSON body the members of an object are read sorted by name, and of a
+repeated name the last value counts. `json` without a pointer joins every value of the document in the order of their
+dotted names (`a.10` comes before `a.2`). Where two paths have one dotted name, such as a key `a.b` and `b` inside `a`,
+that text has both values, a second text has only the later one, a rule that blocks, challenges or logs holds on either,
+and an allow rule needs both. Names that differ only in case are different names, and a `json:` pointer reads all of them.
+A query parameter or form field with more than one value is its values joined with commas, a header or cookie is one of
+its values, and `multipart:filename` and `multipart:content_type` show the last part of each field.
+
+A condition with `each_value` set to true also reads each value by itself. In a GUI rule that blocks, challenges or logs,
+such a condition that looks for something (`contains`, `starts_with`, `ends_with`, `equals`, `matches`, `wildcard`,
+`contains_word`, `cidr`, `in`, `len_gt` and the `num_` comparisons, not negated and without the `length` transform) holds
+when it holds for the text or for any one value behind `json`, `json:`, `param:`, `query:`, `form:`, `multipart:`,
+`header:` or `cookie:`, of every repeated name. A position in an array is not a value, the member names of an object are
+values only with the body scope `key`, and a blank value never holds. The flag is off in a rule that does not set it.
+
+Negated conditions, `len_eq`, `len_lt` and `exists` never read single values. When a JSON body repeats a name, such a
+condition of a rule that blocks, challenges or logs holds if it holds with the last value of each name or with every
+value, and a condition of an `allow` or tuning rule, of any kind, must hold for both. None of this applies to script
+rules: `waf_field()` and `waf_json()` have the last value of a repeated name, and `waf_values()` lists the values that
+reader has first and then the others.
 
 Regex conditions have two budgets for one request. Text of a JSON body is matched by a lazy DFA and has its own, 128 Mi,
 about one unit a byte of each text it reads. A condition that also tests the single values reads their bytes too, so 64 to

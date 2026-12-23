@@ -1,6 +1,7 @@
-//! The text that the field of a condition or a script names, and the single values of a JSON body.
+//! The text that the field of a condition or a script names, and the single values behind it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -212,14 +213,25 @@ fn multipart_field_values(p: &ParsedBody, name: &str) -> Vec<Vec<u8>> {
 
 /// Every value a field resolves to (script builtins `waf_values`).
 pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
-    // None when the last value of a repeated JSON name leaves nothing, as when only that one was kept.
+    // What a reader of the last value of each JSON name has comes first, in its order, as a script
+    // may take a value by its place; then what only the other values show. None when the last value
+    // leaves nothing, as when only that one was kept.
     let both = |read: &dyn Fn(Members) -> Vec<Vec<u8>>| {
-        let last = read(Members::Last);
-        if last.is_empty() || !ctx.body_repeats_a_name() {
-            last
-        } else {
-            read(Members::Every)
+        let mut values = read(Members::Last);
+        if values.is_empty() || !ctx.body_repeats_a_name() {
+            return values;
         }
+        let mut shown: HashMap<Vec<u8>, usize> = HashMap::new();
+        for v in &values {
+            *shown.entry(v.clone()).or_default() += 1;
+        }
+        for v in read(Members::Every) {
+            match shown.get_mut(&v) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => values.push(v),
+            }
+        }
+        values
     };
     let t = wafio_domain::text_helpers::trim_whitespace_str(field);
     let (base, name, has_name) = match t.split_once(':') {
@@ -275,8 +287,8 @@ pub fn all_field_values(field: &str, ctx: &RequestRuleContext) -> Vec<Vec<u8>> {
     })
 }
 
-/// Feeds `f` every single value a JSON body has behind a `json` or `param` field until it says to
-/// stop, and returns whether it did.
+/// Feeds `f` every single value behind `field`, the values of a repeated name too, until it says to
+/// stop, and returns whether it did. A field with one text of its own (the path, say) has none.
 pub(crate) fn any_value(
     field: &str,
     body_scope: &str,
@@ -284,21 +296,41 @@ pub(crate) fn any_value(
     f: &mut dyn FnMut(&[u8]) -> bool,
 ) -> bool {
     let (base, name) = field.split_once(':').unwrap_or((field, ""));
-    let Some(root) = ctx.json_body().and_then(|p| p.json.as_ref()) else {
-        return false;
-    };
+    let root = || ctx.json_body().and_then(|p| p.json.as_ref());
     match lower(base.as_bytes()).as_slice() {
-        b"param" if !name.is_empty() => {
-            let mut stop = false;
-            follow_json_path(root, name, Members::Every, &mut |v| {
-                stop = stop || any_scalar(v, Members::Every, f);
-            });
-            stop
-        }
-        b"json" if name.is_empty() => any_scalar(root, Members::Every, f),
-        b"json" => resolve_pointer_nodes(root, name, Members::Every)
-            .into_iter()
-            .any(|node| any_single(node, body_scope, Members::Every, f)),
+        b"json" if name.is_empty() => root().is_some_and(|r| any_scalar(r, Members::Every, f)),
+        b"json" => root().is_some_and(|r| {
+            resolve_pointer_nodes(r, name, Members::Every)
+                .into_iter()
+                .any(|node| any_single(node, body_scope, Members::Every, f))
+        }),
+        _ if name.is_empty() => false,
+        b"param" => param_values(ctx, name, Members::Every).iter().any(|v| f(v)),
+        b"query" => form_values(ctx.query_pairs(), name).iter().any(|v| f(v)),
+        b"form" => ctx
+            .parsed_body()
+            .is_some_and(|p| form_values(&p.form_pairs, name).iter().any(|v| f(v))),
+        b"multipart" => ctx.parsed_body().is_some_and(|p| {
+            let mut parts = p.multipart_parts.iter();
+            match name {
+                "filename" => parts.any(|p| !p.filename.is_empty() && f(&p.filename)),
+                "content_type" => parts.any(|p| !p.content_type.is_empty() && f(&p.content_type)),
+                _ => multipart_field_values(p, name).iter().any(|v| f(v)),
+            }
+        }),
+        b"header" => any_named(&ctx.headers, &ctx.more_headers, name, f),
+        b"cookie" => any_named(&ctx.cookies, &ctx.more_cookies, name, f),
         _ => false,
     }
+}
+
+fn any_named(
+    shown: &[(Vec<u8>, Vec<u8>)],
+    more: &[(Vec<u8>, Vec<u8>)],
+    name: &str,
+    f: &mut dyn FnMut(&[u8]) -> bool,
+) -> bool {
+    (shown.iter().chain(more))
+        .filter(|(k, _)| eq_ignore_case(k, name.as_bytes()))
+        .any(|(_, v)| f(v))
 }

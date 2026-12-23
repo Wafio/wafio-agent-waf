@@ -26,6 +26,9 @@ pub struct RuleCondition {
     pub case_sensitive: bool,
     pub transforms: Vec<String>,
     pub body_scope: String,
+    /// The condition of a rule that blocks, challenges or logs also holds for any one value of its
+    /// target. Off in a stored rule, which reads its target as before this existed.
+    pub each_value: bool,
     pub prepared: Prepared,
 }
 
@@ -71,6 +74,7 @@ pub fn decode_rule_condition(
             "case_sensitive",
             "transforms",
             "body_scope",
+            "each_value",
         ],
         |d, i, v| {
             match i {
@@ -80,7 +84,8 @@ pub fn decode_rule_condition(
                 3 => json_decode::boolean(d, v, &mut c.negate),
                 4 => json_decode::boolean(d, v, &mut c.case_sensitive),
                 5 => json_decode::strings(d, v, &mut c.transforms)?,
-                _ => json_decode::string(d, v, &mut c.body_scope),
+                6 => json_decode::string(d, v, &mut c.body_scope),
+                _ => json_decode::boolean(d, v, &mut c.each_value),
             }
             Ok(())
         },
@@ -165,10 +170,14 @@ pub struct RequestRuleContext {
     pub ua: Vec<u8>,
     /// One entry per name; among equal-fold duplicates the first entry wins.
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The values of a header name that `headers` does not show.
+    pub more_headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// Truncated to 4 KiB.
     pub body: Vec<u8>,
     pub host: Vec<u8>,
     pub cookies: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The values of a cookie name that `cookies` does not show.
+    pub more_cookies: Vec<(Vec<u8>, Vec<u8>)>,
     pub uri: Vec<u8>,
     pub path_extension: Vec<u8>,
     pub body_size: i64,
@@ -200,6 +209,10 @@ impl RequestRuleContext {
 
     pub(crate) fn all_json_scalars(&self, members: Members) -> &[u8] {
         self.parsed.as_ref().map_or(&[], |b| b.all_scalars(members))
+    }
+
+    pub(crate) fn scalars_by_name(&self) -> Option<&[u8]> {
+        self.parsed.as_ref().and_then(RuleBody::scalars_by_name)
     }
 
     /// The text `make` joins for a target, made once a request when the body is JSON.
@@ -343,6 +356,28 @@ fn gui_conditions(
     conditions_hold(&r.conditions, or, ctx, holds)
 }
 
+fn is_bare_json(field: &str) -> bool {
+    let (base, name) = field.split_once(':').unwrap_or((field, ""));
+    name.is_empty() && base.eq_ignore_ascii_case("json")
+}
+
+/// Whether `text`, what the condition reads, has all of the values of its target in it.
+fn holds_every_value(c: &RuleCondition, ctx: &RequestRuleContext, text: &[u8]) -> bool {
+    if reads_json(c, ctx) {
+        return match is_bare_json(&c.field) {
+            true => text == &*read_text(&c.field, &c.body_scope, Members::Every, ctx),
+            false => !ctx.body_repeats_a_name(),
+        };
+    }
+    let (base, name) = c.field.split_once(':').unwrap_or((&c.field, ""));
+    match base.to_ascii_lowercase().as_str() {
+        "query" | "form" | "param" => true,
+        // These two show one part of a name only.
+        "multipart" => name != "filename" && name != "content_type",
+        _ => false,
+    }
+}
+
 fn reads_json(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
     let base = c.field.split(':').next().unwrap_or_default();
     (base.eq_ignore_ascii_case("json") || base.eq_ignore_ascii_case("param"))
@@ -369,27 +404,25 @@ pub(crate) fn conditions_hold(
     (!or, read)
 }
 
-/// A rule that blocks, challenges or logs holds a condition when any reading of its target does:
-/// the text of every value, the text a repeated JSON name has with only its last value kept, and,
-/// for a condition that looks for something, any single value of a JSON body. An allow rule needs
-/// both texts and reads no single value.
+/// A condition of a rule that blocks, challenges or logs reads the text of its target as a reader
+/// that keeps the last value of a repeated JSON name has it. One that says what is missing or short
+/// also holds on the text with every value. With `each_value`, one that looks for something also
+/// holds for any one value. An allow rule needs every text and reads no single value.
 fn rule_condition(r: &CustomGuiRule, c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
     if !restricts(r) {
         return evaluate_condition(c, ctx);
     }
     let matcher = Matcher::new(c, true);
-    let (every, last) = matcher.on_joined_texts(ctx);
-    every || last == Some(true) || matcher.on_a_value(ctx)
+    let looks = matcher.looks_for_something();
+    let (any_text, _) = matcher.on_joined_texts(ctx, !looks);
+    any_text || c.each_value && looks && matcher.on_a_value(ctx)
 }
 
 /// A condition as an exemption (an allow or a tuning rule) reads it: against the joined text of its
 /// target, and when the body repeats a JSON name, against both readings of it.
 pub fn evaluate_condition(c: &RuleCondition, ctx: &RequestRuleContext) -> bool {
     let matcher = Matcher::new(c, false);
-    let holds = |ctx: &RequestRuleContext| {
-        let (every, last) = matcher.on_joined_texts(ctx);
-        every && last != Some(false)
-    };
+    let holds = |ctx: &RequestRuleContext| matcher.on_joined_texts(ctx, true).1;
     let held = holds(ctx);
     // An exemption also reads a body with data after its document as empty, and that reading rules.
     if reads_json(c, ctx) && ctx.has_trailing_data() {
@@ -430,33 +463,38 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// The condition against the joined text of its target and, when that reads a body with a
-    /// repeated JSON name, against the text with only the last value of each.
-    fn on_joined_texts(&self, ctx: &RequestRuleContext) -> (bool, Option<bool>) {
+    /// Whether the condition holds on any, and on all, of the texts of its target: the one with the
+    /// last value of each JSON name; for `json` without a pointer also the one with the later of two
+    /// paths that share a dotted name; and, when `every`, the one with every value.
+    fn on_joined_texts(&self, ctx: &RequestRuleContext, every: bool) -> (bool, bool) {
         let c = self.c;
-        let every = read_text(&c.field, &c.body_scope, Members::Every, ctx);
+        let text = read_text(&c.field, &c.body_scope, Members::Last, ctx);
         // Reading the value above parsed the body, if the target reads it.
         let json = reads_json(c, ctx);
+        let bare = json && is_bare_json(&c.field);
+        let by_name = bare.then(|| ctx.scalars_by_name()).flatten();
+        let every = (every && json && (bare || ctx.body_repeats_a_name()))
+            .then(|| read_text(&c.field, &c.body_scope, Members::Every, ctx))
+            .filter(|every| *every != text);
         let pays = if json { Pays::Json } else { Pays::Request };
-        if !(json && ctx.body_repeats_a_name()) {
-            return (self.on_text(&every, Members::Every, pays, ctx), None);
+        let mut any = self.on_text(&text, pays, ctx);
+        let mut all = any;
+        for other in by_name.map(Cow::Borrowed).into_iter().chain(every) {
+            let hit = self.on_text(&other, Pays::LongerJson, ctx);
+            (any, all) = (any || hit, all && hit);
         }
-        let last = read_text(&c.field, &c.body_scope, Members::Last, ctx);
-        (
-            self.on_text(&every, Members::Every, Pays::LongerJson, ctx),
-            Some(self.on_text(&last, Members::Last, Pays::Json, ctx)),
-        )
+        (any, all)
     }
 
     /// The condition against one joined text. When that of a long JSON body cannot be paid for, a
     /// rule that restricts reads the target as if nothing of the body had been read.
-    fn on_text(&self, text: &[u8], members: Members, pays: Pays, ctx: &RequestRuleContext) -> bool {
+    fn on_text(&self, text: &[u8], pays: Pays, ctx: &RequestRuleContext) -> bool {
         self.holds(text, ctx, pays, false).unwrap_or_else(|| {
             if !(self.restricts && ctx.has_long_json()) {
                 return false;
             }
             let bare = ctx.without_body();
-            let text = read_text(&self.c.field, &self.c.body_scope, members, &bare);
+            let text = read_text(&self.c.field, &self.c.body_scope, Members::Last, &bare);
             self.holds(&text, &bare, Pays::Request, false) == Some(true)
         })
     }
@@ -487,22 +525,22 @@ impl<'a> Matcher<'a> {
             )
     }
 
-    /// The condition against each value of a JSON body by itself. A target outside a JSON body has
-    /// its joined text only.
+    /// The condition against each value of its target by itself.
     fn on_a_value(&self, ctx: &RequestRuleContext) -> bool {
         let c = self.c;
-        // The joined text holds all of the values: none of them can contain or outgrow what the
-        // whole does not.
-        let implied = c.transforms.is_empty()
-            && matches!(c.operator.as_str(), "contains" | "contains_word" | "len_gt");
-        if implied || !self.looks_for_something() || !reads_json(c, ctx) {
+        let text = read_text(&c.field, &c.body_scope, Members::Last, ctx);
+        // A text that holds all of the values needs no more: none of them can contain or outgrow
+        // what the whole does not.
+        if c.transforms.is_empty()
+            && matches!(c.operator.as_str(), "contains" | "contains_word" | "len_gt")
+            && holds_every_value(c, ctx, &text)
+        {
             return false;
         }
-        let joined = read_text(&c.field, &c.body_scope, Members::Every, ctx);
         let mut held = false;
         any_value(&c.field, &c.body_scope, ctx, &mut |v| {
             // A value that is the whole text has been tested.
-            if v == &joined[..] {
+            if v == &text[..] {
                 return false;
             }
             let out_of_budget = (ctx.body_budgets.as_ref())

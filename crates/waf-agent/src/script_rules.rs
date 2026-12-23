@@ -607,6 +607,24 @@ end"#;
     }
 
     #[test]
+    fn waf_values_has_the_last_values_first() {
+        for (body, then) in [
+            (
+                r#"{"a":"1","a":"2"}"#,
+                r#"v[0] == "2" and v[1] == "1" and len(v) == 2"#,
+            ),
+            (
+                r#"{"a":"2","a":"1","a":"2"}"#,
+                r#"v[0] == "2" and v[1] == "1" and len(v) == 3"#,
+            ),
+        ] {
+            let script =
+                format!("v = waf_values(\"json:/a\")\nif ({then}) then:\n    waf_block()\nend");
+            assert_eq!(decide(&script, body), "block", "{body}");
+        }
+    }
+
+    #[test]
     fn a_large_document_that_stops_a_script_is_not_a_reason_to_block() {
         let body = format!("[{}1]", "1,".repeat(500_000));
         for (script, per_script_ms) in [

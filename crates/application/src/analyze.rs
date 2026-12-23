@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -522,12 +523,18 @@ fn rule_context_for_request(
 ) -> RequestRuleContext {
     // A later equal-fold name overwrites an earlier one.
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+    let mut more_headers = Vec::new();
     // Searching `headers` for each name would take the square of the number of header lines.
     let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
     for (k, vs) in &req.headers {
-        if let Some(v) = vs.first() {
-            match at.entry(to_lowercase(k)) {
-                Entry::Occupied(e) => headers[*e.get()].1 = v.clone(),
+        if let Some((v, rest)) = vs.split_first() {
+            let name = to_lowercase(k);
+            more_headers.extend(rest.iter().map(|v| (name.clone(), v.clone())));
+            match at.entry(name) {
+                Entry::Occupied(e) => {
+                    let earlier = mem::replace(&mut headers[*e.get()].1, v.clone());
+                    more_headers.push((e.key().clone(), earlier));
+                }
                 Entry::Vacant(e) => {
                     headers.push((e.key().clone(), v.clone()));
                     e.insert(headers.len() - 1);
@@ -566,7 +573,14 @@ fn rule_context_for_request(
     let cut = !req.body_scan_skipped.is_empty() || (original_len as i64) < req.body_size;
     // Also made for a body that did not arrive at all, so that a rule reading it is told.
     let parsed = (body_size > 0 || cut).then(|| RuleBody::new(&req.content_type, &req.body, cut));
-    let cookies = parse_cookie_pairs(&header(b"cookie")).unwrap_or_default();
+    let mut more_cookies = Vec::new();
+    let cookie_header = header(b"cookie");
+    let cookies = parse_cookie_pairs(&cookie_header, &mut more_cookies).unwrap_or_default();
+    for (_, other) in more_headers.iter().filter(|(name, _)| name == b"cookie") {
+        let mut earlier = Vec::new();
+        let pairs = parse_cookie_pairs(other, &mut earlier).unwrap_or_default();
+        more_cookies.extend(earlier.into_iter().chain(pairs));
+    }
     let ext = path_extension(fwd_path);
     RequestRuleContext {
         method: req.method.clone(),
@@ -576,9 +590,11 @@ fn rule_context_for_request(
         country,
         ua: req.user_agent.clone(),
         headers,
+        more_headers,
         body,
         host,
         cookies,
+        more_cookies,
         uri,
         path_extension: to_lowercase(ext.strip_prefix(b".").unwrap_or(ext)),
         body_size,
@@ -591,7 +607,10 @@ fn rule_context_for_request(
 }
 
 /// Name → value, best effort; later duplicates win.
-fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+fn parse_cookie_pairs(
+    raw: &[u8],
+    replaced: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     if raw.is_empty() {
         return None;
     }
@@ -615,7 +634,10 @@ fn parse_cookie_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         }
         let c = cookies.get_or_insert_with(Vec::new);
         match at.entry(name) {
-            Entry::Occupied(e) => c[*e.get()].1 = value.to_vec(),
+            Entry::Occupied(e) => {
+                let earlier = mem::replace(&mut c[*e.get()].1, value.to_vec());
+                replaced.push((name.to_vec(), earlier));
+            }
             Entry::Vacant(e) => {
                 e.insert(c.len());
                 c.push((name.to_vec(), value.to_vec()));
