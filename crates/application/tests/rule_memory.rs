@@ -59,6 +59,26 @@ fn a_long_body_without_room_is_read_as_one_over_the_limit() {
         let v = decide(operator, value, json, "log");
         assert_eq!(v.action, "block", "{operator}");
     }
+    // Documents one to a line: a short first one is read without that memory, and nothing is
+    // refused or marked.
+    let lines = format!(
+        "{{\"role\":\"admin\"}}\n{{\"p\":\"{}\"}}\n",
+        "x".repeat(100_000)
+    );
+    for (value, action) in [("admin", "block"), ("user", "allow")] {
+        let v = decide("equals", value, &lines, "block");
+        assert_eq!(
+            (v.action.as_str(), v.coverage.as_str()),
+            (action, ""),
+            "{value}"
+        );
+    }
+    // A long first one is a long document without room, as before.
+    let v = decide("equals", "user", &format!("{long}\n{{}}\n"), "block");
+    assert_eq!(
+        (v.action.as_str(), v.coverage.as_str()),
+        ("block", "rule_body_unread")
+    );
     drop(room);
     assert_eq!(decide("equals", "admin", &long, "log").action, "block");
 }

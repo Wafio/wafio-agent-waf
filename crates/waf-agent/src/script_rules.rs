@@ -17,8 +17,8 @@ use uddin_waf::{Json, Limits, Profile, RequestContext, Verdict, WafRunner, WafSc
 use wafio_application::ScriptRunner;
 use wafio_domain::json_text::Value;
 use wafio_engine_rules::{
-    CustomScriptRule, Members, RequestRuleContext, RuleBody, ScriptBudget, ScriptResult,
-    all_field_values, read_field,
+    BODY_PARSE_LIMIT_BYTES, CustomScriptRule, Members, RequestRuleContext, RuleBody, ScriptBudget,
+    ScriptResult, all_field_values, read_field,
 };
 
 /// The `Hello.features` entry of this agent: it runs script rules itself.
@@ -376,8 +376,9 @@ impl RequestContext for View<'_> {
         let mut converting = Duration::ZERO;
         // None with too many values, or with no room for one more long document.
         let doc = body.converted(|root| {
-            let held = match body.is_large() {
-                true => Some(Held::take(self.converted, body.len())?),
+            let len = body.document_len();
+            let held = match len > BODY_PARSE_LIMIT_BYTES {
+                true => Some(Held::take(self.converted, len)?),
                 false => None,
             };
             let started = Instant::now();
@@ -750,6 +751,22 @@ end"#;
         }
         // A share is given back with the request's document.
         assert_eq!(FREE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn of_documents_one_to_a_line_only_the_first_counts_against_that_limit() {
+        static FULL: AtomicUsize = AtomicUsize::new(CONVERTED_BYTES_AT_ONCE);
+        static PART: AtomicUsize = AtomicUsize::new(CONVERTED_BYTES_AT_ONCE - 100_000);
+        let script = "if (waf_json() == null) then:\n    waf_log()\nend";
+        let scripts = compile("a", vec![rule("r", 0, script)]).1;
+        let doc = |len: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(len));
+        for (first, taken) in [(1, &FULL), (70_000, &PART)] {
+            let body = format!("{}\n{}\n", doc(first), doc(70_000));
+            let ctx = json_context(body.as_bytes());
+            let r = scripts.run_within(&ctx, budget(5_000), taken);
+            assert_eq!((r.action.as_str(), r.incomplete), ("", false), "{first}");
+            assert!(!ctx.parsed.as_ref().unwrap().unread());
+        }
     }
 
     #[test]

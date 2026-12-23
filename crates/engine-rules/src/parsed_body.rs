@@ -65,6 +65,9 @@ struct Source {
     converted: OnceLock<Box<dyn Any + Send + Sync>>,
     /// A script was not given the document, though it asked for it.
     withheld: AtomicBool,
+    /// The length of the first document of a long body of documents one to a line: all the rules
+    /// read of it.
+    first: OnceLock<usize>,
     /// The share of the memory for long JSON bodies, held while the body is. It stands after the
     /// fields that hold that memory: they are freed before it is given back.
     room: OnceLock<Room>,
@@ -96,8 +99,14 @@ impl RuleBody {
                 return lines;
             }
             let started = Instant::now();
-            let room = self.0.json && self.is_large();
-            let room = room.then(|| RULE_MEMORY.take(memory_of(&self.0.raw)));
+            let mut long = self.0.json && self.is_large();
+            // Of documents one to a line the rules read the first alone. A short one is read as a
+            // short body is, with nothing taken of the memory for long bodies.
+            if long && let Some(first) = first_of_lines(&self.0.raw) {
+                let _ = self.0.first.set(first.len());
+                long = first.len() > BODY_PARSE_LIMIT_BYTES;
+            }
+            let room = long.then(|| RULE_MEMORY.take(memory_of(&self.0.raw)));
             let mut p = match room {
                 // Read as a body over the limit: its start, when that holds the whole document.
                 Some(None) => {
@@ -179,6 +188,12 @@ impl RuleBody {
     /// Whether this is more body than a form or multipart reader takes.
     pub fn is_large(&self) -> bool {
         self.0.raw.len() > BODY_PARSE_LIMIT_BYTES
+    }
+
+    /// The length of the document that is read: the first line of a long body of documents one to a
+    /// line, else the body.
+    pub fn document_len(&self) -> usize {
+        self.0.first.get().copied().unwrap_or_else(|| self.len())
     }
 
     /// What `json` without a pointer reads: every scalar of the document, one a line. Joined once.
@@ -415,6 +430,16 @@ fn long_lines(content_type: &[u8], start: &[u8], over: bool) -> Option<ParsedBod
         content_type: media_type_of(content_type),
         ..Default::default()
     })
+}
+
+/// The first document of a body of two or more, one to a line.
+fn first_of_lines(raw: &[u8]) -> Option<&[u8]> {
+    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+    let mut lines = raw.split(|&c| c == b'\n').filter(|line| !is_blank(line));
+    let first = lines.next()?;
+    // Looked for before the whole body is checked: one long document has no second line.
+    lines.next()?;
+    is_json_lines(raw).then_some(first)
 }
 
 fn is_blank(line: &[u8]) -> bool {

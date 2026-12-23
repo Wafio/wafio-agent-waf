@@ -350,7 +350,8 @@ mark before a JSON document is skipped.
 The JSON bodies over 64 KiB that are read share 192 MiB of memory for the whole agent, counted as six times the length of
 a body and 64 bytes for each of its values and names. A request that finds no room waits up to 200 ms. Then its rules
 read the body as one over the limit, so only a document that ends within the first 64 KiB, the decision carries
-`rule_body_unread`, and `on_uninspected: block` blocks it. A body that is alone is always read.
+`rule_body_unread`, and `on_uninspected: block` blocks it. A body that is alone is always read. Newline-delimited JSON
+whose first document is at most 64 KiB takes none of that memory, since only that document is read.
 
 When a rule asks for a JSON body it cannot read in full (over the limit, not delivered or decoded whole, or not valid JSON),
 the decision carries `rule_body_unread` and is logged at least. This mark never blocks, also not under
@@ -424,7 +425,7 @@ finish. The time it takes to parse the body and to convert it for `waf_json()` i
 
 `waf_json()` of a document of more than 262,144 members and elements returns nothing, since it cannot fit the memory
 limit of a script. A document over 64 KiB is converted only while the process holds at most 4 MiB of such documents,
-counted as sent; past that `waf_json()` returns nothing too. In both cases the decision carries `rule_body_unread`, and
+counted as sent; past that `waf_json()` returns nothing too. Of newline-delimited JSON only the first document counts. In both cases the decision carries `rule_body_unread`, and
 `on_uninspected: block` blocks it.
 
 A script rule that was not given the document, or that does not finish on a JSON body over 64 KiB, runs once more with
