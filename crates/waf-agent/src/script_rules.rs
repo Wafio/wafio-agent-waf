@@ -692,9 +692,13 @@ end"#;
                 "waf_json()\nif (waf_field(\"json:/token\") == \"\") then:\n    waf_block()\nend",
                 "block",
             ),
-            // An allow that only the run without the body gives does not stand.
+            // An allow stands only when both runs give it.
             (
                 "waf_json()\nif (waf_field(\"json:/token\") == \"\") then:\n    waf_allow()\nend",
+                "",
+            ),
+            (
+                "waf_json()\nif (waf_field(\"json:/token\") == \"x\") then:\n    waf_allow()\nend",
                 "",
             ),
         ] {
