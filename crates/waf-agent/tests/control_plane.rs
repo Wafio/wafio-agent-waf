@@ -687,7 +687,165 @@ async fn agent_talks_to_the_control_plane() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The tests that hold the cache write back need the feature `test-cache-delay`; the one above runs
+/// An agent that runs one app from a cached bundle, with its cache directory in `mode`.
+struct WithBundle {
+    dir: std::path::PathBuf,
+    listen: u16,
+    pid: u32,
+    _stop: KillOnDrop,
+    _notify: UnixDatagram,
+    _conns: mpsc::UnboundedReceiver<Conn>,
+}
+
+impl WithBundle {
+    async fn start(tag: &str, mode: u32) -> WithBundle {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        let (listen, up) = (common::free_port(), counting_upstream());
+        let bundle = format!(
+            r#"{{"agent_id":"cf4","project_id":"p","generation":1,"apps":[{{"app_id":"web","listen_host":"127.0.0.1","listen_port":{listen},"upstream":"http://127.0.0.1:{up}","mode":"block"}}]}}"#
+        );
+        wafio_control::save_bundle_cache(
+            &dir.join("state"),
+            bundle.as_bytes(),
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let (cp, conns) = serve_fake(malware_snapshot()).await;
+        let notify_path = dir.join("notify.sock");
+        let notify = UnixDatagram::bind(&notify_path).unwrap();
+        let mut command = agent_command(&dir, &cp, &notify_path);
+        std::fs::set_permissions(cache_dir(&dir), std::fs::Permissions::from_mode(mode)).unwrap();
+        let pid = command.spawn().unwrap().id();
+        WithBundle {
+            dir,
+            listen,
+            pid,
+            _stop: KillOnDrop(pid),
+            _notify: notify,
+            _conns: conns,
+        }
+    }
+
+    /// A connection with a chunked upload of `body`, all of it but the end of its chunks.
+    fn upload(&self, body: &[u8]) -> TcpStream {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut s = loop {
+            match TcpStream::connect(("127.0.0.1", self.listen)) {
+                Ok(s) => break s,
+                Err(e) => assert!(std::time::Instant::now() < until, "not listening: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "POST /u HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len()).unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(b"\r\n").unwrap();
+        s
+    }
+
+    fn finish(mut s: TcpStream) -> String {
+        s.write_all(b"0\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    /// Whether the agent holds a file of its cache directory that has no name.
+    fn holds_a_body_file(&self) -> bool {
+        let cache = self.dir.join("cache");
+        std::fs::read_dir(format!("/proc/{}/fd", self.pid))
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .any(|to| to.starts_with(&cache) && to.to_string_lossy().ends_with("(deleted)"))
+    }
+}
+
+/// The agent keeps a long body that arrives in a file of its cache directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_body_goes_to_a_file_of_the_cache_directory() {
+    let agent = WithBundle::start("files", 0o700).await;
+    tokio::task::spawn_blocking(move || {
+        let body = vec![b'a'; 200 << 10];
+        let open = agent.upload(&body);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !agent.holds_a_body_file() {
+            assert!(std::time::Instant::now() < until, "no file for the body");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let reply = WithBundle::finish(open);
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.ends_with(&body.len().to_string()),
+            "{reply}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A cache directory that passes the check of its owner and mode and takes no file: the agent
+/// starts without files for request bodies, says so, and serves a long one from memory. Root
+/// writes to such a directory all the same, so it has nothing to show there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_body_passes_an_agent_whose_cache_directory_takes_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let agent = WithBundle::start("readonly", 0o500).await;
+    tokio::task::spawn_blocking(move || {
+        let body = vec![b'a'; 200 << 10];
+        let reply = WithBundle::finish(agent.upload(&body));
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.ends_with(&body.len().to_string()),
+            "{reply}"
+        );
+        let log = std::fs::read_to_string(agent.dir.join("agent.log")).unwrap();
+        assert!(log.contains("large request bodies stay in memory"), "{log}");
+        let cache = agent.dir.join("cache");
+        std::fs::set_permissions(cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// An application that answers with the length of the body it got.
+fn counting_upstream() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = std::io::BufReader::new(s);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if std::io::BufRead::read_line(&mut s, &mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                s.read_exact(&mut body).unwrap();
+                let n = length.to_string();
+                let _ = write!(
+                    s.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{n}",
+                    n.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+/// The tests that hold the cache write back need the feature `test-cache-delay`; the others run
 /// without it.
 #[cfg(feature = "test-cache-delay")]
 mod held_writes {

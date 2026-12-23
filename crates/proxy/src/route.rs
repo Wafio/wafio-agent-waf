@@ -204,7 +204,11 @@ impl RouteApp {
                 return None;
             }
             Err(_) => {
-                let r = if st.timeout_is_408() {
+                let r = if st.on_disk() {
+                    let why = spool::Refused::Failed(std::io::ErrorKind::TimedOut.into());
+                    spool::warn_refused(&route.app_id, &why);
+                    OutboundResponse::error(503, "No room for the request body")
+                } else if st.timeout_is_408() {
                     OutboundResponse::error(408, "Request timeout")
                 } else {
                     malformed_request_response()

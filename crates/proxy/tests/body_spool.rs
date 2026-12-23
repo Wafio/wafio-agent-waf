@@ -1,13 +1,19 @@
 //! Request bodies past the memory threshold go to temporary files: the same verdicts, the same
-//! bytes at the application, nothing left behind, and `503` past the disk limit.
+//! bytes at the application and nothing left behind. Where a file cannot be written, the body
+//! stays in memory.
 
 mod common;
 
+use std::fs::File;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::*;
+use nix::libc;
 use tokio::io::AsyncWriteExt;
 use wafio_agent_pages::field_paths::{RequestFieldRule, transform_request_body};
 use wafio_proxy::{AppSpec, BodySpool, Proxy, ProxyOptions};
@@ -44,6 +50,25 @@ fn files_in(dir: &Dir) -> BodySpool {
     spool.memory_per_body = 8 * KIB;
     spool.resident_bytes = 0;
     spool
+}
+
+/// What `BodySpool::free_space` says of a file system with no room left.
+fn full(_: &File) -> io::Result<(u64, u64)> {
+    Ok((0, 100 << 30))
+}
+
+/// Room for the first write of a file, none for the next: the file system turns full or
+/// read-only while a body arrives.
+fn turns_full(file: &File) -> io::Result<(u64, u64)> {
+    let free = if file.metadata()?.len() == 0 { 50 } else { 0 };
+    Ok((free << 30, 100 << 30))
+}
+
+fn turns_read_only(file: &File) -> io::Result<(u64, u64)> {
+    if file.metadata()?.len() > 0 {
+        return Err(io::Error::from_raw_os_error(libc::EROFS));
+    }
+    turns_full(file)
 }
 
 /// Serves `apps` with the fake engine; returns the address of the first.
@@ -203,6 +228,10 @@ async fn a_body_in_a_file_gets_the_verdict_of_a_body_in_memory() {
             let file = verdict(spool, ct, body.as_bytes(), in_chunks, "64M").await;
             assert_eq!(memory.0, want, "{ct}: {}", memory.1);
             assert_eq!(file, memory, "{ct} chunked={in_chunks}");
+            let mut spool = files_in(&dir);
+            spool.free_space = turns_full;
+            let back = verdict(Some(spool), ct, body.as_bytes(), in_chunks, "64M").await;
+            assert_eq!(back, memory, "{ct} chunked={in_chunks}, full half way");
         }
     }
     // A chunked body passes the policy limit after its start went to the file: the refusal
@@ -219,72 +248,175 @@ async fn a_body_in_a_file_gets_the_verdict_of_a_body_in_memory() {
     assert_eq!(dir.names(), 0);
 }
 
+/// Files only save memory. Whatever keeps one from being written, the body is served from memory,
+/// as without files: before its first byte and half way through.
 #[tokio::test]
-async fn past_the_disk_limit_is_503_and_the_next_body_is_served() {
-    let dir = Dir::new("limit");
+async fn a_body_no_file_takes_stays_in_memory() {
+    let dir = Dir::new("kept");
     let up = http_upstream().await;
-    let mut spool = files_in(&dir);
-    spool.disk_bytes = 100 * KIB as u64;
-    let (_h, addr) = serve(
-        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
-        Some(spool),
-    );
-    for raw in [
-        post("/u", "text/plain", &letters(LONG)),
-        chunked("/u", "text/plain", &letters(LONG)),
+    let body = letters(LONG);
+    let mut cases = vec![];
+    let mut small = files_in(&dir);
+    small.disk_bytes = 100 * KIB as u64;
+    cases.push(("past the limit of the files", small));
+    cases.push((
+        "no directory",
+        BodySpool {
+            dir: "/nonexistent/body-spool".into(),
+            ..files_in(&dir)
+        },
+    ));
+    for (name, free_space) in [
+        ("no free space", full as fn(&File) -> io::Result<(u64, u64)>),
+        ("full half way", turns_full),
+        ("read-only half way", turns_read_only),
     ] {
-        let mut c = Client::connect(addr).await.unwrap();
-        let resp = c.send(&raw).await.unwrap();
-        assert_eq!(
-            (resp.status, resp.header("connection")),
-            (503, Some("close"))
-        );
+        cases.push((
+            name,
+            BodySpool {
+                free_space,
+                ..files_in(&dir)
+            },
+        ));
     }
-    assert_eq!(up.count(), 0);
-    // What the refused bodies took of the limit is free again.
-    for _ in 0..2 {
-        let resp = one(addr, &post("/u", "text/plain", &letters(90 * KIB))).await;
-        assert_eq!(resp.status, 200);
+    for (name, spool) in cases {
+        let (_h, addr) = serve(
+            vec![spooled_app(&format!("http://{}", up.addr), "{}")],
+            Some(spool),
+        );
+        let mut c = Client::connect(addr).await.unwrap();
+        for raw in [
+            post("/u", "text/plain", &body),
+            chunked("/u", "text/plain", &body),
+        ] {
+            assert_eq!(c.send(&raw).await.unwrap().status, 200, "{name}");
+            assert!(up.last().body == body, "{name}: {}", up.last().body.len());
+        }
     }
     assert_eq!(dir.names(), 0);
 }
 
-#[tokio::test]
-async fn without_its_directory_only_short_bodies_pass() {
-    let up = http_upstream().await;
-    let mut spool = BodySpool::new("/nonexistent/body-spool".into());
-    spool.memory_per_body = 8 * KIB;
-    spool.resident_bytes = 0;
-    let (_h, addr) = serve(
-        vec![spooled_app(&format!("http://{}", up.addr), "{}")],
-        Some(spool),
-    );
-    let long = one(addr, &post("/u", "text/plain", &letters(LONG))).await;
-    assert_eq!(long.status, 503);
-    let short = one(addr, &post("/u", "text/plain", &letters(4 * KIB))).await;
-    assert_eq!(short.status, 200);
+static WRITES: AtomicUsize = AtomicUsize::new(0);
+
+fn counted(_: &File) -> io::Result<(u64, u64)> {
+    WRITES.fetch_add(1, Ordering::Relaxed);
+    Ok((50 << 30, 100 << 30))
 }
 
-/// Without a directory a long body passes only while it fits the room for long bodies in memory,
-/// which it gives back when it is done.
+/// The room for long bodies in memory goes to bodies that arrive, not to heads, and is given back
+/// when its body is done. Which bodies went to a file shows in the writes, which one test counts.
 #[tokio::test]
-async fn a_long_body_stays_in_memory_while_there_is_room_for_it() {
+async fn the_room_for_long_bodies_is_taken_by_their_bytes() {
+    let dir = Dir::new("room");
     let up = http_upstream().await;
-    let mut spool = BodySpool::new("/nonexistent/body-spool".into());
-    spool.memory_per_body = 8 * KIB;
+    let mut spool = files_in(&dir);
+    spool.free_space = counted;
     spool.resident_bytes = LONG + LONG / 2;
     let (_h, addr) = serve(
         vec![spooled_app(&format!("http://{}", up.addr), "{}")],
         Some(spool),
     );
     let raw = post("/u", "text/plain", &letters(LONG));
+    let written = || WRITES.load(Ordering::Relaxed);
+    // Two clients send a head and nothing of its body.
+    let head = &raw[..raw.len() - LONG];
+    let mut silent = [
+        Client::connect(addr).await.unwrap(),
+        Client::connect(addr).await.unwrap(),
+    ];
+    for c in &mut silent {
+        c.0.get_mut().write_all(head).await.unwrap();
+    }
+    settle().await;
+    assert_eq!(one(addr, &raw).await.status, 200);
+    assert_eq!(written(), 0, "a head takes no room");
+    // All of one body but its last byte is here: it has the room, the next one goes to a file.
     let (start, end) = raw.split_at(raw.len() - 1);
     let mut first = Client::connect(addr).await.unwrap();
     first.0.get_mut().write_all(start).await.unwrap();
     settle().await;
-    assert_eq!(one(addr, &raw).await.status, 503);
+    assert_eq!(one(addr, &raw).await.status, 200);
+    let after_second = written();
+    assert!(after_second > 0, "no room is left");
     assert_eq!(first.send(end).await.unwrap().status, 200);
     assert_eq!(one(addr, &raw).await.status, 200);
+    assert_eq!(written(), after_second, "the room is free again");
+    // A body keeps its room until the application has it: while that waits, another goes to a
+    // file.
+    let slow = http_upstream_delayed("", b"ok", Duration::from_secs(2)).await;
+    let mut spool = files_in(&dir);
+    spool.free_space = counted;
+    spool.resident_bytes = LONG + LONG / 2;
+    let (_h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", slow.addr), "{}")],
+        Some(spool),
+    );
+    let mut waiting = vec![];
+    for _ in 0..2 {
+        let mut c = Client::connect(addr).await.unwrap();
+        c.0.get_mut().write_all(&raw).await.unwrap();
+        waiting.push(c);
+        settle().await;
+    }
+    assert!(
+        written() > after_second,
+        "the first body still has the room"
+    );
+    for c in &mut waiting {
+        assert_eq!(read_reply(&mut c.0).await.unwrap().status, 200);
+    }
+}
+
+fn stuck(_: &File) -> io::Result<(u64, u64)> {
+    std::thread::sleep(Duration::from_secs(2));
+    Ok((50 << 30, 100 << 30))
+}
+
+/// The time to read a body ends while the disk does not answer: that is not the client's doing.
+#[tokio::test]
+async fn a_disk_that_stops_answering_is_503_and_not_the_clients_408() {
+    let dir = Dir::new("stuck");
+    let up = http_upstream().await;
+    let mut spool = files_in(&dir);
+    spool.free_space = stuck;
+    let mut a = spooled_app(&format!("http://{}", up.addr), "{}");
+    a.proxy_config = br#"{"timeouts":{"read_ms":500}}"#.to_vec();
+    let (_h, addr) = serve(vec![a], Some(spool));
+    let resp = one(addr, &post("/u", "text/plain", &letters(LONG))).await;
+    assert_eq!(resp.status, 503);
+}
+
+/// A rule that encrypts a field rewrites the body in memory: what was read into a file does not go
+/// to the application as it came.
+#[tokio::test]
+async fn a_body_a_rule_encrypts_reaches_the_application_encrypted() {
+    let dir = Dir::new("encrypt");
+    let up = http_upstream().await;
+    let rules = format!(
+        r#"{{"path_exceptions":[{{"path":"/pay","match":"prefix",
+        "field_rules":[{{"field":"card","action":"encrypt_aes","aes_key":"{KEY}"}}]}}]}}"#
+    );
+    let (_h, addr) = serve(
+        vec![spooled_app(&format!("http://{}", up.addr), &rules)],
+        Some(files_in(&dir)),
+    );
+    let pad = String::from_utf8(letters(LONG)).unwrap();
+    let plain = format!(r#"{{"card":"4111111111111111","pad":"{pad}"}}"#);
+    let resp = one(addr, &post("/pay", "application/json", plain.as_bytes())).await;
+    assert_eq!(resp.status, 200);
+    let sent = up.last().body.clone();
+    assert!(
+        !String::from_utf8_lossy(&sent).contains("4111111111111111"),
+        "the field is coded"
+    );
+    let decrypt = RequestFieldRule {
+        field: "card".into(),
+        action: "decrypt_aes".into(),
+        cipher_key_hex: KEY.into(),
+        ..Default::default()
+    };
+    let (back, _) = transform_request_body(&sent, b"", "json", &[decrypt]);
+    assert!(back == plain.as_bytes(), "{}", back.len());
 }
 
 #[tokio::test]

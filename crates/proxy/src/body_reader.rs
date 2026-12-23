@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::head_parser::{self, HeadError};
-use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute};
+use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute, warn_kept};
 
 /// A request body: the bytes and the trailers a chunked body carried.
 #[derive(Default)]
@@ -37,7 +37,7 @@ pub enum Stop {
     TooLong { data: Vec<u8>, size: usize },
     /// There is no memory to hold what arrived.
     NoMemory,
-    /// The body is too long for memory and cannot be written to a file.
+    /// What was written of the body to a file cannot be read back.
     Spool(Refused),
 }
 
@@ -61,6 +61,7 @@ pub struct BodyState {
     in_raw_read: AtomicBool,
     small_buffer: AtomicBool,
     silent_eof: AtomicBool,
+    on_disk: AtomicBool,
 }
 
 impl BodyState {
@@ -73,6 +74,11 @@ impl BodyState {
     /// connection just ends.
     pub fn closed_silently(&self) -> bool {
         self.silent_eof.load(Ordering::Relaxed)
+    }
+
+    /// The deadline passed while waiting for the disk, which is not the client's doing: 503.
+    pub fn on_disk(&self) -> bool {
+        self.on_disk.load(Ordering::Relaxed)
     }
 
     /// The read failed because the trailers did not fit the read buffer: answered
@@ -136,7 +142,8 @@ impl Drop for Claim {
 }
 
 /// Where a body is read to: memory, and past what one body may hold there, a file, with memory
-/// as the buffer of the next piece.
+/// as the buffer of the next piece. Where the file takes no more, all of it is in memory, as
+/// without files.
 struct Sink<'a> {
     mem: Vec<u8>,
     spool: Option<&'a Arc<Spool>>,
@@ -145,11 +152,13 @@ struct Sink<'a> {
     /// in a file.
     keep: usize,
     start: Vec<u8>,
+    st: &'a BodyState,
 }
 
 impl<'a> Sink<'a> {
-    fn new(spool: Option<&'a Arc<Spool>>, keep: usize) -> Sink<'a> {
+    fn new(spool: Option<&'a Arc<Spool>>, keep: usize, st: &'a BodyState) -> Sink<'a> {
         Sink {
+            st,
             mem: Vec::new(),
             spool,
             file: None,
@@ -171,8 +180,18 @@ impl<'a> Sink<'a> {
                 self.file.insert(spool.file())
             }
         };
-        file.append(&mut self.mem).await.map_err(Stop::Spool)?;
-        self.mem.shrink_to(PIECE);
+        self.st.on_disk.store(true, Ordering::Relaxed);
+        match file.append(&mut self.mem).await {
+            Ok(()) => self.mem.shrink_to(PIECE),
+            Err(why) => {
+                warn_kept(&why);
+                let mut data = file.read_back(self.mem.len()).await.map_err(Stop::Spool)?;
+                data.extend_from_slice(&self.mem);
+                self.mem = data;
+                (self.file, self.spool) = (None, None);
+            }
+        }
+        self.st.on_disk.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -282,20 +301,21 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
         mut n: usize,
         whole: Option<usize>,
     ) -> Result<(), Stop> {
-        let Some(spool) = sink.spool else {
-            return self.append(&mut sink.mem, n, whole).await;
-        };
-        let hold = spool.memory_per_body().max(sink.keep);
-        // A body that goes to a file claims nothing for its whole length.
-        let whole = whole.filter(|&w| w <= hold);
         while n > 0 {
+            // Anew each time: a file that takes no more leaves the rest to memory.
+            let Some(spool) = sink.spool else {
+                return self.append(&mut sink.mem, n, whole).await;
+            };
+            let hold = spool.memory_per_body().max(sink.keep);
             let most = if sink.file.is_some() { PIECE } else { hold };
             let step = n.min(most.saturating_sub(sink.mem.len()));
             if step == 0 {
                 sink.flush(spool).await?;
                 continue;
             }
-            self.append(&mut sink.mem, step, whole).await?;
+            // A body that goes to a file claims nothing for its whole length.
+            self.append(&mut sink.mem, step, whole.filter(|&w| w <= hold))
+                .await?;
             n -= step;
         }
         Ok(())
@@ -404,7 +424,7 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
         // Neither a length nor chunked: a request has no body.
         -2 => Ok(Body::default()),
         -1 => {
-            let mut sink = Sink::new(spool, keep);
+            let mut sink = Sink::new(spool, keep, st);
             loop {
                 let size = rd.read_chunk_length(st).await?;
                 if size == 0 {
@@ -447,12 +467,20 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
                 rd.append(&mut data, keep.min(n), None).await?;
                 return Err(Stop::TooLong { data, size: n });
             }
+            let mut sink = Sink::new(spool, 0, st);
+            let (mut room, mut rest) = (None, n);
             // A body longer than one may hold in memory stays there while the shared room lasts.
-            let room = spool
-                .filter(|s| n > s.memory_per_body())
-                .and_then(|s| s.keep_resident(n));
-            let mut sink = Sink::new(spool.filter(|_| room.is_none()), 0);
-            rd.take(&mut sink, n, Some(n)).await?;
+            // The room is taken once a sixteenth of the body has arrived: a head alone takes none.
+            if let Some(spool) = spool.filter(|s| s.may_keep(n)) {
+                let first = (n / 16).max(spool.memory_per_body());
+                rd.append(&mut sink.mem, first, None).await?;
+                rest -= first;
+                room = spool.keep_resident(n);
+                if room.is_some() {
+                    sink.spool = None;
+                }
+            }
+            rd.take(&mut sink, rest, Some(n)).await?;
             let data = sink.finish().await?;
             Ok(Body {
                 data,
@@ -600,6 +628,25 @@ mod tests {
         assert_eq!(over(b"9\r\nabc", -1).await, (b"abc".to_vec(), 9));
         assert_eq!(over(b"2\r\nab\r\n7\r\nc", -1).await, (b"abc".to_vec(), 9));
         assert_eq!(over(b"4\r\nabcd\r\n1\r\n", -1).await, (b"abc".to_vec(), 5));
+    }
+
+    /// A body that may go to a file takes memory for one piece of it, whatever length it declares.
+    #[tokio::test]
+    async fn a_body_on_its_way_to_a_file_claims_no_room_for_its_length() {
+        let spool = Spool::new(crate::BodySpool::new("/nonexistent/spool".into()));
+        let n = 96 << 10;
+        let st = BodyState::default();
+        let mut io: &[u8] = b"";
+        // Enough of it with the head for a claim of the whole length.
+        let mut buf = BytesMut::from(&vec![b'a'; 10 << 10][..]);
+        let mut rd = Rd {
+            io: &mut io,
+            buffer: &mut buf,
+            cap: 16 << 10,
+        };
+        let mut sink = Sink::new(Some(&spool), 0, &st);
+        assert!(rd.take(&mut sink, n, Some(n)).await.is_err(), "it is cut");
+        assert!(sink.mem.capacity() < n, "{}", sink.mem.capacity());
     }
 
     /// A body that comes in many reads is one vector: sized once where the length is declared,
