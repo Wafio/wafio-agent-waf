@@ -359,24 +359,28 @@ frameworks ignore what follows. A tuning rule reads such a body as empty. `appli
 `application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
 they are read up to 64 KiB, as one document, and never marked.
 
-A target can hold more than one value: a repeated JSON name, names that differ only in case, a repeated query parameter,
-form or multipart field, header or cookie, a `*` pointer, or bare `json`. In a GUI rule that blocks, challenges or logs, a
-condition that looks for something (`contains`, `starts_with`, `ends_with`, `equals`, `matches`, `wildcard`,
-`contains_word`, `cidr`, `in`, `len_gt` and the `num_` comparisons, not negated and without the `length` transform) holds
-when it holds for the joined text or for any one value. A position in an array is not a value, the member names of an
-object are values only with the body scope `key`, and a value with nothing left after the transforms never holds. Negated
+A JSON body can hold more than one value behind a target: a repeated name, names that differ only in case, a `*` pointer,
+or bare `json`. In a GUI rule that blocks, challenges or logs, a condition that looks for something (`contains`,
+`starts_with`, `ends_with`, `equals`, `matches`, `wildcard`, `contains_word`, `cidr`, `in`, `len_gt` and the `num_`
+comparisons, not negated and without the `length` transform) holds when it holds for the joined text or for any one value of
+the body behind `json`, `json:` or `param:`. A position in an array is not a value, the member names of an object are values
+only with the body scope `key`, a blank value never holds, and a member sent twice with the same value is one value. Negated
 conditions, `len_eq`, `len_lt` and `exists`, and every condition of an `allow` or tuning rule, compare the joined text only.
-For a header or cookie that text is one of its values, and for `multipart:filename` and `multipart:content_type` it has the
-last part of each field. When a JSON body repeats a name, a rule that blocks, challenges or logs also holds a condition
-that holds for the text with only the last value of each name, and a condition of an `allow` or tuning rule must hold for
-both texts. This does not apply to script rules.
+Query, form, cookie and header fields with more than one value are compared as one text: the values of a query parameter or
+form field joined with commas, one of the values of a header or cookie, and for `multipart:filename` and
+`multipart:content_type` the last part of each field. When a JSON body repeats a name, a rule that blocks, challenges or
+logs also holds a condition that holds for the text with only the last value of each name, and a condition of an `allow` or
+tuning rule must hold for both texts. This does not apply to script rules.
 
-Regex conditions have two budgets for one request, counted as compiled instructions times bytes read. Text of a JSON body
-has its own, 32 Mi: a pattern of 32 instructions reads 1 MiB of it. Past it a condition on that text does not hold and the
-decision carries `regex_budget`, which only logs. All other text has 512 Ki: past it the decision carries `regex_budget`,
-a GUI `allow` rule does not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two
-million short values for one request. Past it conditions compare the joined text only and the decision carries
-`rule_value_limit`, which only logs.
+Regex conditions have two budgets for one request. Text of a JSON body is matched by a lazy DFA and has its own, 128 Mi,
+about one unit a byte: 128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more,
+and its own matcher then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A
+condition on JSON text that cannot be paid for does not hold and the decision carries `regex_budget`, which only logs. On a
+body over 64 KiB, a rule that blocks, challenges or logs reads such a target as if nothing of the body had been read, so a
+condition that says what a value is not still holds. All other text has 512 Ki, counted as compiled instructions times bytes
+read: past it the decision carries `regex_budget`, a GUI `allow` rule does not apply, and `on_uninspected: block` may block.
+Testing single values has a budget too, about two million short values for one request. Past it conditions compare the
+joined text only and the decision carries `rule_value_limit`, which only logs.
 
 ## Script rules
 
@@ -392,8 +396,13 @@ runtime error, hits a limit, passes the deadline, panics or finds the budget spe
 worst, the coverage says `script_error` (a runtime error) or `script_timeout` (anything else), and a gap the request itself
 causes (an error, a limit or a panic) may be raised to a block by `on_uninspected: block`, while a gap that load causes
 (the deadline, the budget) never is. A script that read the JSON of a body over 64 KiB is only logged when it does not
-finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script. Nothing a
-script does changes the request: the variables are copies and the `waf_*` builtins only read.
+finish. The time it takes to parse the body and to convert it for `waf_json()` is not counted against a script.
+
+A script rule that does not finish on a JSON body over 64 KiB runs once more with nothing of the body read, in 15 ms of its
+own for all such runs of a request, and a `block` or `log` verdict from that run stands. `waf_json()` of a document over
+64 KiB is converted only while the process holds at most 4 MiB of such documents, counted as sent; past that it returns
+nothing and the decision carries `rule_body_unread`. Nothing a script does changes the request: the variables are copies and
+the `waf_*` builtins only read.
 
 ## Without an engine
 
