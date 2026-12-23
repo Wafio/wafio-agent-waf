@@ -156,12 +156,13 @@ pub(super) fn inspect_request(
     if let Some(res) = check_path_login(req, cfg, &paths) {
         return res;
     }
-    // A GUI allow rule ends inspection after the path access controls, unless a regex went unread for lack of
-    // budget or the rule asked for a body that could not be read.
+    // A GUI allow rule ends inspection after the path access controls, unless a rule went without a test for
+    // lack of budget or the allow rule asked for a body that could not be read.
     let body_unread = gui.allow_read_json
         && !d.rule_body_owned
         && d.rule_body.as_ref().is_some_and(RuleBody::unread);
-    if gui.action == "allow" && !regex_incomplete && !body_unread {
+    let budgets_spent = d.body_budgets.as_ref().is_some_and(|b| b.spent());
+    if gui.action == "allow" && !regex_incomplete && !budgets_spent && !body_unread {
         return verdict_for_gui_rule(&gui);
     }
     if let Some(res) = scan_uploads(req, cfg, d) {

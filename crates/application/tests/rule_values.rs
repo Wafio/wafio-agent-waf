@@ -540,14 +540,19 @@ fn an_exemption_does_not_rest_on_a_long_text_that_was_not_read() {
     assert_eq!(analyze(&req, &cfg).action, "block");
 }
 
-/// A script that asks for the document and is not given it.
-struct Refused;
+/// A script that asks for the document and is not given it, for what is in it or for load.
+struct Refused {
+    load: bool,
+}
 
 impl ScriptRunner for Refused {
     fn run_script_rules(&self, ctx: &RequestRuleContext, _: ScriptBudget) -> ScriptResult {
         let body = ctx.parsed.as_ref().expect("a body");
         body.json();
-        body.withhold();
+        match self.load {
+            true => body.starve(),
+            false => body.withhold(),
+        }
         ScriptResult::default()
     }
 }
@@ -556,14 +561,18 @@ impl ScriptRunner for Refused {
 fn a_document_a_script_is_refused_is_blocked_only_by_policy() {
     wafio_engine_api::install(&FakeEngine);
     let req = request("", &[], r#"{"a":1}"#);
-    for (policy, action) in [("block", "block"), ("log", "log")] {
+    for (policy, load, action) in [
+        ("block", false, "block"),
+        ("log", false, "log"),
+        ("block", true, "log"),
+    ] {
         let cfg = AnalyzeConfig {
             custom_script_rules: vec![CustomScriptRule {
                 id: "s".into(),
                 enabled: true,
                 ..Default::default()
             }],
-            script_runner: Some(Arc::new(Refused)),
+            script_runner: Some(Arc::new(Refused { load })),
             semantic_policies: Some(SemanticPoliciesConfig {
                 on_uninspected: policy.into(),
                 ..Default::default()
@@ -659,4 +668,54 @@ fn a_rule_settled_by_its_json_condition_pays_for_no_regex_after_it() {
         &req,
     );
     assert_eq!(v.message, b"custom_gui_rule:r", "{}", v.coverage);
+}
+
+#[test]
+fn an_allow_rule_does_not_apply_after_a_budget_of_the_body_ran_out() {
+    wafio_engine_api::install(&FakeEngine);
+    let body = format!(
+        r#"{{"q":"{}","src":"partner","z":"wafio-test-sql"}}"#,
+        noise(200_000)
+    );
+    let req = request("", &[], &body);
+    let stops = rule("b", "block", &[condition("json", "matches", STOPS)]);
+    let partner = rule("a", "allow", &[condition("json:/src", "equals", "partner")]);
+    assert_eq!(decide(vec![partner.clone()], &req).action, "allow");
+    // The rule before it went without its test, so the engines still look.
+    let v = decide(vec![stops, partner], &req);
+    assert_eq!(
+        (v.action.as_str(), v.coverage.as_str()),
+        ("block", "regex_budget")
+    );
+}
+
+#[test]
+fn a_tuning_rule_reads_a_body_with_data_after_its_document_as_empty() {
+    wafio_engine_api::install(&FakeEngine);
+    let action = |operator: &str, body: &str| {
+        let cfg = AnalyzeConfig {
+            custom_tuning_rules: vec![TuningRule {
+                id: "t".into(),
+                enabled: true,
+                scope: TuningScope {
+                    logic: "and".into(),
+                    conditions: vec![condition("json:/src", operator, "partner")],
+                },
+                effect: TuningEffect {
+                    skip_semantic: vec!["*".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        analyze(&request("", &[], body), &cfg).action
+    };
+    let body = r#"{"src":"partner","z":"wafio-test-sql"}"#;
+    let more = format!("{body} x");
+    assert_eq!(action("equals", body), "allow");
+    assert_eq!(action("equals", &more), "block");
+    // Read as empty, the value is not "partner".
+    assert_eq!(action("not_equals", body), "block");
+    assert_ne!(action("not_equals", &more), "block");
 }

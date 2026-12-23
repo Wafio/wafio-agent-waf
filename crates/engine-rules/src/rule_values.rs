@@ -71,6 +71,12 @@ impl BodyBudgets {
         self.transforms.fetch_sub(cost, Ordering::Relaxed) >= cost
     }
 
+    /// Whether a rule went without testing something for lack of a budget: an allow rule that
+    /// follows proves nothing.
+    pub fn spent(&self) -> bool {
+        self.values_spent() || self.regex().exhausted()
+    }
+
     /// Whether a value or a text went untested for lack of budget.
     pub fn values_spent(&self) -> bool {
         self.values.load(Ordering::Relaxed) < 0 || self.transforms.load(Ordering::Relaxed) < 0
@@ -347,4 +353,27 @@ fn any_named(
     (shown.iter().chain(more))
         .filter(|(k, _)| eq_ignore_case(k, name.as_bytes()))
         .any(|(_, v)| f(v))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_costs_more_than_another_transform() {
+        for (name, paid) in [("lowercase", true), ("sha256", false)] {
+            let transforms = [name.to_string()];
+            // A value costs 3 under a plain transform and 9 under a hash.
+            let budgets = BodyBudgets::new(0, 8);
+            assert_eq!(budgets.pays_for_a_value(&transforms, 1), paid, "{name}");
+            assert_eq!(budgets.spent(), !paid);
+            // A byte of a text under a hash counts as four.
+            let half = REQUEST_TRANSFORM_BUDGET as usize / 2;
+            assert_eq!(
+                BodyBudgets::new(0, 0).pays_for_transforms(&transforms, half),
+                paid,
+                "{name}"
+            );
+        }
+    }
 }
