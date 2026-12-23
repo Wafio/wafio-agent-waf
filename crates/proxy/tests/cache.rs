@@ -56,9 +56,10 @@ async fn a_page_with_a_lifetime_is_kept_and_sent_again_without_asking_the_applic
 
 #[tokio::test]
 async fn a_copy_is_not_sent_past_its_lifetime_and_the_new_answer_takes_its_place() {
+    // Lifetimes count whole seconds: a copy of two seconds is fresh for one at least.
     let up = counting(
         "200 OK",
-        "Content-Type: text/html\r\nCache-Control: public, max-age=1\r\n",
+        "Content-Type: text/html\r\nCache-Control: public, max-age=2\r\n",
     )
     .await;
     let s = site(up, spec(), |_| {}).await;
