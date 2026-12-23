@@ -16,7 +16,8 @@
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod body_reader;
+mod body_limit;
+mod body_reader;
 mod cache;
 pub mod cert_store;
 pub mod client_hello;
@@ -27,6 +28,7 @@ mod edge_stats;
 pub mod fastcgi;
 pub mod head_parser;
 pub(crate) mod https;
+mod linger;
 pub mod listeners;
 pub(crate) mod maintenance;
 pub mod metrics;
@@ -39,6 +41,7 @@ pub mod route;
 pub mod siem;
 mod signed_in;
 pub mod sniff;
+mod spool;
 mod static_files;
 #[doc(hidden)]
 pub mod testing;
@@ -55,6 +58,7 @@ pub use decision::{DecisionEvent, DecisionSink};
 pub use edge_stats::CompressionCounters;
 pub use proxy::{Proxy, ProxyOptions};
 pub use siem::{SiemEvent, SiemEventSender};
+pub use spool::BodySpool;
 pub use static_files::{MAX_BROWSER_CACHE_S, RefusalCode, StaticRefusal, StaticSpec};
 
 use std::cell::Cell;

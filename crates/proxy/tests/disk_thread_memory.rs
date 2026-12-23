@@ -82,7 +82,9 @@ async fn grows_little(
         len >> 10,
         grew >> 10
     );
-    assert!(grew < ANSWERS * left / 4, "{what}: {} KiB", grew >> 10);
+    // Not under 128 MiB: threads running side by side keep up to 73 MiB however many the answers.
+    let bound = (ANSWERS * left / 4).max(128 * MIB);
+    assert!(grew < bound, "{what}: {} KiB", grew >> 10);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

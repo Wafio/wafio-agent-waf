@@ -56,16 +56,12 @@ async fn a_page_with_a_lifetime_is_kept_and_sent_again_without_asking_the_applic
 
 #[tokio::test]
 async fn a_copy_is_not_sent_past_its_lifetime_and_the_new_answer_takes_its_place() {
-    // Lifetimes count whole seconds: a copy of two seconds is fresh for one at least.
-    let up = counting(
-        "200 OK",
-        "Content-Type: text/html\r\nCache-Control: public, max-age=2\r\n",
-    )
-    .await;
-    let s = site(up, spec(), |_| {}).await;
+    // Three seconds: the first copy lives more than two, whatever fraction of a second it was made
+    // at.
+    let s = site(then_long("public, max-age=3").await, spec(), |_| {}).await;
     assert_eq!(x_cache(&fetch(s.addr, &get("/a")).await), "MISS");
     assert_eq!(x_cache(&fetch(s.addr, &get("/a")).await), "HIT");
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
     let late = fetch(s.addr, &get("/a")).await;
     assert_eq!((x_cache(&late), late.text().as_str()), ("MISS", "answer 2"));
     assert_eq!(s.up.count(), 2);

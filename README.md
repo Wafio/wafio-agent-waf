@@ -199,7 +199,8 @@ main host name and the path prefix of an app, compresses its answers, serves fil
 reports them in `EdgeStatus`, see "Main host name and path prefix", "Compression", "Static files" and "Response cache"; a build
 sends `edge_cache` even when its cache directory cannot be used, because the control plane reads a missing feature as an agent that
 is too old and the refusal reaches it through `EdgeStatus`), `path_upstreams` (it sends some paths of an app to a backend of their
-own, see "Backends by path"), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
+own, see "Backends by path"), `body_spool` (it writes long request bodies to files and keeps those of an app with
+`proxy_config.body_spool: false` in memory), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
 "HTTPS from the agent") and, only when no engine is installed, `no_semantic_engine`. The official agent never sends the last
 one. `tls_certificates` goes in every Hello of an agent that could use its key directory at start; without one the start logs a
 warning that names the directory and the cause, the feature is left out, and the `tls` objects of the bundles are ignored. The
@@ -286,6 +287,50 @@ them. The counter `wafio_waf_maintenance_responses_total` counts the answers, pr
 
 The agent accepts control messages of at most 4 MiB, a bundle included (tonic's limit, set explicitly). The control plane keeps a bundle
 under it; a larger one would end the stream and the agent would keep its last bundle.
+
+## Request body limits
+
+`proxy_config.max_body_bytes` of the app (default 64 MiB) holds in block and monitor mode: a longer body gets 413 and a decision
+event of category `BodyLimit`, and a change applies to a running listener. `request_body_limit` of the policy (default 5 MB) holds
+in block mode: a longer body gets the 403 block page and the same category. Monitor mode records it and forwards the request.
+
+A declared `Content-Length` over a limit is answered before the body is read; a chunked body is read up to the limit. A chunked
+body over both limits gets the 403 of the policy in block mode, not 413, unless one chunk takes it past `max_body_bytes`, and
+like any block it counts toward `--jail-threshold`. For a policy refusal the agent reads the first 64 KiB, which holds the body
+preview of the event. A body with a `Content-Encoding`, or one whose client waits for `100 Continue`, is refused without reading
+it and has no preview. The rest of a refused body is read and dropped, so the client gets the answer and not a reset. After a
+policy refusal this lasts as long as the read timeout of the request allows (30 s without one), otherwise at most 30 s, and it
+ends after 5 s without data. A 403 for a declared length then keeps the connection; any other refusal closes it. A body the
+agent has no memory to hold gets 503.
+
+For a declared length the agent claims the whole room once a sixteenth of the body has arrived. Such claims of all arriving
+bodies together stay under 256 MiB; past that a body takes memory as it arrives, and none is refused for it.
+
+A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
+Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.
+
+Long request bodies take little memory when many arrive at once. A body longer than 64 KiB that has a declared length stays in
+memory only while such bodies together fit 80 MiB, so a single upload of 64 MiB does not touch the disk. The agent decides
+that when a sixteenth of the body, at most 1 MiB, has arrived. Past that, and for a chunked body
+past 64 KiB, the body is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
+0600) and lies in the cache directory `/var/cache/wafio-waf`, so nothing is left after a restart. Before the verdict the agent
+reads the body back into memory and inspects it as before; the application gets nothing until then, and then gets it from the
+file. Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. The agent
+keeps those buffers for the next body while bodies are in files. A body that a
+decrypt or encrypt field rule rewrites is sent from memory. The files together take at most 4 GiB (`WAFIO_BODY_SPOOL_BYTES`, in
+bytes; `0` keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Files only save memory:
+past a limit, or when a file cannot be written (a full or read-only file system), the body stays in memory as without files,
+and the agent logs one line a minute. A request gets 503 only when there is no memory for its body, when what was written
+of it cannot be read back for inspection, or when the disk stops answering while the body arrives. A file that cannot be
+read while its body goes to the application gives 502. An agent that cannot use the cache directory, or cannot make a file in
+it, keeps bodies in memory. A disk that fills while long uploads arrive therefore leaves each of them in memory, up to
+`max_body_bytes`, as without files: twenty uploads of 40 MiB can then take 800 MiB.
+
+An app can turn the files off with `proxy_config.body_spool: false`; absent or `null` means on. Its bodies then stay in memory and
+are never written to a file, whatever their number, with the same limits as before. The price is memory: every body that is
+arriving or being sent takes its full length, so twenty uploads of 64 MiB at once take more than 1 GiB. When the system refuses
+the agent that memory the request gets 503, and on a small machine Linux may end the agent before that. Turn it off when request
+bodies must not reach the disk and the machine has memory for the uploads that can arrive at once.
 
 ## FastCGI upstreams
 

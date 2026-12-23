@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wafio_proxy::{
-    CacheHost, CacheRefusal, CacheRefusalCode, CacheRule, CacheSpec, HostFacts, valid_app_id,
+    BodySpool, CacheHost, CacheRefusal, CacheRefusalCode, CacheRule, CacheSpec, HostFacts,
+    valid_app_id,
 };
 
 use crate::bundle::{BundleApp, CacheEntry};
@@ -62,6 +63,34 @@ pub fn open() -> CacheSetup {
             CacheSetup::Unusable(refusal)
         }
     }
+}
+
+/// Where large request bodies go: files with no name in the cache directory, or nowhere when that
+/// cannot be used or written. `limit` is `WAFIO_BODY_SPOOL_BYTES`, what the files may take together: 4 GiB
+/// when empty, `0` to keep every body in memory.
+pub fn body_spool(setup: &CacheSetup, limit: &str) -> Option<BodySpool> {
+    let CacheSetup::Ready(host) = setup else {
+        tracing::warn!("[inline-proxy] no directory for large request bodies: they stay in memory");
+        return None;
+    };
+    let mut spool = BodySpool::new(host.dir().to_owned());
+    if !limit.is_empty() {
+        match limit.parse() {
+            Ok(bytes) => spool.disk_bytes = bytes,
+            Err(_) => tracing::warn!("ignoring invalid WAFIO_BODY_SPOOL_BYTES={limit}"),
+        }
+    }
+    if spool.disk_bytes == 0 {
+        return None;
+    }
+    if let Err(e) = spool.writable() {
+        tracing::warn!(
+            "[inline-proxy] no file can be made in {} ({e}): large request bodies stay in memory",
+            spool.dir.display()
+        );
+        return None;
+    }
+    Some(spool)
 }
 
 fn invalid(field: &str) -> CacheRefusal {
@@ -767,5 +796,30 @@ mod tests {
             detail: String::new(),
         });
         assert!(host_view(Some(&dead), &[app("a", Some(entry()))]).is_none());
+    }
+
+    #[test]
+    fn large_bodies_go_to_the_cache_directory_unless_told_not_to() {
+        let (setup, dir) = ready();
+        let limit = |text| body_spool(&setup, text).map(|s| s.disk_bytes);
+        assert_eq!(limit(""), Some(4 << 30));
+        assert_eq!(limit("1000"), Some(1000));
+        assert_eq!(limit("lots"), Some(4 << 30));
+        assert_eq!(limit("0"), None);
+        // A directory that passes the check of its owner and mode and takes no file. Root writes
+        // to it all the same.
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(m));
+            mode(0o500).unwrap();
+            assert!(CacheHost::open(&dir.0, nix::unistd::geteuid().as_raw()).is_ok());
+            assert_eq!(limit(""), None);
+            mode(0o700).unwrap();
+        }
+        let dead = CacheSetup::Unusable(CacheRefusal {
+            code: CacheRefusalCode::DirUnusable,
+            detail: String::new(),
+        });
+        assert!(body_spool(&dead, "").is_none());
     }
 }

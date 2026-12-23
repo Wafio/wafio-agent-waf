@@ -11,6 +11,7 @@ use super::format::{Loaded, StoredHead};
 use super::{Ask, Ctx, Old, Pending};
 use crate::config::Route;
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 use crate::upstream::Forwarded;
 
 /// The headers that make a request conditional. The question of the cache replaces the visitor's.
@@ -177,7 +178,7 @@ async fn run(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard) {
         cx.req,
         cx.peer,
         cx.remote,
-        &[],
+        &Payload::default(),
         None,
         old.validator.as_ref(),
         true,

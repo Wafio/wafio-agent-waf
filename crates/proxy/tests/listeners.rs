@@ -128,7 +128,7 @@ async fn apply_errors_change_nothing() {
         Err("invalid app route in WAF bundle".into())
     );
     let mut limits = app("A", a, &up2);
-    limits.proxy_config = br#"{"max_body_bytes":2048}"#.to_vec();
+    limits.proxy_config = br#"{"timeouts":{"read_ms":5000}}"#.to_vec();
     assert_eq!(
         h.proxy.apply(vec![limits]),
         Err("route listener limits or timeouts changed; agent restart required".into())

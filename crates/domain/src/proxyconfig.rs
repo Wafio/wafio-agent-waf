@@ -51,6 +51,9 @@ pub struct ProxyConfig {
     pub strip_path_prefix: String,
     /// Paths of the app that another backend answers.
     pub path_upstreams: Vec<PathUpstream>,
+    /// `body_spool: false`: long request bodies of the app stay in memory and are never written to
+    /// a file. Absent or null means they may be.
+    pub body_spool_off: bool,
 }
 
 /// One backend for a path of the app and everything below it; the app's own upstream answers the
@@ -314,6 +317,10 @@ impl ConfigDecoder {
             self.string(v, &mut pc.strip_path_prefix, "strip_path_prefix");
         } else if key_matches(k, "path_upstreams") {
             self.path_upstreams(v, &mut pc.path_upstreams);
+        } else if key_matches(k, "body_spool") {
+            let mut on = !pc.body_spool_off;
+            self.boolean(v, &mut on, "body_spool");
+            pc.body_spool_off = !on;
         }
     }
 }

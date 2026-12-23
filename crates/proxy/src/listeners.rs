@@ -48,7 +48,7 @@ pub struct RouteSpec {
 }
 
 /// `Route::listener_limits`.
-type Limits = (i64, i64, i64, usize);
+type Limits = (i64, i64, usize);
 
 impl Serves {
     /// The limits and timeouts a plain listener cannot change in place. `None`: an HTTPS listener

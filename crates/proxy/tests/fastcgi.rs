@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::*;
+use wafio_agent_pages::field_paths::{RequestFieldRule, transform_request_body};
 
 #[tokio::test]
 async fn route_answers_over_fastcgi_with_cgi_params() {
@@ -401,4 +402,32 @@ async fn php_fpm_with_keep_conn_serves_every_request_from_one_worker() {
             "the kept connection stays on one worker"
         );
     }
+}
+
+/// The rules of the script a request runs can decrypt its body, whatever the request's path says,
+/// so the policy limit waits for the plaintext.
+#[tokio::test]
+async fn a_body_a_script_rule_decrypts_counts_by_its_plaintext() {
+    const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let (addr, _fake) = fake_fcgi().await;
+    let port = free_port();
+    let mut a = fcgi_app(port, format!("fcgi://{addr}"), "/var/www", "");
+    a.analysis = analysis_setup(&format!(
+        r#"{{"request_body_limit":"100K","path_exceptions":[{{"path":"/pay.php","match":"exact",
+        "field_rules":[{{"field":"card","action":"decrypt_aes","aes_key":"{KEY}"}}]}}]}}"#
+    ));
+    let (_h, proxy) = Harness::serve(vec![a]);
+    let encrypt = RequestFieldRule {
+        field: "card".into(),
+        action: "encrypt_aes".into(),
+        cipher_key_hex: KEY.into(),
+        ..Default::default()
+    };
+    let plain = format!("card={}", "4".repeat(92_000));
+    let form = "application/x-www-form-urlencoded";
+    let (sent, _) = transform_request_body(plain.as_bytes(), b"", "form", &[encrypt]);
+    assert!(sent.len() > 100 << 10, "{}", sent.len());
+    // The path runs /pay.php, as PHP-FPM does for a file below a script; the rule names the script only.
+    let resp = one(proxy, &post("/pay.php/card.php", form, &sent)).await;
+    assert_eq!((resp.status, resp.body), (201, plain.into_bytes()));
 }

@@ -50,12 +50,17 @@ fn env_number(name: &str, default: u64) -> u64 {
 }
 
 struct Conn {
+    /// The message the stream opened with, read before the Welcome.
+    first: Option<AgentMessage>,
     inbound: Streaming<AgentMessage>,
     out: mpsc::Sender<Result<ServerMessage, Status>>,
 }
 
 impl Conn {
     async fn next(&mut self) -> AgentMessage {
+        if let Some(message) = self.first.take() {
+            return message;
+        }
         tokio::time::timeout(Duration::from_secs(60), self.inbound.message())
             .await
             .expect("agent message")
@@ -76,6 +81,9 @@ impl AgentControl for Fake {
         req: Request<Streaming<AgentMessage>>,
     ) -> Result<Response<Self::StreamStream>, Status> {
         let (tx, rx) = mpsc::channel(16);
+        // The Hello first, as the control plane does: the start probe closes on the Welcome.
+        let mut inbound = req.into_inner();
+        let first = inbound.message().await?;
         tx.send(Ok(ServerMessage {
             kind: Some(In::Welcome(Welcome {
                 agent_id: "agent-uuid".into(),
@@ -86,7 +94,8 @@ impl AgentControl for Fake {
         .await
         .unwrap();
         let _ = self.conns.send(Conn {
-            inbound: req.into_inner(),
+            first,
+            inbound,
             out: tx,
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -398,7 +407,9 @@ async fn what_the_cache_costs_and_saves_per_request() {
     };
     // Every decision the agent reports is read and dropped, so the stream never holds it back; the
     // acks of the bundles are kept.
-    let Conn { mut inbound, out } = stream;
+    let Conn {
+        mut inbound, out, ..
+    } = stream;
     let (ack_tx, mut acks) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok(Some(message)) = inbound.message().await {

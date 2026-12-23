@@ -10,6 +10,7 @@ use crate::config::{Route, Target};
 use crate::proxy::Shared;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
+use crate::spool::Payload;
 use crate::static_files::LOOKUP_WAIT;
 
 /// What a FastCGI backend runs when the path alone does not say it. Looked up once, before the
@@ -98,7 +99,7 @@ pub(crate) async fn forward_fcgi(
     host: &[u8],
     remote: &str,
     headers: &Headers,
-    body: &[u8],
+    body: &Payload,
 ) -> Result<OutboundResponse, String> {
     let lines: Vec<(Vec<u8>, Vec<u8>)> = headers
         .iter()
