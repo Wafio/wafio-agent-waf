@@ -143,3 +143,21 @@ fn start(mut f: flags::AgentArgs) -> Result<(), String> {
     run::finish_cache_write_blocking();
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start turns the release on before anything can fail it, so one without its required flags
+    /// shows that it did.
+    #[test]
+    fn a_start_hands_the_pages_of_long_bodies_back() {
+        let args = flags::Cli::try_parse_from(["wafio-waf-agent"])
+            .unwrap()
+            .agent;
+        assert!(start(args).is_err());
+        wafio_engine_rules::rule_memory::AFTER_BODY
+            .get()
+            .expect("set by a start")();
+    }
+}
