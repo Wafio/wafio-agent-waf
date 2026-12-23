@@ -612,6 +612,9 @@ pub fn redact_body_preview(
     preview.to_vec()
 }
 
+/// The most of one field's value in the preview.
+const PREVIEW_VALUE: usize = 256;
+
 /// "name=value&…" of text fields (≤ 256 bytes each), file names
 /// for files, mask-named parts as [MASKED]; at most 20 parts.
 pub fn compose_multipart_preview(
@@ -629,7 +632,7 @@ pub fn compose_multipart_preview(
     };
     let mut mr = multipart::Reader::new(body, boundary);
     let mut parts: Vec<Vec<u8>> = Vec::new();
-    while let Ok(Some(p)) = mr.next_decoded_part() {
+    while let Ok(Some(p)) = mr.next_preview_part(PREVIEW_VALUE) {
         let name = p.form_field_name();
         let filename = p.client_file_name();
         let names =
@@ -641,8 +644,8 @@ pub fn compose_multipart_preview(
         } else if !filename.is_empty() {
             parts.push([name.as_slice(), b"=[file:", &filename, b"]"].concat());
         } else {
-            let val = &p.body[..p.body.len().min(256)];
-            if p.read_error_within(256).is_none() && !val.is_empty() {
+            let val = &p.body[..p.body.len().min(PREVIEW_VALUE)];
+            if p.read_error_within(PREVIEW_VALUE).is_none() && !val.is_empty() {
                 parts.push([name.as_slice(), b"=", val].concat());
             }
         }

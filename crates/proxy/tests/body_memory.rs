@@ -1,0 +1,169 @@
+//! An upload is in memory once: from the read, through inspection, to the application. The heap of
+//! the whole test process is counted, and can be made to refuse large blocks, so this binary holds
+//! one test and its client and upstream keep no body.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+use common::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+const MIB: usize = 1 << 20;
+const PIECE: usize = 64 << 10;
+const BODY: usize = 16 * MIB;
+/// What a request takes besides its body: buffers, the preview, the decision.
+const REST: usize = 2 * MIB;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Blocks of this size and larger are refused, as when memory is out.
+static REFUSED_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+struct Counting;
+
+fn grew(by: usize) {
+    PEAK.fetch_max(LIVE.fetch_add(by, SeqCst) + by, SeqCst);
+}
+
+// SAFETY: every call is forwarded to `System` with the same arguments; the counters are atomics.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= REFUSED_FROM.load(SeqCst) {
+            return std::ptr::null_mut();
+        }
+        grew(layout.size());
+        // SAFETY: the caller's contract for `alloc` is passed on unchanged.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), SeqCst);
+        // SAFETY: `ptr` came from `System` with this layout (see `alloc`).
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if size >= REFUSED_FROM.load(SeqCst) {
+            return std::ptr::null_mut();
+        }
+        // Counted as if both blocks live while the bytes move.
+        grew(size);
+        LIVE.fetch_sub(layout.size(), SeqCst);
+        // SAFETY: the caller's contract for `realloc` is passed on unchanged.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// An upstream that reads each body and keeps none of it.
+async fn discarding_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut r = BufReader::new(s);
+                while let Ok(Some((_, headers))) = read_head(&mut r).await {
+                    let n: u64 =
+                        header(&headers, "content-length").map_or(0, |v| v.parse().unwrap());
+                    let mut body = (&mut r).take(n);
+                    let got = tokio::io::copy(&mut body, &mut tokio::io::sink()).await;
+                    assert_eq!(got.unwrap(), n);
+                    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    r.get_mut().write_all(ok).await.unwrap();
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Uploads `open`, `pieces` times `piece` and `close`; the status and what the heap grew by at its
+/// largest.
+async fn upload(
+    addr: SocketAddr,
+    content_type: &str,
+    [open, close]: [&str; 2],
+    piece: &[u8],
+    pieces: usize,
+    chunked: bool,
+) -> (u16, usize) {
+    let mut c = Client::connect(addr).await.unwrap();
+    let framing = if chunked {
+        "Transfer-Encoding: chunked".to_owned()
+    } else {
+        let length = open.len() + pieces * piece.len() + close.len();
+        format!("Content-Length: {length}")
+    };
+    let head = format!(
+        "POST /u HTTP/1.1\r\nHost: app.test\r\nContent-Type: {content_type}\r\n{framing}\r\n\r\n"
+    );
+    let size = format!("{:x}\r\n", piece.len());
+    let before = LIVE.load(SeqCst);
+    PEAK.store(before, SeqCst);
+    let out = c.0.get_mut();
+    out.write_all(head.as_bytes()).await.unwrap();
+    out.write_all(open.as_bytes()).await.unwrap();
+    for _ in 0..pieces {
+        if chunked {
+            out.write_all(size.as_bytes()).await.unwrap();
+        }
+        out.write_all(piece).await.unwrap();
+        if chunked {
+            out.write_all(b"\r\n").await.unwrap();
+        }
+    }
+    let end = if chunked { "0\r\n\r\n" } else { close };
+    out.write_all(end.as_bytes()).await.unwrap();
+    let status = read_reply(&mut c.0).await.unwrap().status;
+    (status, PEAK.load(SeqCst) - before)
+}
+
+#[tokio::test]
+async fn an_upload_is_in_memory_once() {
+    let up = discarding_upstream().await;
+    let mut a = app("a1", free_port(), &format!("http://{up}"));
+    a.analysis = analysis_setup(r#"{"request_body_limit":"64M"}"#);
+    let (_h, addr) = Harness::serve(vec![a]);
+    let piece = vec![b'a'; PIECE];
+    let file = [
+        "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n",
+        "\r\n--XX--\r\n",
+    ];
+    let cases = [
+        ("text/plain", ["", ""], false),
+        ("application/octet-stream", ["", ""], false),
+        ("multipart/form-data; boundary=XX", file, false),
+        ("text/plain", ["", ""], true),
+    ];
+    for (content_type, around, chunked) in cases {
+        // The first request of a kind makes what the process keeps.
+        upload(addr, content_type, around, &piece, 4, chunked).await;
+        let (status, peak) =
+            upload(addr, content_type, around, &piece, BODY / PIECE, chunked).await;
+        assert_eq!(status, 200, "{content_type} chunked={chunked}");
+        eprintln!("{content_type} chunked={chunked}: {} KiB", peak >> 10);
+        // A chunked body has no declared length: its vector doubles as it grows.
+        let bodies = if chunked { BODY * 3 / 2 } else { BODY };
+        assert!(
+            peak < bodies + REST,
+            "{content_type} chunked={chunked}: {peak} bytes for a body of {BODY}"
+        );
+    }
+
+    // No memory for a body: that request gets 503, and the process and the next request go on.
+    REFUSED_FROM.store(BODY / 2, SeqCst);
+    for chunked in [false, true] {
+        let pieces = BODY / PIECE;
+        let (status, _) = upload(addr, "text/plain", ["", ""], &piece, pieces, chunked).await;
+        assert_eq!(status, 503, "chunked={chunked}");
+        let (status, _) = upload(addr, "text/plain", ["", ""], &piece, 4, chunked).await;
+        assert_eq!(status, 200, "chunked={chunked}");
+    }
+}

@@ -169,6 +169,14 @@ impl RouteApp {
                     .await
                     .map(|(stream, next)| (stream, shrink_idle_buffer(next, consumed)));
             }
+            Ok(Err(Stop::NoMemory)) => {
+                body_reader::warn_no_memory(&route.app_id);
+                drop(buf);
+                let r = OutboundResponse::error(503, "Not enough memory for the request body");
+                let wire = wire(&r, &head, true);
+                linger::close_refused(stream, wire, write_ms, linger::DRAIN).await;
+                return None;
+            }
             // A bare EOF at a chunk boundary ends the connection silently, except after `Expect:
             // 100-continue`: every error of that body gets the 400.
             Ok(Err(Stop::Failed)) if st.closed_silently() && !head.expect_continue => return None,
@@ -549,13 +557,12 @@ async fn reject(stream: Stream, r: OutboundResponse, write_ms: i64) {
 /// Largest read buffer a kept-alive connection holds while it waits for its next request.
 const IDLE_BUFFER_MAX: usize = 64 << 10;
 
-/// The read buffer a connection keeps for its next request. A body read leaves the buffer as big as the
-/// body (and a growth step beyond it); with hundreds of connections that is memory held for nothing, so a
-/// request that filled a big buffer leaves the connection a fresh one holding only the bytes already
-/// read past it.
+/// The read buffer a connection keeps for its next request. A long head leaves it big; with
+/// hundreds of connections that is memory held for nothing, so a request that may have filled a big
+/// buffer leaves the connection a fresh one holding only the bytes already read past it.
 ///
-/// `consumed` is what the request took off the front of `buf`: that prefix is still part of the
-/// allocation, but `capacity()` of what is left does not count it, so it is added back here.
+/// `consumed` is at least what the request took off the front of `buf`: that prefix is still part of
+/// the allocation, but `capacity()` of what is left does not count it, so it is added back here.
 fn shrink_idle_buffer(buf: BytesMut, consumed: usize) -> BytesMut {
     if consumed + buf.capacity() <= IDLE_BUFFER_MAX {
         return buf;

@@ -451,6 +451,9 @@ pub(crate) enum Forwarded {
     Stream(Box<Streamed>),
 }
 
+/// The most of a request body handed to the upstream session in one write.
+const SEND_PIECE: usize = 64 << 10;
+
 /// One exchange: the response read whole, or with `stream` its head only when the body has no
 /// length up front or is longer than [`whole_limit`]. `sent` is set once the request went out whole.
 async fn exchange(
@@ -464,8 +467,11 @@ async fn exchange(
 ) -> pingora::Result<Exchange> {
     let (mut up, _reused) = shared.connector.get_http_session(peer).await?;
     up.write_request_header(Box::new(head.clone())).await?;
-    if !body.is_empty() {
-        up.write_request_body(body.to_vec().into(), true).await?;
+    // The session takes owned bytes: a piece at a time, so a large body is not in memory twice.
+    let mut pieces = body.chunks(SEND_PIECE).peekable();
+    while let Some(piece) = pieces.next() {
+        up.write_request_body(Bytes::copy_from_slice(piece), pieces.peek().is_none())
+            .await?;
     }
     up.finish_request_body().await?;
     sent.store(true, Ordering::Relaxed);

@@ -5,6 +5,8 @@ mod common;
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 
+use std::io::Write;
+
 use common::*;
 use wafio_agent_pages::field_paths::{FieldRewriter, RequestFieldRule};
 
@@ -411,4 +413,24 @@ async fn custom_rule_challenge_skips_the_on_bot_detect_trigger_only() {
     let (_h, proxy) = Harness::serve_with_fake_engine(vec![a]);
     let r = one(proxy, browser("/rule", "text/html", CHROME, "").as_bytes()).await;
     assert_eq!((r.status, challenged(&r)), (200, false));
+}
+
+#[tokio::test]
+async fn the_engine_reads_a_coded_body_decoded_and_nothing_of_a_binary_upload() {
+    let up = http_upstream().await;
+    let a = app("a1", free_port(), &format!("http://{}", up.addr));
+    let (_h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(b"q=wafio-test-sql").unwrap();
+    let gz = gz.finish().unwrap();
+    let head = format!(
+        "POST /u HTTP/1.1\r\nHost: app.test\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    );
+    let coded = [head.as_bytes(), &gz].concat();
+    assert_eq!(one(proxy, &coded).await.status, 403);
+    let binary = b"\x00\x01\x02 wafio-test-sql";
+    let upload = post("/u", "application/octet-stream", binary);
+    assert_eq!(one(proxy, &upload).await.status, 200);
+    assert_eq!(up.last().body, binary);
 }

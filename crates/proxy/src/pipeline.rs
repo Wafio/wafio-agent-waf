@@ -7,6 +7,7 @@
 //! WebSocket takeover, main host redirect, the app's folder of static files, FastCGI or HTTP
 //! upstream. Detection runs via `run_detection` (16 MiB stack).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -167,8 +168,10 @@ fn detect(
 ) -> Detection {
     let exec = &route.analysis;
     let (mut raw_ct, mut ct_cat) = (Vec::new(), String::new());
-    let (mut scan, mut skipped, mut notes, mut preview) =
-        (Vec::new(), String::new(), Vec::new(), None);
+    // What the engines read where it is not the body itself: a decoded copy, or nothing of a
+    // binary upload. The body is in memory once.
+    let mut view = None;
+    let (mut skipped, mut notes, mut preview) = (String::new(), Vec::new(), None);
     let whole = body.len() == size;
     if size > 0 {
         raw_ct = req.content_type.clone();
@@ -176,26 +179,20 @@ fn detect(
     }
     if !body.is_empty() {
         // decrypt_aes rules before inspection: the WAF sees plaintext.
-        if !field_rules.is_empty() {
-            let (dec, dec_ct) = fp::transform_request_body(
-                &body,
-                &raw_ct,
-                &ct_cat,
-                &fp::filter_decrypt_rules(field_rules),
-            );
+        let decrypt = fp::filter_decrypt_rules(field_rules);
+        if !decrypt.is_empty() {
+            let (dec, dec_ct) = fp::transform_request_body(&body, &raw_ct, &ct_cat, &decrypt);
             if dec_ct != raw_ct {
                 raw_ct = dec_ct;
                 ct_cat = String::from_utf8_lossy(&canonical_content_type(&raw_ct)).into_owned();
             }
             body = dec;
         }
-        let decrypt = fp::filter_decrypt_rules(field_rules);
         let transform =
             |decoded: Vec<u8>| fp::transform_request_body(&decoded, &raw_ct, &ct_cat, &decrypt).0;
         let opt = Options {
             output_limit: decoded_size_cap(route.proxy_config.max_body_bytes),
-            transform: (!field_rules.is_empty())
-                .then_some(&transform as &dyn Fn(Vec<u8>) -> Vec<u8>),
+            transform: (!decrypt.is_empty()).then_some(&transform as &dyn Fn(Vec<u8>) -> Vec<u8>),
         };
         let bi = inspect(&body, &raw_ct, &req.headers, &opt);
         let preview_category = if bi.kind == BODY_KIND_TEXT && !bi.sniffed.is_empty() {
@@ -216,9 +213,11 @@ fn detect(
                 fp::redact_body_preview(p, &preview_category, field_rules)
             });
         }
-        scan = bi_scan.to_vec();
         skipped = bi.skipped;
         notes = bi.notes;
+        if bi.decoded || bi.scan.is_none() {
+            view = Some(bi.scan.map(Cow::into_owned).unwrap_or_default());
+        }
     }
     // Decryption changes the length of a body that is here whole.
     if whole {
@@ -234,7 +233,6 @@ fn detect(
         remote_address: remote.as_bytes().to_vec(),
         client_forwarded: remote != peer.to_string(),
         host: req.host.clone(),
-        body: scan,
         body_size: size as i64,
         content_type: raw_ct.clone(),
         body_scan_skipped: skipped,
@@ -247,7 +245,10 @@ fn detect(
         ja3,
         ..Default::default()
     };
-    dreq.content_scan_body = Some(body);
+    match view {
+        Some(view) => (dreq.body, dreq.content_scan_body) = (view, Some(body)),
+        None => dreq.body = body,
+    }
     let t = Instant::now();
     let verdict = wafio_application::analyze(&dreq, &exec.analyze);
     // The final verdict is reported once, after every deferred adjustment.
@@ -282,7 +283,7 @@ fn detect(
         );
     }
     Detection {
-        body: dreq.content_scan_body.take().unwrap_or_default(),
+        body: dreq.content_scan_body.take().unwrap_or(dreq.body),
         size,
         raw_ct,
         ct_cat,

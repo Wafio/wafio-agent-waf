@@ -297,7 +297,7 @@ A declared `Content-Length` over a limit is answered before the body is read; a 
 refusal the agent reads the first 64 KiB, which holds the body preview of the event. A body with a `Content-Encoding`, or one whose
 client waits for `100 Continue`, is refused without reading it and has no preview. The rest of a refused body is read and dropped,
 so the client gets the answer and not a reset, for at most 30 s and 5 s without data. A 403 for a declared length then keeps the
-connection; any other refusal closes it.
+connection; any other refusal closes it. A body the agent has no memory to hold gets 503.
 
 A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
 Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.

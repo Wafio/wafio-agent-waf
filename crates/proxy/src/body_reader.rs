@@ -1,6 +1,6 @@
-//! The request-body read: the body is read whole from the bytes already buffered and then the
-//! stream, framed by what the head declared (`Head::content_length`), and the bytes after it
-//! stay in the buffer for the next request. Every failure is `Error when parsing request` (400),
+//! The request-body read: the body is read whole, framed by what the head declared
+//! (`Head::content_length`), from the bytes already buffered and then from the stream straight into
+//! the one vector that holds it; the bytes after it are left for the next request. Every failure is `Error when parsing request` (400),
 //! except a deadline that passes while waiting for the bytes of a fixed-length read or for the
 //! digits of a chunk size, which is answered `408 Request timeout`, a trailer block that
 //! does not fit the read buffer (431), and a body over the limit, which the caller answers
@@ -8,8 +8,10 @@
 //! which one of the others it was.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::head_parser::{self, HeadError};
@@ -29,6 +31,18 @@ pub enum Stop {
     /// The body is longer than the limit. `data` holds its first bytes, as many as were asked for;
     /// `size` is the declared length, or what the chunk sizes read so far add up to.
     TooLong { data: Vec<u8>, size: usize },
+    /// There is no memory to hold what arrived.
+    NoMemory,
+}
+
+/// Says that a body could not be held, in one line a minute.
+pub(crate) fn warn_no_memory(app_id: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        tracing::warn!("[inline-proxy] app={app_id} no memory for a request body, answered 503");
+    }
 }
 
 impl From<()> for Stop {
@@ -67,6 +81,12 @@ impl BodyState {
 /// The most hex digits a chunk size may have.
 const MAX_HEX_CHARS: usize = 15;
 
+/// What a body's vector grows by at first.
+const FIRST_RESERVE: usize = 64 << 10;
+
+/// A shorter chunk is read through the buffer, with what follows it.
+const SMALL_CHUNK: usize = 8 << 10;
+
 struct Rd<'a, R> {
     io: &'a mut R,
     buffer: &'a mut BytesMut,
@@ -101,6 +121,42 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
     async fn need(&mut self, n: usize) -> Result<(), ()> {
         while self.buffer.len() < n {
             self.fill().await?;
+        }
+        Ok(())
+    }
+
+    /// Appends the next `n` bytes of the body to `data`: those buffered, then from the stream.
+    /// `whole`: the declared length of the body; `data` is then sized once, when a sixteenth of it
+    /// has arrived, so that a head alone claims no memory and no large body is moved. Where that
+    /// claim fails, `data` grows with what arrives.
+    async fn append(
+        &mut self,
+        data: &mut Vec<u8>,
+        n: usize,
+        whole: Option<usize>,
+    ) -> Result<(), Stop> {
+        let no_memory = |_| Stop::NoMemory;
+        let end = data.len() + n;
+        let have = self.buffer.len().min(n);
+        data.try_reserve(have).map_err(no_memory)?;
+        data.extend_from_slice(&self.buffer[..have]);
+        self.buffer.advance(have);
+        while data.len() < end {
+            if data.len() == data.capacity() {
+                let claimed = whole.is_some_and(|whole| {
+                    data.len() >= whole / 16 && data.try_reserve_exact(whole - data.len()).is_ok()
+                });
+                if !claimed {
+                    let more = (end - data.len()).min(FIRST_RESERVE);
+                    data.try_reserve(more).map_err(no_memory)?;
+                }
+            }
+            let left = end - data.len();
+            let mut window = (&mut *data).limit(left);
+            match self.io.read_buf(&mut window).await {
+                Ok(n) if n > 0 => {}
+                _ => return Err(Stop::Failed),
+            }
         }
         Ok(())
     }
@@ -215,17 +271,19 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
                 if data.len() + size > limit {
                     let total = data.len() + size;
                     let more = keep.saturating_sub(data.len()).min(size);
-                    rd.need(more).await?;
-                    data.extend_from_slice(&rd.buffer[..more]);
+                    rd.append(&mut data, more, None).await?;
                     data.truncate(keep);
                     return Err(Stop::TooLong { data, size: total });
                 }
-                rd.need(size + 2).await?;
-                if &rd.buffer[size..size + 2] != b"\r\n" {
+                if size < SMALL_CHUNK {
+                    rd.need(size + 2).await?;
+                }
+                rd.append(&mut data, size, None).await?;
+                rd.need(2).await?;
+                if &rd.buffer[..2] != b"\r\n" {
                     return Err(Stop::Failed);
                 }
-                data.extend_from_slice(&rd.buffer[..size]);
-                rd.buffer.advance(size + 2);
+                rd.buffer.advance(2);
             }
             st.in_raw_read.store(false, Ordering::Relaxed);
             let trailers = rd.trailer(st).await?;
@@ -234,14 +292,12 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
         n => {
             let n = usize::try_from(n).map_err(|_| ())?;
             st.in_raw_read.store(true, Ordering::Relaxed);
+            let mut data = Vec::new();
             if n > limit {
-                let keep = keep.min(n);
-                rd.need(keep).await?;
-                let data = rd.buffer.split_to(keep).to_vec();
+                rd.append(&mut data, keep.min(n), None).await?;
                 return Err(Stop::TooLong { data, size: n });
             }
-            rd.need(n).await?;
-            let data = rd.buffer.split_to(n).to_vec();
+            rd.append(&mut data, n, Some(n)).await?;
             Ok(Body {
                 data,
                 trailers: Vec::new(),
@@ -259,7 +315,8 @@ mod tests {
         let mut buf = BytesMut::new();
         let st = BodyState::default();
         let r = read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, &st).await;
-        (r, buf.to_vec())
+        // What is left: buffered, then still in the stream.
+        (r, [&buf[..], io].concat())
     }
 
     #[tokio::test]
@@ -355,7 +412,7 @@ mod tests {
         ));
         assert!(run(b"ab", 3, 100).await.0.is_err());
         let (r, rest) = run(b"GET /next", -2, 100).await;
-        assert_eq!((r.unwrap().data.len(), rest), (0, b"".to_vec()));
+        assert_eq!((r.unwrap().data.len(), rest), (0, b"GET /next".to_vec()));
     }
 
     /// A body over the limit gives its first `keep` bytes and the length it is known to have, and
@@ -376,5 +433,31 @@ mod tests {
         assert_eq!(over(b"9\r\nabc", -1).await, (b"abc".to_vec(), 9));
         assert_eq!(over(b"2\r\nab\r\n7\r\nc", -1).await, (b"abc".to_vec(), 9));
         assert_eq!(over(b"4\r\nabcd\r\n1\r\n", -1).await, (b"abc".to_vec(), 5));
+    }
+
+    /// A body that comes in many reads is one vector: sized once where the length is declared,
+    /// and the bytes after it are not read.
+    #[tokio::test]
+    async fn a_large_body_is_read_into_one_vector() {
+        let body = vec![b'x'; 1 << 20];
+        for cl in [body.len() as i64, -1] {
+            let input = match cl {
+                -1 => {
+                    let size = format!("{:x}\r\n", body.len());
+                    [size.as_bytes(), &body, b"\r\n0\r\n\r\n"].concat()
+                }
+                _ => [&body[..], b"NEXT"].concat(),
+            };
+            let (start, mut io) = input.split_at(100);
+            let mut buf = BytesMut::from(start);
+            let st = BodyState::default();
+            let r = read_framed_body(&mut io, &mut buf, cl, 2 << 20, 0, 16 << 10, &st).await;
+            let data = r.unwrap().data;
+            assert!(data == body, "{cl}");
+            if cl > 0 {
+                assert_eq!((data.capacity(), io), (body.len(), &b"NEXT"[..]));
+                assert!(buf.is_empty());
+            }
+        }
     }
 }
