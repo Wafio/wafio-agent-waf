@@ -674,9 +674,10 @@ is loopback (a web server on the same host). Behind any other proxy the push is 
 the control plane, a trusted proxy, link-local) apply as well.
 
 The push goes to the host agent at `--jail-url` (default `http://127.0.0.1:18089/api/ebpf/blocklist`) with the token in
-`--jail-token-file` (`WAFIO_LOCAL_API_TOKEN_FILE`, default `/run/wafio/host-agent.token`), which is read on every push. With an
-empty `--jail-url` the agent logs once that the kernel target has nothing to push to, and the WAF block still applies. With
-an unreadable token the pushes are skipped and the skip is logged every five minutes.
+`--jail-token-file` (`WAFIO_LOCAL_API_TOKEN_FILE`, default `/run/wafio/host-agent.token`), which is read on every push.
+The host agent writes a token there that only adds jail entries; a host agent of 2.3.0 or older writes its full token.
+With an empty `--jail-url` the agent logs once that the kernel target has nothing to push to, and the WAF block still
+applies. With an unreadable token the pushes are skipped and the skip is logged every five minutes.
 
 `--jail-threshold N` is a separate, agent-wide jail: after N blocks of one address within `--jail-window-sec` (default
 60) it is jailed for `--jail-duration-sec` (default 3600) on every app, whatever the block policy says. It is off by default

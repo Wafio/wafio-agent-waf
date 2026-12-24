@@ -208,7 +208,7 @@ pub struct AgentArgs {
         default_value = "http://127.0.0.1:18089/api/ebpf/blocklist"
     )]
     pub jail_url: String,
-    /// host-agent local API token file sent as Bearer on jail pushes (default /run/wafio/host-agent.token; env WAFIO_LOCAL_API_TOKEN_FILE; the WAF agent user needs read access, see host agent --local-api-token-group)
+    /// host-agent local API token file sent as Bearer on jail pushes (default /run/wafio/host-agent.token, where the host agent puts the token that only adds jail entries; env WAFIO_LOCAL_API_TOKEN_FILE; the WAF agent user needs read access, see host agent --local-api-jail-token-group)
     #[arg(
         allow_hyphen_values = true,
         long = "jail-token-file",
