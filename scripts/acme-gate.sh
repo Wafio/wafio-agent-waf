@@ -92,6 +92,7 @@ run_cases() {
   started=
 }
 
-run_cases 400 pebble_ pebble_reuse_
-run_cases 60 pebble_reuse_ '' PEBBLE_AUTHZREUSE=100
+# The limits end a run that hangs. They leave room for a busy disk, where each fsync of the agent takes seconds.
+run_cases 900 pebble_ pebble_reuse_
+run_cases 300 pebble_reuse_ '' PEBBLE_AUTHZREUSE=100
 echo "acme: every case passed ($SECONDS seconds)"
