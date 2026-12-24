@@ -435,7 +435,7 @@ pub async fn run_waf_agent(
             if f.jail_threshold > 0 {
                 match wafio_agent_io::ip_jail::check_host_agent_token(false, &token_file) {
                     Err(e) => info!(
-                        "WARNING: IP jail inactive: host-agent local API token unreadable ({e}); jail pushes are skipped until it is readable; set WAFIO_LOCAL_API_TOKEN_GROUP to this agent's group in /etc/wafio/host-agent.env and restart the host agent"
+                        "WARNING: IP jail inactive: host-agent local API token unreadable ({e}); jail pushes are skipped until it is readable; set WAFIO_LOCAL_API_JAIL_TOKEN_GROUP (host agent 2.3.0 or older: WAFIO_LOCAL_API_TOKEN_GROUP) to this agent's group in /etc/wafio/host-agent.env and restart the host agent"
                     ),
                     Ok(()) => info!(
                         "IP jail active: {} blocks/{} → XDP jail {}",
