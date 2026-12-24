@@ -50,6 +50,9 @@ const SHOP: &str = "0b7a3f0e-3c47-4a45-9d61-2a1f5f0c8e11";
 const BLOG: &str = "6f1c0c64-4f7e-4a06-8cf3-0b7c2a6d1e90";
 const CERT: &str = "5d0c1e52-8f5b-4c0e-bd0a-6a3a1e2f9b77";
 const ORPHAN: &str = "7e1f3a90-2c1d-4b8e-9a55-1d3c4f6a8b02";
+/// How long a case waits for something the agent has to do. It ends a hung case and times nothing:
+/// the agent syncs its files before it goes on, and on a busy disk one fsync takes seconds.
+const HANG: Duration = Duration::from_secs(120);
 
 /// `N` free ports, all held until every one is chosen so that two of them cannot be the same.
 fn free_ports<const N: usize>() -> [u16; N] {
@@ -395,13 +398,11 @@ fn ready_message(sock: &UnixDatagram, timeout: Duration) -> String {
 }
 
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    for _ in 0..200 {
-        if ready() {
-            return;
-        }
+    let end = Instant::now() + HANG;
+    while !ready() {
+        assert!(Instant::now() < end, "{what}: not seen");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("{what}: not seen within ten seconds");
 }
 
 async fn exit_of(child: &mut Child, timeout: Duration) -> ExitStatus {
@@ -962,8 +963,7 @@ impl Conn {
     }
 
     async fn read(&mut self) -> AgentMessage {
-        self.read_until(tokio::time::Instant::now() + Duration::from_secs(30))
-            .await
+        self.read_until(tokio::time::Instant::now() + HANG).await
     }
 
     async fn read_until(&mut self, end: tokio::time::Instant) -> AgentMessage {
@@ -995,7 +995,7 @@ impl Conn {
 
     /// The first message `pick` takes. What comes before it waits for the next call.
     async fn wait_for<T>(&mut self, pick: impl Fn(&AgentMessage) -> Option<T>) -> T {
-        self.wait_for_within(Duration::from_secs(30), pick).await
+        self.wait_for_within(HANG, pick).await
     }
 
     /// As `wait_for`, for a message that may be minutes away.
@@ -1068,8 +1068,7 @@ impl Conn {
 
     /// The next status of `app` in `state`.
     async fn status(&mut self, app: &str, state: &str) -> CertificateStatus {
-        self.status_where(Duration::from_secs(30), app, |s| s.state == state)
-            .await
+        self.status_where(HANG, app, |s| s.state == state).await
     }
 
     /// The next status of `app` that `pick` takes, within `limit`.
@@ -2187,7 +2186,8 @@ async fn pebble_renews_a_certificate_without_a_restart_and_a_connection_that_is_
     let busy = tokio::spawn(keep_busy(open, stop.clone()));
 
     let renewed = stream
-        .status_where(Duration::from_secs(150), SHOP, |s| {
+        // The renewal is due 80 seconds after the issue.
+        .status_where(Duration::from_secs(80) + HANG, SHOP, |s| {
             s.state == "active" && s.leaf_sha256 != first.leaf_sha256
         })
         .await;
@@ -2352,7 +2352,7 @@ async fn pebble_a_failed_order_is_tried_again_at_its_next_attempt_with_the_other
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let active = stream
-        .status_where(Duration::from_secs(60), SHOP, |s| s.state == "active")
+        .status_where(HANG, SHOP, |s| s.state == "active")
         .await;
     assert!(unix_now() >= at, "the order was not early");
     assert_eq!(
@@ -2418,9 +2418,7 @@ async fn pebble_a_new_request_id_orders_again_at_once_while_the_certificate_is_w
     // The control plane hears the latest state of an app at most once in 10 seconds, so what comes
     // for the new id is its `active` with another leaf, the order having run in the meantime.
     let second = stream
-        .status_where(Duration::from_secs(40), SHOP, |s| {
-            s.state == "active" && s.request_id == "r2"
-        })
+        .status_where(HANG, SHOP, |s| s.state == "active" && s.request_id == "r2")
         .await;
     assert!(
         i64::try_from(unix_now()).unwrap() < renew_at,
@@ -2496,7 +2494,7 @@ async fn pebble_an_agent_killed_in_the_middle_of_an_order_orders_again_at_start(
     let (_, mut stream) = connect_agent(&mut conns).await;
     restarted.ready().await;
     let active = stream
-        .status_where(Duration::from_secs(60), SHOP, |s| s.state == "active")
+        .status_where(HANG, SHOP, |s| s.state == "active")
         .await;
     assert_eq!(active.request_id, "r1");
     let served = Https::connect(listen, &client_taking_any(), HOST)
@@ -2565,7 +2563,7 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
     .await;
     relay.open();
     let active = stream
-        .status_where(Duration::from_secs(60), SHOP, |s| s.state == "active")
+        .status_where(HANG, SHOP, |s| s.state == "active")
         .await;
     assert_eq!(active.request_id, "r1");
     let file = s.keys.join(format!("acme-{SHOP}.pem"));
@@ -2599,9 +2597,7 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
 
     // Nothing is ordered again: the successor serves what the process before it was given.
     assert_no_order_begins(&s, Duration::from_secs(5)).await;
-    let adopted = next
-        .status_where(Duration::from_secs(30), SHOP, |s| s.state == "active")
-        .await;
+    let adopted = next.status_where(HANG, SHOP, |s| s.state == "active").await;
     assert_eq!(
         (adopted.request_id.as_str(), adopted.leaf_sha256.as_str()),
         ("r1", active.leaf_sha256.as_str())
@@ -2664,9 +2660,7 @@ async fn pebble_reuse_a_new_request_id_after_an_issue_finalizes_with_no_challeng
         .await;
     assert!(ok, "{error}");
     let second = stream
-        .status_where(Duration::from_secs(40), SHOP, |s| {
-            s.state == "active" && s.request_id == "r2"
-        })
+        .status_where(HANG, SHOP, |s| s.state == "active" && s.request_id == "r2")
         .await;
     assert_ne!(second.leaf_sha256, first.leaf_sha256, "a new certificate");
     assert_eq!(second.error, "");
