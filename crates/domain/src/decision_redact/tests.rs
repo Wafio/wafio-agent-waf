@@ -429,3 +429,153 @@ fn json_redaction_of_the_value_an_engine_named() {
         r#"{"password":"[redacted]"}"#
     );
 }
+
+/// A secret field is masked wherever a reader of the body finds it.
+#[test]
+fn a_multipart_secret_is_masked_as_any_reader_finds_it() {
+    let ct = b"multipart/form-data; boundary=b";
+    let part = |params: &str, value: &str| {
+        format!("--b\r\nContent-Disposition: form-data; {params}\r\n\r\n{value}\r\n")
+    };
+    let mask = |body: &str| {
+        let out = redact_stored_body(body.as_bytes(), ct, &MatchEvidence::default());
+        String::from_utf8(out).unwrap()
+    };
+    let secret = part("name=\"password\"", "hunter2");
+    let ok = part("name=\"a\"", "1");
+    for body in [
+        format!("{secret}--b--\r\n"),
+        format!("{ok}--b--\r\n{secret}--b--\r\n"),
+        format!("preamble\r\n{secret}--b--\r\n"),
+        format!("{secret}--b--\r\n").replace("\r\n", "\r"),
+        part("name=\"password\"; filename*=UTF-8''a", "hunter2") + "--b--\r\n",
+        part("name='password'", "hunter2") + "--b--\r\n",
+        part("name=\"a\"; name=\"password\"", "hunter2"),
+    ] {
+        let got = mask(&body);
+        assert!(!got.contains("hunter2"), "{body:?}: {got:?}");
+    }
+    let honest = part("name=\"f\"; filename=\"password.txt\"", "hunter2") + &ok + "--b--\r\n";
+    assert_eq!(mask(&honest), honest);
+}
+
+/// Each body and what is stored of it. A second pass changes nothing.
+fn check_bodies(content_type: &[u8], cases: &[(&str, &str)]) {
+    let none = MatchEvidence::default();
+    for (body, want) in cases {
+        for input in [body, want] {
+            let got = redact_stored_body_copy(input.as_bytes(), content_type, &none, false);
+            assert_eq!(String::from_utf8_lossy(&got), *want, "{input}");
+        }
+    }
+}
+
+#[test]
+fn a_value_element_below_a_secret_name_is_hidden() {
+    check_bodies(
+        b"text/xml",
+        &[
+            (
+                "<r><password><value>hunter2</value></password><q>x</q></r>",
+                "<r><password><value>[redacted]</value></password><q>x</q></r>",
+            ),
+            (
+                "<password><value><string>hunter2</string></value></password>",
+                "<password><value><string>[redacted]</string></value></password>",
+            ),
+            (
+                "<password><list><value>hunter2</value></list></password>",
+                "<password><list><value>[redacted]</value></list></password>",
+            ),
+            (
+                "<password><value>a&amp;b&#33;</value></password>",
+                "<password><value>[redacted]</value></password>",
+            ),
+            (
+                "<password><value v=\"hunter2\"/></password>",
+                "<password><value v=\"[redacted]\"/></password>",
+            ),
+            (
+                "<a:password><a:value>hunter2</a:value></a:password>",
+                "<a:password><a:value>[redacted]</a:value></a:password>",
+            ),
+            (
+                "<password><value><![CDATA[hunter2]]></value></password>",
+                "<password><value><![CDATA[[redacted]]]></value></password>",
+            ),
+            (
+                "<field name=\"password\"><value>hunter2</value></field>",
+                "<field name=\"password\"><value>[redacted]</value></field>",
+            ),
+            ("<password><value>hunt", "<password><value>[redacted]"),
+            (
+                "<order><value>10</value><note>password reset</note></order>",
+                "<order><value>10</value><note>password reset</note></order>",
+            ),
+            (
+                "<r><password/><value>10</value></r>",
+                "<r><password/><value>10</value></r>",
+            ),
+            (
+                "<CreateSessionRequest><userId>7</userId><item><q>x</q></item></CreateSessionRequest>",
+                "<CreateSessionRequest><userId>7</userId><item><q>x</q></item></CreateSessionRequest>",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_secret_in_an_encoded_address_inside_a_parameter_is_hidden() {
+    let none = MatchEvidence::default();
+    for (query, want) in [
+        (
+            "next=https%3A%2F%2Fa.example%2Flogin%3Fuser%3Dbob%26password%3Dhunter2&q=1",
+            "next=https://a.example/login?user%3Dbob%26password%3D[redacted]&q=1",
+        ),
+        // An address inside that address.
+        (
+            "next=%2Fa%3Fback%3D%252Fb%253Ftoken%253Dhunter2",
+            "next=/a?back%3D/b?token%253D[redacted]",
+        ),
+        // Cut off in the middle of the value, and in the middle of an escape.
+        (
+            "next=%2Flogin%3Fpassword%3Dhun",
+            "next=/login?password%3D[redacted]",
+        ),
+        (
+            "next=%2Flogin%3Fpassword%3Dhun%2",
+            "next=/login?password%3D[redacted]",
+        ),
+        (
+            "next=%2Fsearch%3Fq%3Dshoes%26page%3D2",
+            "next=%2Fsearch%3Fq%3Dshoes%26page%3D2",
+        ),
+        (
+            "q=what+is+this%3F+password%3Dreset",
+            "q=what+is+this%3F+password%3Dreset",
+        ),
+        ("q=really%3F&n=1", "q=really%3F&n=1"),
+    ] {
+        for input in [query, want] {
+            let got = redact_stored_query(input.as_bytes(), &none);
+            assert_eq!(String::from_utf8_lossy(&got), want, "{input}");
+        }
+    }
+    let got = redact_stored_uri(b"/go?next=%2Fa%3Fsid%3Dhunter2", &none);
+    assert_eq!(got, b"/go?next=/a?sid%3D[redacted]");
+    check_bodies(
+        b"application/x-www-form-urlencoded",
+        &[(
+            "back=%2Fa%3Fpwd%3Dhunter2&n=1",
+            "back=/a?pwd%3D[redacted]&n=1",
+        )],
+    );
+}
+
+#[test]
+fn addresses_nested_past_the_limit_are_hidden_whole() {
+    let deep = "a=?".repeat(100_000) + "password=hunter2";
+    let got = redact_stored_query(deep.as_bytes(), &MatchEvidence::default());
+    assert!(got.len() < 100);
+    assert!(!got.windows(7).any(|w| w == b"hunter2"));
+}

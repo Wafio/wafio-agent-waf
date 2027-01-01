@@ -1,8 +1,9 @@
-//! The two in-memory stores behind the challenge: spent tokens (a solved PoW or puzzle token
-//! mints one outcome) and the networks that presented each cookie id. Both are process-wide
-//! and per process: a restart empties them.
+//! The in-memory stores behind the challenge: spent tokens (a solved token mints one outcome),
+//! the networks that presented each cookie id, the pages left on a cookie of lower worth and
+//! how many of those each address got. All are process-wide and per process: a restart empties
+//! them.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -136,6 +137,22 @@ impl CookieNetworks {
         });
         ok
     }
+
+    /// What [`Self::allow`] would answer, without recording the network.
+    pub fn would_allow(&self, limit: i64, id: &[u8], client_ip: &[u8]) -> bool {
+        if limit <= 0 {
+            return true;
+        }
+        let key = network_key_for_client(client_ip);
+        let mut ok = true;
+        self.cache.get(
+            id,
+            Some(&mut |v| {
+                ok = !v.revoked && (v.nets.contains(&key) || (v.nets.len() as i64) < limit);
+            }),
+        );
+        ok
+    }
 }
 
 /// The IPv4 /16 or IPv6 /48 of the client (an IPv4-mapped address counts as
@@ -147,6 +164,120 @@ pub fn network_key_for_client(ip: &[u8]) -> Vec<u8> {
     let a = a.with_zone(b"").without_ipv4_mapping();
     let bits = if a.is_ipv4() { 16 } else { 48 };
     IpPrefix::new(&a, bits).network().to_string().into_bytes()
+}
+
+/// A cookie of lower worth is good for this many pages or this long, whichever ends first. Then
+/// the next page is checked again.
+pub const LOWER_PAGES: u32 = 100;
+pub const LOWER_SECONDS: i64 = 900;
+/// New cookies of lower worth one address (an IPv6 /56) gets in an hour before each further one
+/// takes the slow way.
+pub const LOWER_IDS_PER_HOUR: u32 = 10;
+
+#[derive(Default)]
+struct Pages {
+    used: u32,
+    until: i64,
+}
+
+/// Pages used, by cookie id and time of issue: a renewed cookie starts again. A cookie without
+/// pages left is pinned until its time is over, so other cookies cannot push it out.
+static PAGES: LazyLock<Cache<Pages>> = LazyLock::new(|| new_pages(SPENT_TOKEN_CAP));
+
+fn new_pages(capacity: usize) -> Cache<Pages> {
+    let mut cache = Cache::new(capacity);
+    cache.set_pin_hook(|p: &Pages| p.used >= LOWER_PAGES && p.until >= wall_now());
+    cache
+}
+
+fn pages_key(id: &[u8], issued: i64) -> Vec<u8> {
+    [id, &issued.to_be_bytes()].concat()
+}
+
+/// Uses one of the pages of the cookie `id` issued at `issued`; false when none is left. `counted`
+/// is the request's own note that its page is counted: a request that asks twice uses one page,
+/// whatever other requests ask in between.
+pub(crate) fn use_lower_page(id: &[u8], issued: i64, counted: Option<&AtomicBool>) -> bool {
+    if counted.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return true;
+    }
+    let mut left = true;
+    PAGES.update(&pages_key(id, issued), |p, _| {
+        p.until = issued + LOWER_SECONDS;
+        left = p.used < LOWER_PAGES;
+        p.used = p.used.saturating_add(1);
+    });
+    if let Some(counted) = counted.filter(|_| left) {
+        counted.store(true, Ordering::Relaxed);
+    }
+    left
+}
+
+/// Whether the cookie has a page left, without using it.
+pub(crate) fn lower_page_left(id: &[u8], issued: i64) -> bool {
+    let mut used = 0;
+    PAGES.get(&pages_key(id, issued), Some(&mut |p| used = p.used));
+    used < LOWER_PAGES
+}
+
+#[derive(Default)]
+struct Hour {
+    start: i64,
+    count: u32,
+}
+
+static LOWER_IDS: LazyLock<Cache<Hour>> = LazyLock::new(|| Cache::new(SPENT_TOKEN_CAP));
+
+/// Counts a new cookie of lower worth at `client_ip`; true when it is one too many for the hour.
+pub(crate) fn lower_id_over(client_ip: &[u8], now: i64) -> bool {
+    let key = match parse_ip_address(client_ip) {
+        Ok(a) => {
+            let a = a.with_zone(b"").without_ipv4_mapping();
+            let bits = if a.is_ipv4() { 32 } else { 56 };
+            IpPrefix::new(&a, bits).network().to_string().into_bytes()
+        }
+        Err(_) => client_ip.to_vec(),
+    };
+    let mut over = false;
+    LOWER_IDS.update(&key, |h, _| {
+        if now - h.start >= 3600 {
+            h.start = now;
+            h.count = 0;
+        }
+        h.count = h.count.saturating_add(1);
+        over = h.count > LOWER_IDS_PER_HOUR;
+    });
+    over
+}
+
+/// The second network of a cookie, of either IP family, by cookie id and time of issue: a renewed
+/// cookie gets a new one.
+static SECOND_NETWORK: LazyLock<Cache<Vec<u8>>> = LazyLock::new(|| Cache::new(SPENT_TOKEN_CAP));
+
+/// A cookie names the network its answer came from. The first other network that presents it is
+/// its second, unless [`hold_second_network`] set one; true for that one.
+pub(crate) fn second_network(id: &[u8], issued: i64, network: &[u8]) -> bool {
+    let mut same = true;
+    SECOND_NETWORK.update(&pages_key(id, issued), |v, created| {
+        if created {
+            *v = network.to_vec();
+        }
+        same = v == network;
+    });
+    same
+}
+
+/// What [`second_network`] would answer, without giving the cookie a second network.
+pub(crate) fn second_network_open(id: &[u8], issued: i64, network: &[u8]) -> bool {
+    let mut open = true;
+    SECOND_NETWORK.get(&pages_key(id, issued), Some(&mut |v| open = v == network));
+    open
+}
+
+/// Gives a new cookie its second network: the one its page went to, when the answer came from
+/// another.
+pub(crate) fn hold_second_network(id: &[u8], issued: i64, network: &[u8]) {
+    SECOND_NETWORK.update(&pages_key(id, issued), |v, _| *v = network.to_vec());
 }
 
 static SPENT_TOKEN_SET: LazyLock<SpentTokenSet> =
@@ -168,6 +299,12 @@ pub fn cookie_network_allowed(id: &[u8], expiry: i64, client_ip: &[u8]) -> bool 
         expiry,
         client_ip,
     )
+}
+
+/// [`cookie_network_allowed`] without recording the network.
+pub(crate) fn cookie_network_open(id: &[u8], client_ip: &[u8]) -> bool {
+    let limit = COOKIE_NETWORK_LIMIT.load(Ordering::Relaxed);
+    COOKIE_NETWORKS.would_allow(limit, id, client_ip)
 }
 
 /// Spent tokens the process-wide store evicted while still unexpired: each one can be used again.
@@ -209,23 +346,31 @@ pub fn parse_cookie_network_limit(v: &str) -> (i64, bool) {
     parse_limit_setting(v, DEFAULT_COOKIE_NETWORK_LIMIT)
 }
 
-/// The expiry of "salt:expiry:difficulty:hmac"; an unparsable one (cannot happen
-/// after validation) lasts the nonce TTL.
-pub fn pow_token_deadline(tok: &[u8], now: i64) -> i64 {
-    let p = wafio_bytetext::strings::splitn(tok, b":", 5);
-    if p.len() == 4
-        && let Some(e) = parse_int(p[1], 10)
-    {
-        return e;
-    }
-    now + 360
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_cookie_without_pages_left_is_not_pushed_out() {
+        // Two entries in each of 16 shards.
+        let pages = new_pages(32);
+        let until = wall_now() + LOWER_SECONDS;
+        pages.update(b"used up", |p, _| {
+            p.used = LOWER_PAGES;
+            p.until = until;
+        });
+        for n in 0..1000u32 {
+            pages.update(&n.to_be_bytes(), |p, _| {
+                p.used = 1;
+                p.until = until;
+            });
+        }
+        let mut used = 0;
+        pages.get(b"used up", Some(&mut |p| used = p.used));
+        assert_eq!(used, LOWER_PAGES);
+    }
 
     #[test]
     fn network_keys() {
@@ -406,12 +551,5 @@ mod tests {
             1,
             "the revoked cookie went from a full table"
         );
-    }
-
-    #[test]
-    fn pow_token_expiry_reads_the_second_field() {
-        assert_eq!(pow_token_deadline(b"salt:1234:12:mac", NOW), 1234);
-        assert_eq!(pow_token_deadline(b"salt:1234:12:mac:x", NOW), NOW + 360);
-        assert_eq!(pow_token_deadline(b"junk", NOW), NOW + 360);
     }
 }

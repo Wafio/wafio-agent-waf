@@ -278,3 +278,100 @@ fn reference_differential_replay() {
     );
     assert!(bad.is_empty());
 }
+
+/// A stored rule can spell a name with another case or with spaces around it.
+#[test]
+fn names_spelled_with_other_case_or_spaces_are_kept_as_written_and_reported() {
+    let raw = br#"{"enabled":true,"action":"allow","conditions":[{"field":"path","operator":"CONTAINS","value":"/ok","transforms":[" url_decode","lowercase","nothing"]},{"field":"path","operator":"equals ","value":"/x","negate":true}]}"#;
+    let mut rule = CustomGuiRule::default();
+    json_decode::decode_into(raw, &mut rule, decode_custom_gui_rule).unwrap();
+    assert_eq!(rule.conditions[0].operator, "CONTAINS");
+    let ctx = RequestRuleContext {
+        path: b"/ok".to_vec(),
+        ..Default::default()
+    };
+    let plain = RuleCondition {
+        transforms: Vec::new(),
+        ..rule.conditions[0].clone()
+    };
+    rule.conditions = vec![plain.clone(), rule.conditions[1].clone()];
+    rule.logic = "and".into();
+    // The allow rule does not apply: its first condition never holds.
+    assert_eq!(
+        evaluate_gui_rules(std::slice::from_ref(&rule), &ctx),
+        (String::new(), String::new())
+    );
+    let mut spelled = plain;
+    spelled.transforms = vec![" url_decode".into(), "lowercase".into(), "nothing".into()];
+    assert_eq!(
+        misspelled_names(&[spelled, rule.conditions[1].clone()]),
+        [
+            r#"operator "CONTAINS" is unknown, so the condition never holds: write "contains""#,
+            r#"transform " url_decode" is unknown and skipped: write "url_decode""#,
+            r#"transform "nothing" is unknown and skipped: change it in the rule"#,
+            r#"operator "equals " is unknown, so the negated condition always holds: write "equals""#,
+        ]
+    );
+    assert!(misspelled_names(&[build_path_rule("r", "^/x").conditions.remove(0)]).is_empty());
+}
+
+/// A name that no other case or spacing makes a known one. A negated condition with it holds for every request.
+#[test]
+fn unknown_operators_and_fields_are_reported() {
+    let condition = |field: &str, operator: &str, negate| RuleCondition {
+        field: field.into(),
+        operator: operator.into(),
+        value: "/ok".into(),
+        negate,
+        ..Default::default()
+    };
+    let ctx = RequestRuleContext {
+        path: b"/ok".to_vec(),
+        ..Default::default()
+    };
+    for (c, holds) in [
+        (condition("path", "startswith", false), false),
+        (condition("path", "startswith", true), true),
+        (condition("url", "contains", false), false),
+        (condition("url", "contains", true), true),
+        (condition(" path", "contains", false), false),
+        (condition("header", "contains", true), true),
+        (condition("header:", "contains", false), false),
+        (condition("query:", "contains", true), true),
+        (condition("json:user", "contains", true), true),
+    ] {
+        assert_eq!(evaluate_condition(&c, &ctx), holds, "{c:?}");
+        assert_eq!(misspelled_names(std::slice::from_ref(&c)).len(), 1, "{c:?}");
+    }
+    assert_eq!(
+        misspelled_names(&[condition("url", "startswith", true)]),
+        [
+            r#"field "url" is unknown and reads as empty, so the condition does not depend on the request: change it in the rule"#,
+            r#"operator "startswith" is unknown, so the negated condition always holds: change it in the rule"#,
+        ]
+    );
+    assert_eq!(
+        misspelled_names(&[condition("JSON:user", "equals", false)]),
+        [
+            r#"field "JSON:user" reads as empty, so the condition does not depend on the request: a JSON pointer starts with "/""#
+        ]
+    );
+    let known = wafio_engine_rules::CONDITION_FIELD_SPECS
+        .iter()
+        .map(|f| {
+            condition(
+                &f.name
+                    .replace("<name>", "a")
+                    .replace("<field>", "a")
+                    .replace("<pointer>", "/a"),
+                "equals",
+                false,
+            )
+        })
+        .chain([
+            condition("Header:x", "equals", false),
+            condition("query", "equals", false),
+        ])
+        .collect::<Vec<_>>();
+    assert_eq!(misspelled_names(&known), Vec::<String>::new());
+}

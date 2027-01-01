@@ -348,8 +348,21 @@ fn parse_inner(raw: &[u8]) -> Result<Url, String> {
     Ok(url)
 }
 
-/// Parses `raw`. The error text has the form `parse "<url>": <reason>`.
+/// Parses `raw`. The error text has the form `parse "<url>": <reason>` and holds no userinfo.
 pub fn parse(raw: &[u8]) -> Result<Url, String> {
+    parse_as_given(raw).map_err(|e| {
+        let text = String::from_utf8_lossy(raw);
+        match wafio_bytetext::url::without_userinfo(&text) {
+            std::borrow::Cow::Borrowed(_) => e,
+            // The reason may quote a piece of the userinfo, so the URL is read again without it.
+            std::borrow::Cow::Owned(shown) => parse_as_given(shown.as_bytes())
+                .err()
+                .unwrap_or_else(|| format!("parse {}: invalid userinfo", quote(shown.as_bytes()))),
+        }
+    })
+}
+
+fn parse_as_given(raw: &[u8]) -> Result<Url, String> {
     let (u, frag) = match raw.iter().position(|&c| c == b'#') {
         Some(i) => (&raw[..i], &raw[i + 1..]),
         None => (raw, &b""[..]),
@@ -414,6 +427,20 @@ pub(crate) fn split_host_and_port(hostport: &[u8]) -> Result<(Vec<u8>, Vec<u8>),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_never_holds_the_userinfo() {
+        for url in [
+            "http://bob:s3/cr@h",
+            "http://bob:s3%zz@h",
+            "http://bob:s3cr@[::1",
+            "fcgi://bob:s3cr@h/%zz",
+        ] {
+            let e = parse(url.as_bytes()).expect_err(url);
+            assert!(!e.contains("bob") && !e.contains("s3"), "{url}: {e}");
+            assert!(e.starts_with("parse \""), "{url}: {e}");
+        }
+    }
 
     #[test]
     fn parse_matches_reference_cases() {

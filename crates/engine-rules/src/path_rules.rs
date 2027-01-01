@@ -1,5 +1,7 @@
 //! Custom rules evaluated on both path readings.
 
+use std::sync::Arc;
+
 use crate::custom_rules::{
     CustomGuiRule, RequestRuleContext, gui_rule_match, gui_rule_matches, gui_rule_matches_script,
     names_body, sorted_by_priority,
@@ -13,6 +15,7 @@ impl RequestRuleContext {
     /// A copy for the alternate path reading (the regex budget stays shared).
     pub fn with_alternate_path(&self, p: &[u8]) -> RequestRuleContext {
         let mut alt = self.clone();
+        alt.views = Arc::default();
         alt.path = p.to_vec();
         let ext = path_extension(p);
         alt.path_extension = strings::to_lowercase(ext.strip_prefix(b".").unwrap_or(ext));
@@ -160,6 +163,15 @@ pub fn merge_script_actions(
     }
     if !rp.script.is_empty() && primary.is_empty() && alternate == "log" {
         return (alternate.into(), alternate_id.into());
+    }
+    // A log takes nothing away from the request, so one of two readings of the path is enough for it.
+    if rp.script.is_empty() && !rp.no_exemption {
+        if primary == "log" {
+            return (primary.into(), primary_id.into());
+        }
+        if alternate == "log" {
+            return (alternate.into(), alternate_id.into());
+        }
     }
     if rp.no_exemption || (rp.script.is_empty() && primary != alternate) {
         return (String::new(), String::new());

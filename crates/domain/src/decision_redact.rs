@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::decision_redact_body::unescape_json_string;
+use crate::decision_redact_body::{
+    redact_embedded_address, redact_embedded_json, unescape_json_string,
+};
 use crate::request::AnalysisResult;
 use crate::text_helpers::{decode_query_component, eq_ignore_case, to_lowercase, trim_whitespace};
 use wafio_bytetext::url::decode_path_segment;
@@ -20,11 +22,25 @@ const FIELD_MASKED_MARKER: &[u8] = b"[MASKED]";
 const MAX_KEPT_AUTH_HEADER_SEGMENT: usize = 1024;
 
 const SECRET_EXACT_NAMES: &[&[u8]] = &[
-    b"key", b"x-key", b"sig", b"x-sig", b"auth", b"x-auth", b"pass", b"x-pass", b"ticket", b"code",
+    b"key", b"x-key", b"sig", b"x-sig", b"auth", b"x-auth", b"ticket", b"code",
 ];
 
+/// Credentials as one word of a name, digits at its end aside (`pass2`, `user[pass]`).
 const SECRET_WORDS: &[&[u8]] = &[
-    b"pwd", b"pw", b"sid", b"otp", b"totp", b"pin", b"cvv", b"cvv2", b"cvc", b"ssn",
+    b"pass",
+    b"newpass",
+    b"oldpass",
+    b"loginpass",
+    b"sandi",
+    b"pwd",
+    b"pw",
+    b"sid",
+    b"otp",
+    b"totp",
+    b"pin",
+    b"cvv",
+    b"cvc",
+    b"ssn",
 ];
 
 const SECRET_SUBSTRINGS: &[&[u8]] = &[
@@ -33,6 +49,11 @@ const SECRET_SUBSTRINGS: &[&[u8]] = &[
     b"password",
     b"passwd",
     b"passphrase",
+    b"passwort",
+    b"passkey",
+    b"userpass",
+    b"motdepasse",
+    b"katasandi",
     b"apikey",
     b"accesskey",
     b"privatekey",
@@ -72,7 +93,13 @@ pub fn is_sensitive_field_name(name: &[u8]) -> bool {
     }
     let mut norm = Vec::with_capacity(name.len());
     let mut compact = Vec::with_capacity(name.len());
+    let mut last = 0u8;
     for &c in name {
+        // A capital after a small letter or a digit starts a word: `newPass` holds `pass`.
+        if c.is_ascii_uppercase() && (last.is_ascii_lowercase() || last.is_ascii_digit()) {
+            norm.push(b'-');
+        }
+        last = c;
         let c = match c {
             b'A'..=b'Z' => c + 32,
             b'_' | b'.' | b' ' | b'[' | b']' => b'-',
@@ -89,10 +116,13 @@ pub fn is_sensitive_field_name(name: &[u8]) -> bool {
     if SECRET_EXACT_NAMES.contains(&norm) {
         return true;
     }
-    if norm
-        .split(|&c| c == b'-')
-        .any(|w| !w.is_empty() && SECRET_WORDS.contains(&w))
-    {
+    let is_word = |mut w: &[u8]| {
+        while let [rest @ .., b'0'..=b'9'] = w {
+            w = rest;
+        }
+        SECRET_WORDS.contains(&w)
+    };
+    if norm.split(|&c| c == b'-').any(is_word) {
         return true;
     }
     (0..compact.len()).any(|i| {
@@ -179,6 +209,8 @@ pub(crate) struct Evidence {
     pub(crate) flagged: Vec<u8>,
     pub(crate) value_known: bool,
     pub(crate) cut: bool,
+    /// How many addresses the query being read is inside of.
+    pub(crate) depth: u8,
 }
 
 impl MatchEvidence {
@@ -673,6 +705,8 @@ pub(crate) fn redact_query_pairs(
     let mut copied = 0;
     let mut changed = false;
     let mut start = 0;
+    // The last pair with a value was a secret one whose value is not stored.
+    let mut hidden = false;
     while start <= q.len() {
         let end = q[start..]
             .iter()
@@ -683,13 +717,30 @@ pub(crate) fn redact_query_pairs(
             Some((n, v)) => (n, v, true),
             None => (pair, &b""[..], false),
         };
-        if let Some(nv) = value_of_query_pair(name, val, ok, &e, pair_kind, keep_payload) {
-            changed = true;
-            out.extend_from_slice(&q[copied..start]);
-            out.extend_from_slice(name);
-            out.push(b'=');
-            out.extend_from_slice(&nv);
-            copied = end;
+        // A server that splits on '&' alone reads what follows ';' as more of the value before it, '=' and all.
+        if hidden && start > 0 && q[start - 1] == b';' {
+            let own = ok && is_sensitive_field_name(&decode_query_component(name));
+            let secret = if own { val } else { pair };
+            if !secret.is_empty() && !is_redaction_marker(secret) {
+                changed = true;
+                out.extend_from_slice(&q[copied..end - secret.len()]);
+                out.extend_from_slice(MARKER);
+                copied = end;
+            }
+        } else {
+            let nv = value_of_query_pair(name, val, ok, &e, pair_kind, keep_payload);
+            let stored = nv.as_deref().unwrap_or(val);
+            hidden = ok
+                && (stored.is_empty() || is_redaction_marker(stored))
+                && is_sensitive_field_name(&decode_query_component(name));
+            if let Some(nv) = nv {
+                changed = true;
+                out.extend_from_slice(&q[copied..start]);
+                out.extend_from_slice(name);
+                out.push(b'=');
+                out.extend_from_slice(&nv);
+                copied = end;
+            }
         }
         start = end + 1;
     }
@@ -727,7 +778,7 @@ fn value_of_query_pair(
     }
     let dn = decode_query_component(name);
     if !is_sensitive_field_name(&dn) {
-        return None;
+        return redact_embedded_json(val).or_else(|| redact_embedded_address(val, e));
     }
     let is_target = e.kind == pair_kind && dn == e.target;
     if keep_payload || (is_target && e.exact && e.multi) {

@@ -32,10 +32,15 @@ jobs:
         with:
           persist-credentials: false
       # The script interpreter is a path dependency: ../uddin-lang-rs. checkout cannot write outside the workspace,
-      # so it is checked out inside and moved next to it.
+      # so it is checked out inside and moved next to it. uddin-lang-rs.rev names its commit.
+      - id: uddin
+        run: |
+          ref=$(grep -xE '[0-9a-f]{40}' uddin-lang-rs.rev)
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Wafio/uddin-lang-rs
+          ref: ${{ steps.uddin.outputs.ref }}
           path: uddin-lang-rs
           persist-credentials: false
       - run: mv uddin-lang-rs ../uddin-lang-rs

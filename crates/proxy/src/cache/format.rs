@@ -21,6 +21,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
+
 use super::key::{FileId, hex};
 
 pub(crate) const HEADER_LEN: usize = 64;
@@ -216,7 +218,8 @@ pub(crate) enum ReadError {
 pub(crate) struct Loaded {
     pub times: Times,
     pub head: StoredHead,
-    pub body: Vec<u8>,
+    /// One that was read from disk gives its share of the bytes in flight back when it is dropped.
+    pub body: Bytes,
     /// The size of the file.
     pub size: u64,
 }
@@ -286,7 +289,7 @@ pub(crate) fn read(
     Ok(Loaded {
         times: layout.times,
         head,
-        body,
+        body: body.into(),
         size,
     })
 }
@@ -499,7 +502,7 @@ pub(super) mod tests {
         let buf = Vec::with_capacity(usize::try_from(size).unwrap());
         let at = buf.as_ptr();
         let loaded = read(&path, size, b"the key", buf).unwrap();
-        assert_eq!(loaded.body, b"body bytes");
+        assert_eq!(loaded.body, b"body bytes"[..]);
         assert_eq!(
             loaded.body.as_ptr(),
             at,

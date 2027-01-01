@@ -7,7 +7,7 @@ Instructions for coding assistants that work on wafio-agent-waf. The rules for e
 
 The open part of the Wafio WAF agent, in Rust: a reverse proxy that enforces rules and reports to the control
 plane. It builds without a detection engine. The workspace needs a checkout of uddin-lang-rs next to it
-(`../uddin-lang-rs`). Linux only.
+(`../uddin-lang-rs`, at the commit in `uddin-lang-rs.rev`). Linux only.
 
 ## Commands
 

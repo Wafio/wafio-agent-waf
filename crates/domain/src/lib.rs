@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod body_fields;
+pub mod charset;
 pub mod clientip;
 pub mod decision_redact;
 pub mod decision_redact_body;

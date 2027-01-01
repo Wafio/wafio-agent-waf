@@ -48,6 +48,16 @@ fn the_project_blocks_are_refused_with_their_own_message() {
             "block_policy.block_duration_sec must be 1–604800 (max 7 days)",
         ),
         case(
+            r#"{"block_policy":{"count_window_sec":3599}}"#,
+            "block_policy.count_window_sec must be 0 or 3600–2592000 (max 30 days)",
+        ),
+        case(
+            r#"{"block_policy":{"count_window_sec":2592001}}"#,
+            "block_policy.count_window_sec must be 0 or 3600–2592000 (max 30 days)",
+        ),
+        case(r#"{"block_policy":{"count_window_sec":3600}}"#, "ok"),
+        case(r#"{"block_policy":{"count_window_sec":0}}"#, "ok"),
+        case(
             r#"{"block_policy":{"key_fields":["remote_addr","bogus"]}}"#,
             format!(r#"block_policy.key_fields: field not supported: "bogus" {key_hint}"#),
         ),
@@ -334,7 +344,7 @@ fn the_loader_fills_defaults_and_collects_what_it_dropped() {
         "semantic_policies":{"sql":{"action":"zap","base_score":0},"xss":{"action":"log"},"on_uninspected":"maybe"},
         "categories":{"LFI":{"base_score":0},"Java":{"base_score":0}},
         "ssrf":{"ssrf_blocklist":["10.1.1.1"]},
-        "geo":{"block_countries":["id"],"allow_ips":["10.0.0.1"]},
+        "geo":{"block_countries":["id"],"allow_ips":["10.0.0.1"],"block_unknown_country":true},
         "siem":{"enabled":true,"webhook_url":"https://hook.example"},
         "path_exceptions":[
             {"path":"/a","semantic_override":{"sql":{"action":"stop"},"flux":{}},"tuning":{"target":{"components":["query:a"]},"effect":{"skip_semantic":["jwt","flux"]}}}
@@ -387,6 +397,7 @@ fn the_loader_fills_defaults_and_collects_what_it_dropped() {
     assert_eq!(sp.record_weak_detections, Some(false));
     assert_eq!(r.ssrf_blocklist.unwrap().ssrf_blocklist, ["10.1.1.1"]);
     let geo = r.geo.unwrap();
+    assert!(geo.block_unknown_country);
     assert!(
         geo.blocks_country("ID") && geo.allows_ip(&[10, 0, 0, 1]) && !geo.allows_ip(&[10, 0, 0, 2])
     );

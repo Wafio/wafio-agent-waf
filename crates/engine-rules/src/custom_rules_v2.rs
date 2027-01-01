@@ -25,6 +25,8 @@ pub struct ParsedBody {
     pub repeats: bool,
     /// Data followed the document.
     pub trailing: bool,
+    /// A multipart body as the strict reader alone has it; None when its readers agree.
+    pub strict: Option<Box<ParsedBody>>,
 }
 
 /// One name=value pair of a form body or query string (byte strings: request data).
@@ -40,6 +42,8 @@ pub struct MultipartPart {
     pub names: Vec<Vec<u8>>,
     pub value: Vec<u8>,
     pub filename: Vec<u8>,
+    /// File names that other readers of the part take.
+    pub other_filenames: Vec<Vec<u8>>,
     pub content_type: Vec<u8>,
 }
 
@@ -72,7 +76,10 @@ pub struct TuningTarget {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TuningEffect {
+    /// Engines that do not read the request, whatever the target of the rule says.
     pub skip_semantic: Vec<String>,
+    /// Engines that do not read the fields the target names, and only these.
+    pub skip_semantic_in_target: Vec<String>,
     pub scan_mode: String,
     /// "log": a strong detection of a matched request is recorded as LOG and let through.
     pub action: String,
@@ -117,6 +124,15 @@ pub struct TuningPlan {
     pub scan_mode: String,
     /// A strong detection of this request is recorded as LOG and let through.
     pub log_only: bool,
+    /// Engines that do not read some fields of the body.
+    pub field_skips: Vec<FieldSkip>,
+}
+
+/// Engines that read the body with these fields empty.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldSkip {
+    pub components: Vec<String>,
+    pub engines: BTreeSet<String>,
 }
 
 pub fn decode_tuning_target(
@@ -196,7 +212,13 @@ pub fn decode_tuning_effect(
         v,
         "engine.TuningEffect",
         "TuningEffect",
-        &["skip_semantic", "scan_mode", "action", "weaken"],
+        &[
+            "skip_semantic",
+            "scan_mode",
+            "action",
+            "weaken",
+            "skip_semantic_in_target",
+        ],
         |d, i, v| match i {
             0 => json_decode::strings(d, v, &mut e.skip_semantic),
             1 => {
@@ -207,7 +229,8 @@ pub fn decode_tuning_effect(
                 json_decode::string(d, v, &mut e.action);
                 Ok(())
             }
-            _ => json_decode::optional(d, v, &mut e.weaken, decode_weaken),
+            3 => json_decode::optional(d, v, &mut e.weaken, decode_weaken),
+            _ => json_decode::strings(d, v, &mut e.skip_semantic_in_target),
         },
     )
 }

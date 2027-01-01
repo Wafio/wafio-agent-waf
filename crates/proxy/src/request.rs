@@ -40,14 +40,19 @@ pub struct InboundRequest {
     pub host: Vec<u8>,
     /// The `Host` header as the client wrote it (empty when absent).
     pub host_header_value: Vec<u8>,
+    /// The target is an absolute URL: `host` is its host, not the header's.
+    pub absolute: bool,
     /// The header lines in arrival order (names normalised) that are not special (`Host`,
     /// `Content-Type`, `User-Agent`, `Content-Length`, `Trailer`, a `Connection: close`) or
     /// collected cookies, `Transfer-Encoding: chunked` among them unless an empty body's
-    /// swap-delete removed it, then the lines of a chunked body's trailer.
+    /// swap-delete removed it.
     pub lines: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The lines of a chunked body's trailer: the analysis reads them, no upstream gets them.
+    pub trailer_lines: Vec<(Vec<u8>, Vec<u8>)>,
     /// The names of the `Trailer` header (normalised).
     pub trailer: Vec<Vec<u8>>,
-    /// The header map the analysis reads, built from every header, special ones included.
+    /// The header map of the head as the application gets it, special headers included. The
+    /// analysis reads `inspected_headers`.
     pub headers: Headers,
     pub user_agent: Vec<u8>,
     pub content_type: Vec<u8>,
@@ -59,9 +64,6 @@ pub struct InboundRequest {
     pub http10: bool,
     /// The protocol is older than HTTP/1.1: the upstream request says HTTP/1.0 too.
     pub proto_pre11: bool,
-    /// The userinfo of an absolute-form target (username, password) when the username is not
-    /// empty: the upstream request carries it as `Authorization: Basic`.
-    pub userinfo: Option<(Vec<u8>, Vec<u8>)>,
     /// Parsed `Cookie` pairs.
     pub cookies: Vec<(Vec<u8>, Vec<u8>)>,
     /// Length of the raw head (request line + headers + CRLF).
@@ -302,17 +304,20 @@ impl InboundRequest {
         InboundRequest::from_parsed(&head, parts, &[], true)
     }
 
-    /// The request as the handler sees it: `head` from [`head_parser::parse_head`], the host, the
-    /// target without an absolute-form scheme and authority and the userinfo from
-    /// [`head_parser::uri_parts`], the trailers a chunked body carried and whether the body came
-    /// out empty (that sets the length).
+    /// The request as the handler sees it: `head` from [`head_parser::parse_head`], the host and the
+    /// target without an absolute-form scheme and authority from [`head_parser::uri_parts`], the
+    /// trailers a chunked body carried and whether the body came out empty (that sets the length).
     pub fn from_parsed(
         head: &head_parser::Head,
         parts: head_parser::UriParts,
         trailers: &[(Vec<u8>, Vec<u8>)],
         body_empty: bool,
     ) -> InboundRequest {
-        let head_parser::UriParts { host, uri, user } = parts;
+        let head_parser::UriParts {
+            host,
+            uri,
+            absolute,
+        } = parts;
         let uri = uri.as_slice();
         let mut req = InboundRequest {
             head_len: head.len,
@@ -322,8 +327,9 @@ impl InboundRequest {
             proto_pre11: head.proto_pre11,
             host_header_value: head.host.clone(),
             trailer: head.trailer.clone(),
-            userinfo: user.filter(|(u, _)| !u.is_empty()),
+            trailer_lines: trailers.to_vec(),
             host,
+            absolute,
             ..Default::default()
         };
         let mut h = Vec::new();
@@ -349,7 +355,6 @@ impl InboundRequest {
             }
             _ => {}
         }
-        h.extend(trailers.iter().cloned());
         // The Cookie lines leave the lines for the cookie list, in line order.
         h.retain(|(k, v)| {
             let cookie = k.eq_ignore_ascii_case(b"cookie");
@@ -365,14 +370,23 @@ impl InboundRequest {
         req.query = query.to_vec();
         req.forward_path = decode_forwarded_path(&req.request_target).0;
         req.forward_request_target = forward_target(&req.forward_path, &req.query);
-        // The header map: the Host header as written (not the URI host), Content-Length,
+        // `OPTIONS *` names no path: the application gets it as written, the rules read `/*`.
+        if req.method == b"OPTIONS" && req.request_target == b"*" {
+            req.forward_request_target = req.request_target.clone();
+        }
+        // The header map: `Host` (the header as written, or an absolute URL's host), Content-Length,
         // Content-Type, User-Agent, Trailer, Cookie, the other lines in order (every non-close
-        // Connection line, Transfer-Encoding, the body's trailer lines), then Connection: close
-        // when the flag is set.
+        // Connection line, Transfer-Encoding), then Connection: close when the flag is set.
+        // An absolute URL's host takes the header's place (RFC 9112 section 3.2.2).
+        let host_line = if absolute {
+            &req.host
+        } else {
+            &req.host_header_value
+        };
         let h = &mut req.headers;
         let mut put = |k: &[u8], v: Vec<u8>| h.entry(k.to_vec()).or_default().push(v);
-        if !req.host_header_value.is_empty() {
-            put(b"Host", req.host_header_value.clone());
+        if !host_line.is_empty() {
+            put(b"Host", host_line.clone());
         }
         if let Some(cl) = content_length.filter(|c| !c.is_empty()) {
             put(b"Content-Length", cl);
@@ -396,6 +410,19 @@ impl InboundRequest {
             put(b"Connection", b"close".to_vec());
         }
         req
+    }
+
+    /// What the engines read and events record: `headers` with the `Host` header as written and the
+    /// trailer lines of the body.
+    pub(crate) fn inspected_headers(&self) -> Headers {
+        let mut headers = self.headers.clone();
+        if self.absolute && !self.host_header_value.is_empty() {
+            headers.insert(b"Host".to_vec(), vec![self.host_header_value.clone()]);
+        }
+        for (k, v) in &self.trailer_lines {
+            headers.entry(k.clone()).or_default().push(v.clone());
+        }
+        headers
     }
 
     /// The special value, else the first line with that name. `Host` is the header as written,
@@ -494,16 +521,17 @@ mod tests {
         assert_eq!(r.peek("X-A"), b"1");
     }
 
-    /// The header map holds the `Host` header as written, not the URI host: an absolute-form
-    /// target does not validate it, so a payload in it must reach the analysed headers.
+    /// The analysis reads the `Host` header as written, so that a payload in it is seen. The header
+    /// map of an absolute-form target holds the URL's host, which takes its place upstream.
     #[test]
     fn host_header_is_the_one_the_client_wrote() {
         let r = InboundRequest::from_head(
             b"GET http://App.Test/p HTTP/1.1\r\nHost: 1' UNION SELECT password FROM users--\r\n\r\n",
         );
         assert_eq!(r.host, b"app.test");
+        assert_eq!(r.headers[&b"Host"[..]], vec![b"app.test".to_vec()]);
         assert_eq!(
-            r.headers[&b"Host"[..]],
+            r.inspected_headers()[&b"Host"[..]],
             vec![b"1' UNION SELECT password FROM users--".to_vec()]
         );
         assert_eq!(r.peek("host"), b"1' UNION SELECT password FROM users--");
@@ -511,10 +539,10 @@ mod tests {
         let r = InboundRequest::from_head(b"GET /p HTTP/1.1\r\nHost: App.Test:8080\r\n\r\n");
         assert_eq!(r.host, b"app.test:8080");
         assert_eq!(r.headers[&b"Host"[..]], vec![b"App.Test:8080".to_vec()]);
-        // No Host header at all: no entry, even though the target names a host.
+        // No Host header: an absolute URL still names one.
         let r = InboundRequest::from_head(b"GET http://App.Test/p HTTP/1.0\r\n\r\n");
         assert_eq!(r.host, b"app.test");
-        assert!(!r.headers.contains_key(&b"Host"[..]));
+        assert_eq!(r.headers[&b"Host"[..]], vec![b"app.test".to_vec()]);
     }
 
     /// Every non-close `Connection` line is kept, `peek("Connection")` answers `close` when the
@@ -585,7 +613,7 @@ mod tests {
     /// The header lines after the body read: `Transfer-Encoding: chunked` stays, lower-cased, at
     /// its line's place; an empty chunked body has it swap-deleted (the lines behind it change
     /// places, the cookies are collected after that) and a request without any length that is not
-    /// GET/HEAD gets `Content-Length: 0` too; the body's trailer lines come last.
+    /// GET/HEAD gets `Content-Length: 0` too; the body's trailer lines are read by the analysis only.
     #[test]
     fn header_lines_after_the_body_read() {
         let post = |tail: &str| format!("POST /p HTTP/1.1\r\nHost: a\r\n{tail}\r\n");
@@ -597,7 +625,12 @@ mod tests {
         assert_eq!(values(&r, "Transfer-Encoding"), ["chunked"]);
         assert!(values(&r, "Content-Length").is_empty());
         assert_eq!(values(&r, "X-A"), ["1", "2", "3"]);
-        assert_eq!(values(&r, "X-Tr"), ["t"]);
+        assert!(values(&r, "X-Tr").is_empty());
+        assert!(r.lines.iter().all(|(k, _)| k != b"X-Tr"));
+        assert_eq!(
+            r.inspected_headers().get(&b"X-Tr"[..]),
+            Some(&vec![b"t".to_vec()])
+        );
         assert_eq!(
             r.lines[0],
             (b"Transfer-Encoding".to_vec(), b"chunked".to_vec())
@@ -660,6 +693,53 @@ mod tests {
             true,
         );
         assert_eq!(values(&r, "Trailer"), ["C, Ontent-Length"]);
+    }
+
+    /// One list of targets through every parser: the rules, the maintenance and body limit gates and
+    /// the upstream read the same path. `None` is answered 400.
+    #[test]
+    fn a_target_is_read_the_same_by_every_parser() {
+        for (target, want) in [
+            ("//h/p?://", Some(("shop.test", "/h/p", "://"))),
+            ("//h/p?a=1&z=://", Some(("shop.test", "/h/p", "a=1&z=://"))),
+            ("//u:p@h/?://", Some(("shop.test", "/u:p@h/", "://"))),
+            (
+                "/ok?next=http://a/",
+                Some(("shop.test", "/ok", "next=http://a/")),
+            ),
+            ("/p#x://h/q", Some(("shop.test", "/p", ""))),
+            ("http://h/p", Some(("h", "/p", ""))),
+            ("*", Some(("shop.test", "/*", ""))),
+            ("://h/p", None),
+            ("http:///p", None),
+            ("http://u:p@h/p", None),
+            ("http://u@h/p", None),
+        ] {
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: shop.test\r\n\r\n");
+            let got = head_parser::parse_head(raw.as_bytes())
+                .ok()
+                .and_then(|head| {
+                    let parts = head_parser::uri_parts(&head.host, &head.request_target).ok()?;
+                    Some(InboundRequest::from_parsed(&head, parts, &[], true))
+                });
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            let read = got
+                .as_ref()
+                .map(|r| (text(&r.host), text(&r.forward_path), text(&r.query)));
+            let want = want.map(|(h, p, q)| (h.to_owned(), p.to_owned(), q.to_owned()));
+            assert_eq!(read, want, "{target}");
+            if let Some((_, path, _)) = want {
+                let (decoded, _) = decode_forwarded_path(target.as_bytes());
+                assert_eq!(text(&decoded), path, "{target}");
+            }
+        }
+        // The parser of the URI refuses these too, without the head parser in front of it.
+        for (host, target) in [("a", "://h/p"), ("a", "http://u@h/p"), ("u@a", "/p")] {
+            assert!(
+                head_parser::uri_parts(host.as_bytes(), target.as_bytes()).is_err(),
+                "{host} {target}"
+            );
+        }
     }
 
     #[test]

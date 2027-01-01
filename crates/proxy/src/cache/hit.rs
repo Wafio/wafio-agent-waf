@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
-
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
 use crate::static_files::{Asked, asked, parse_http_date};
@@ -89,12 +87,6 @@ pub(crate) fn age(loaded: &Loaded, now: u64) -> u64 {
         .min(1 << 31)
 }
 
-/// The body of the copy for an answer: moved out when nothing else holds the copy (a big one that
-/// was read for this request alone), else copied (one that the memory tier keeps).
-fn body_of(loaded: Arc<Loaded>) -> Vec<u8> {
-    Arc::try_unwrap(loaded).map_or_else(|shared| shared.body.clone(), |own| own.body)
-}
-
 /// `304` with the headers a `304` carries when `req` already holds the answer `head` is the head of.
 pub(crate) fn not_modified_answer(
     req: &InboundRequest,
@@ -145,7 +137,7 @@ fn whole_or_part(req: &InboundRequest, loaded: Arc<Loaded>) -> OutboundResponse 
     match asked {
         Asked::Ignored => {
             let mut r = OutboundResponse::from_stored(head.status, &head.reason, &head.lines);
-            r.body = body_of(loaded).into();
+            r.body = loaded.body.clone();
             r
         }
         Asked::Unsatisfiable => {
@@ -166,7 +158,7 @@ fn whole_or_part(req: &InboundRequest, loaded: Arc<Loaded>) -> OutboundResponse 
                 format!("bytes {start}-{}/{size}", start + len - 1).as_bytes(),
             );
             let (from, to) = (start as usize, (start + len) as usize);
-            r.body = Bytes::copy_from_slice(&loaded.body[from..to]);
+            r.body = loaded.body.slice(from..to);
             r
         }
     }
@@ -216,7 +208,7 @@ mod tests {
                 },
                 lines,
             },
-            body: BODY.to_vec(),
+            body: BODY.into(),
             size: 0,
         }
     }

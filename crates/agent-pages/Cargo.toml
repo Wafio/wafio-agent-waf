@@ -9,7 +9,12 @@ rust-version.workspace = true
 [dependencies]
 wafio-bytetext.workspace = true
 wafio-domain.workspace = true
+wafio-engine-api.workspace = true
+wafio-engine-rules.workspace = true
 wafio-lru.workspace = true
 aes-gcm.workspace = true
 sha2.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+wafio-engine-fake.workspace = true

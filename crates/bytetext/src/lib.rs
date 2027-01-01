@@ -7,6 +7,7 @@
 
 pub mod base64;
 pub mod digest;
+mod earlier;
 pub mod hex;
 pub mod html;
 mod html_entities;

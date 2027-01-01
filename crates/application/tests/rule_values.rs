@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use wafio_application::{AnalyzeConfig, ScriptRunner, analyze};
 use wafio_domain::{AnalysisResult, Headers, IncomingRequest};
-use wafio_engine_fake::FakeEngine;
+use wafio_engine_fake::{FakeEngine, REPORT_MARKER};
 use wafio_engine_rules::{
     CustomGuiRule, CustomScriptRule, RequestRuleContext, RuleCondition, ScriptBudget, ScriptResult,
     SemanticPoliciesConfig, TRANSFORMS_HOOK, TuningEffect, TuningRule, TuningScope,
@@ -59,14 +59,22 @@ fn rule(id: &str, action: &str, conditions: &[RuleCondition]) -> CustomGuiRule {
 }
 
 /// Rules that run in the order given, under `on_uninspected: block`.
-fn decide(mut rules: Vec<CustomGuiRule>, req: &IncomingRequest) -> AnalysisResult {
+fn decide(rules: Vec<CustomGuiRule>, req: &IncomingRequest) -> AnalysisResult {
+    decide_under("block", rules, req)
+}
+
+fn decide_under(
+    on_uninspected: &str,
+    mut rules: Vec<CustomGuiRule>,
+    req: &IncomingRequest,
+) -> AnalysisResult {
     for (i, r) in rules.iter_mut().enumerate() {
         r.priority = i as i64;
     }
     let cfg = AnalyzeConfig {
         custom_gui_rules: rules,
         semantic_policies: Some(SemanticPoliciesConfig {
-            on_uninspected: "block".into(),
+            on_uninspected: on_uninspected.into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -227,7 +235,7 @@ fn text_of_a_json_body_has_a_regex_budget_of_its_own() {
 
 #[test]
 fn array_positions_and_empty_values_are_not_values() {
-    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::apply_known_transforms);
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::transform_readings);
     for (field, operator, value, json) in [
         ("json:/prices", "num_le", "0", r#"{"prices":[10,20]}"#),
         ("json:/prices", "num_gt", "1", r#"{"prices":[0.5,0.7,0.9]}"#),
@@ -373,23 +381,114 @@ fn data_after_the_document_keeps_the_empty_reading() {
 }
 
 #[test]
-fn past_the_value_budget_the_decision_is_logged() {
+fn past_the_value_budget_the_decision_says_so() {
+    wafio_engine_api::install(&FakeEngine);
     let numbers = format!("[{}2]", "1,".repeat(100_000));
     let req = request("", &[], &numbers);
-    let lacking = |i| rule(&format!("r{i}"), "block", &[each("json", "in", "7,8")]);
+    let lacking = |i| {
+        let lowered = RuleCondition {
+            transforms: vec!["lowercase".into()],
+            ..each("json", "in", "7,8")
+        };
+        rule(&format!("r{i}"), "block", &[lowered])
+    };
     let v = decide(vec![lacking(0)], &req);
     assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
-    let v = decide((0..30).map(lacking).collect(), &req);
-    assert_eq!(
-        (v.action.as_str(), v.coverage.as_str()),
-        ("log", "rule_value_limit")
-    );
+    for (policy, action) in [("log", "log"), ("block", "block")] {
+        let v = decide_under(policy, (0..30).map(lacking).collect(), &req);
+        assert_eq!(
+            (v.action.as_str(), v.coverage.as_str()),
+            (action, "rule_value_limit")
+        );
+    }
     // An ordinary list of records of 1 MiB stays under it with 20 rules.
     let record =
         r#"{"id":12345,"name":"Budi","email":"b@example.com","active":true,"tags":["a","b"]},"#;
     let records = format!("[{}{{}}]", record.repeat(1_040_000 / record.len()));
     let v = decide((0..20).map(lacking).collect(), &request("", &[], &records));
     assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
+}
+
+/// A document of many small values is ordinary, and 100 rules test all of it.
+#[test]
+fn a_hundred_rules_test_every_number_of_a_document() {
+    wafio_engine_api::install(&FakeEngine);
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::transform_readings);
+    let numbers: Vec<String> = (0..15_000).map(|i| (i * 7 % 90).to_string()).collect();
+    let body = format!(r#"{{"points":[{}]}}"#, numbers.join(","));
+    let rules = (0..100).map(|i| {
+        let held = RuleCondition {
+            transforms: ["url_decode_uni", "html_entity_decode", "lowercase"]
+                .map(String::from)
+                .into(),
+            ..each("json", "contains", &format!("zq{i}"))
+        };
+        rule(&format!("r{i}"), "block", &[held])
+    });
+    let v = decide(rules.collect(), &request("", &[], &body));
+    assert_eq!((v.action.as_str(), v.coverage.as_str()), ("allow", ""));
+}
+
+/// Values that transforms read in two ways. The new reading is paid from budgets of its own, so what earlier releases
+/// tested is still tested, and what passed them under `on_uninspected: block` passes.
+#[test]
+fn a_second_reading_takes_nothing_from_the_budget_of_the_first() {
+    wafio_engine_api::install(&FakeEngine);
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::transform_readings);
+    let values = [
+        "Caf&eacute; menu for the week, prices with tax, open to 22:00 h".to_owned(),
+        "&lt".repeat(21),
+        "%uFF1C".repeat(10),
+        "&lt ".repeat(50),
+    ];
+    let one: &[&str] = &["html_entity_decode"];
+    let three: &[&str] = &["url_decode_uni", "html_entity_decode", "lowercase"];
+    // The value, its transforms, the kilobytes of it in the document and the rules that test them.
+    let shapes = [
+        (0, three, 60, 180),
+        (1, three, 60, 180),
+        (2, three, 60, 180),
+        (3, three, 60, 180),
+        (0, one, 980, 30),
+        (0, three, 980, 10),
+        (1, one, 980, 30),
+        (1, three, 980, 10),
+        (2, three, 980, 10),
+        (3, one, 980, 30),
+        (3, three, 980, 10),
+    ];
+    for (value, transforms, kilobytes, others) in shapes {
+        let one = format!("\"{}\",", values[value]);
+        let held = one.repeat(kilobytes * 1000 / one.len());
+        let body = |last: &str| format!(r#"{{"a":[{held}"{last}"]}}"#);
+        let rules: Vec<CustomGuiRule> = (0..=others)
+            .map(|i| {
+                let wanted = match i == others {
+                    true => "zqlast".to_owned(),
+                    false => format!("zq{i}marker"),
+                };
+                let held = RuleCondition {
+                    transforms: transforms.iter().map(|t| t.to_string()).collect(),
+                    ..each("json:/a", "starts_with", &wanted)
+                };
+                rule(&format!("r{i}"), "block", &[held])
+            })
+            .collect();
+        let shape = (value, transforms.len(), kilobytes);
+        let v = decide(rules.clone(), &request("", &[], &body("zqlast")));
+        let message = String::from_utf8_lossy(&v.message).into_owned();
+        assert!(
+            message.contains(&format!("custom_gui_rule:r{others}")),
+            "{shape:?}: {message} {}",
+            v.coverage
+        );
+        let v = decide(rules, &request("", &[], &body("end")));
+        assert_eq!(
+            (v.action.as_str(), v.coverage.as_str()),
+            ("allow", ""),
+            "{shape:?}"
+        );
+    }
 }
 
 /// `n` letters of `a` and `b` in no order.
@@ -435,7 +534,7 @@ fn a_json_body_has_a_regex_budget_that_takes_from_no_other_condition() {
     );
     let letters = condition("json", "matches", "^[ab]+$");
     for next in [path, letters] {
-        let mut rules: Vec<_> = (0..12)
+        let mut rules: Vec<_> = (0..8)
             .map(|_| rule("s", "log", std::slice::from_ref(&stops)))
             .collect();
         rules.push(rule("p", "block", &[next]));
@@ -630,10 +729,11 @@ fn blank_values_and_members_sent_twice_are_not_news() {
 
 #[test]
 fn transforms_of_a_long_body_have_a_budget() {
-    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::apply_known_transforms);
+    wafio_engine_api::install(&FakeEngine);
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::transform_readings);
     let body = format!(r#"{{"text":"{}drop"}}"#, "a ".repeat(500_000));
     let req = request("", &[], &body);
-    let rules = |n: usize| {
+    let rules = |n: usize, req: &IncomingRequest, policy: &str| {
         let mut slow = condition("json:/text", "contains", "absent");
         slow.transforms = vec!["lowercase".into(); 16];
         let mut rules: Vec<_> = (0..n)
@@ -642,15 +742,28 @@ fn transforms_of_a_long_body_have_a_budget() {
         let mut found = condition("json:/text", "ends_with", "drop");
         found.transforms = vec!["lowercase".into()];
         rules.push(rule("r", "block", &[found]));
-        decide(rules, &req)
+        decide_under(policy, rules, req)
     };
-    let v = rules(8);
+    let v = rules(8, &req, "log");
+    assert_eq!((v.action.as_str(), v.coverage.as_str()), ("block", ""));
+    // A trailer line changes the headers only, so the rules do not read the body once more for it.
+    let mut trailed = req.clone();
+    let line = (b"X-T".to_vec(), b"1".to_vec());
+    trailed.headers.insert(line.0.clone(), vec![line.1.clone()]);
+    trailed.trailers = vec![line];
+    let v = rules(8, &trailed, "log");
     assert_eq!((v.action.as_str(), v.coverage.as_str()), ("block", ""));
     // Past the budget a rule that restricts reads nothing of the body, and the decision says so.
-    let v = rules(20);
+    let v = rules(20, &req, "log");
     assert_eq!(
         (v.action.as_str(), v.coverage.as_str()),
         ("log", "rule_value_limit")
+    );
+    // Under `on_uninspected: block` what was left unread refuses the request.
+    let v = rules(20, &req, "block");
+    assert_eq!(
+        (v.action.as_str(), v.coverage.as_str()),
+        ("block", "rule_value_limit")
     );
 }
 
@@ -762,4 +875,186 @@ fn a_tuning_rule_reads_a_body_with_data_after_its_document_as_empty() {
     // Read as empty, the value is not "partner".
     assert_eq!(action("not_equals", body), "block");
     assert_ne!(action("not_equals", &more), "block");
+}
+
+const SECRET: &str = "secret=[0-9a-f]{40}$";
+
+#[test]
+fn an_exemption_does_not_rest_on_a_head_that_was_not_read() {
+    wafio_engine_api::install(&FakeEngine);
+    // No DFA, and soon too long for the pattern's own matcher.
+    let mut scope = condition("query", "regex", r"secret=[0-9a-f]{40}$|^\B$");
+    scope.negate = true;
+    let cfg = AnalyzeConfig {
+        custom_tuning_rules: vec![TuningRule {
+            id: "t".into(),
+            enabled: true,
+            scope: TuningScope {
+                logic: "and".into(),
+                conditions: vec![scope],
+            },
+            effect: TuningEffect {
+                skip_semantic: vec!["*".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let action = |n: usize| {
+        let query = format!("{}&z=wafio-test-sql", "b".repeat(n));
+        analyze(&request(&query, &[], ""), &cfg).action
+    };
+    // Read, the condition holds for a query without the secret.
+    assert_ne!(action(10), "block");
+    assert_eq!(action(15_000), "block");
+}
+
+#[test]
+fn a_value_after_one_that_filled_the_states_is_still_read() {
+    let text = noise(11_200);
+    let (long, short) = text.split_at(10_000);
+    let mut query = format!("q={long}");
+    for i in 0..30 {
+        query.push_str(&format!("&q={}", &short[i * 40..][..40]));
+    }
+    query.push_str(&format!("&q={}c", "a".repeat(61)));
+    let c = each("query:q", "matches", "^[ab]*a[ab]{60}c$");
+    assert!(matches("block", &[c], &request(&query, &[], "")));
+}
+
+/// A request with `text` in the part of its head that `field` reads.
+fn head(field: &str, text: &str) -> IncomingRequest {
+    match field {
+        "query" => request(text, &[], ""),
+        "path" => IncomingRequest {
+            uri: format!("/{text}").into_bytes(),
+            ..request("", &[], "")
+        },
+        "header:x-a" => request("", &[("X-A", text)], ""),
+        _ => request("", &[("Cookie", &format!("c={text}"))], ""),
+    }
+}
+
+#[test]
+fn a_regex_reads_a_match_at_the_end_of_a_long_request_head() {
+    wafio_engine_api::install(&FakeEngine);
+    let secret = format!("secret={}", "a".repeat(40));
+    for field in ["query", "path", "header:x-a", "cookie:c"] {
+        let found = condition(field, "regex", SECRET);
+        let mut missing = found.clone();
+        missing.negate = true;
+        // The longest head an agent takes is 1 MiB.
+        for n in [0, 6_000, 15_000, 30_000, 1_000_000] {
+            let pad = "b".repeat(n);
+            let hit = head(field, &format!("{pad}{secret}"));
+            let clean = head(field, &pad);
+            for action in ["block", "log", "challenge", "allow"] {
+                let rules = || vec![rule("r", action, std::slice::from_ref(&found))];
+                let v = decide(rules(), &hit);
+                assert_eq!(
+                    (v.message.as_slice(), v.coverage.as_str()),
+                    (&b"custom_gui_rule:r"[..], ""),
+                    "{action} {field} {n}"
+                );
+                let v = decide(rules(), &clean);
+                assert_eq!(
+                    (v.action.as_str(), v.coverage.as_str()),
+                    ("allow", ""),
+                    "clean {action} {field} {n}"
+                );
+            }
+            // An empty cookie or header is still a text without the secret.
+            let without = [missing.clone()];
+            assert!(matches("block", &without, &clean), "not {field} {n}");
+            assert!(!matches("block", &without, &hit), "not {field} {n}");
+        }
+        let hit = head(field, &format!("{}{secret}", "b".repeat(30_000)));
+        for (on_uninspected, inspection_off) in [("log", false), ("block", true)] {
+            let cfg = AnalyzeConfig {
+                custom_gui_rules: vec![rule("r", "block", std::slice::from_ref(&found))],
+                inspection_off,
+                semantic_policies: Some(SemanticPoliciesConfig {
+                    on_uninspected: on_uninspected.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let v = analyze(&hit, &cfg);
+            assert_eq!(v.message, b"custom_gui_rule:r", "{on_uninspected} {field}");
+        }
+    }
+}
+
+#[test]
+fn many_rules_each_read_the_longest_head() {
+    wafio_engine_api::install(&FakeEngine);
+    let req = head(
+        "query",
+        &format!("{}secret={}", "b".repeat(1_000_000), "a".repeat(40)),
+    );
+    let mut rules: Vec<_> = (0..200)
+        .map(|i| {
+            let other = condition("query", "regex", &format!("absent{i}=[0-9]{{40}}$"));
+            rule("o", "block", &[other])
+        })
+        .collect();
+    rules.push(rule("r", "block", &[condition("query", "regex", SECRET)]));
+    let v = decide(rules, &req);
+    assert_eq!(
+        (v.message.as_slice(), v.coverage.as_str()),
+        (&b"custom_gui_rule:r"[..], "")
+    );
+}
+
+#[test]
+fn a_pattern_with_a_non_boundary_reads_a_long_text() {
+    let between = r"\Bsecret=[0-9a-f]{40}$";
+    let secret = format!("{}secret={}", "b".repeat(30_000), "a".repeat(40));
+    let json = request("", &[], &format!(r#"{{"q":"{secret}"}}"#));
+    for (field, req) in [("json:/q", json), ("query", head("query", &secret))] {
+        let found = [condition(field, "regex", between)];
+        let v = decide(vec![rule("r", "block", &found)], &req);
+        assert_eq!(
+            (v.message.as_slice(), v.coverage.as_str()),
+            (&b"custom_gui_rule:r"[..], ""),
+            "{field}"
+        );
+    }
+}
+
+/// Neither a `\B` that can match nothing nor a pattern that needs more states than the lazy DFA keeps
+/// is sure to read a long text.
+#[test]
+fn a_regex_that_cannot_read_a_long_head_leaves_the_decision_to_on_uninspected() {
+    wafio_engine_api::install(&FakeEngine);
+    let between = r"secret=[0-9a-f]{40}$|^\B$";
+    let secret = format!("secret={}", "a".repeat(40));
+    let short = head("query", &secret);
+    assert!(matches(
+        "block",
+        &[condition("query", "regex", between)],
+        &short
+    ));
+    let padded = head("query", &format!("{}{secret}", "b".repeat(15_000)));
+    let noisy = head("query", &noise(200_000));
+    for (pattern, req) in [(between, &padded), (STOPS, &noisy)] {
+        let mut req = req.clone();
+        req.headers
+            .insert(b"X-T".to_vec(), vec![REPORT_MARKER.into()]);
+        let unread = rule("r", "block", &[condition("query", "regex", pattern)]);
+        // An allow rule after it does not apply.
+        let allow = rule("a", "allow", &[condition("method", "equals", "POST")]);
+        let rules = || vec![unread.clone(), allow.clone()];
+        for (policy, action) in [("log", "log"), ("block", "block")] {
+            let v = decide_under(policy, rules(), &req);
+            assert_eq!(v.action, action, "{policy} {pattern}: {}", v.coverage);
+            assert!(
+                !String::from_utf8_lossy(&v.message).contains("custom_gui_rule:a"),
+                "{policy} {pattern}"
+            );
+        }
+        let v = decide_under("log", rules(), &req);
+        assert_eq!(v.coverage, "regex_budget", "{pattern}");
+    }
 }

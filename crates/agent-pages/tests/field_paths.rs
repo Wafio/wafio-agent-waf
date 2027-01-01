@@ -17,6 +17,7 @@ fn field_rules(action: &str, fields: &[&str]) -> Vec<RequestFieldRule> {
             action: action.into(),
             cipher_key_hex: KEY.into(),
             methods: vec![],
+            ..Default::default()
         })
         .collect()
 }
@@ -413,4 +414,53 @@ fn mask_form_and_multipart_preview() {
         s(&compose_multipart_preview(&ct, &body, &mask)),
         "password=[MASKED]&x=1"
     );
+}
+
+/// What a rule encrypts or decrypts is not shown in clear text either.
+#[test]
+fn the_preview_hides_every_field_that_has_a_rule() {
+    for action in ["mask", "encrypt_aes", "decrypt_aes"] {
+        let rules = field_rules(action, &["password"]);
+        let form = redact_body_preview(b"password=a&x=1", "form", &rules);
+        assert_eq!(s(&form), "password=[MASKED]&x=1", "{action}");
+        let json = redact_body_preview(br#"{"password":"a","x":1}"#, "json", &rules);
+        assert_eq!(s(&json), r#"{"password":"[MASKED]","x":1}"#, "{action}");
+        // By what the text is, whatever its type says.
+        for ct in ["application/vnd.api+json", "text", "binary", "xml", "form"] {
+            let json = redact_body_preview(br#"{"password":"a","x":1}"#, ct, &rules);
+            assert_eq!(
+                s(&json),
+                r#"{"password":"[MASKED]","x":1}"#,
+                "{action} {ct}"
+            );
+        }
+        for ct in ["text", "json", "text/csv", ""] {
+            let form = redact_body_preview(b"password=a&x=1", ct, &rules);
+            assert_eq!(s(&form), "password=[MASKED]&x=1", "{action} {ct}");
+        }
+        let marked = redact_body_preview(b"\xef\xbb\xbf{\"password\":\"a\"}", "text", &rules);
+        assert_eq!(
+            s(&marked),
+            "\u{feff}{\"password\":\"[MASKED]\"}",
+            "{action}"
+        );
+        let (body, ct) = multipart_body(&[("password", "a"), ("x", "1")]);
+        let parts = compose_multipart_preview(&ct, &body, &rules);
+        assert_eq!(s(&parts), "password=[MASKED]&x=1", "{action}");
+    }
+}
+
+/// A mask rule covers a field in the spellings an application binds to it, however long.
+#[test]
+fn a_mask_rule_covers_a_long_spelling_of_its_field() {
+    let fields = redact_form_fields("form", &field_rules("mask", &["ssn"]));
+    let pad = "a".repeat(300);
+    for name in [
+        format!("{}ssn", "+".repeat(300)),
+        format!("ssn[{pad}]"),
+        format!("ssn%00{pad}"),
+    ] {
+        let got = redact_form_preview(format!("{name}=123&a=1").as_bytes(), &fields);
+        assert_eq!(s(&got), format!("{name}=[MASKED]&a=1"), "{name}");
+    }
 }

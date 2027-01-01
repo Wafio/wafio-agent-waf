@@ -11,4 +11,8 @@ regex.workspace = true
 regex-syntax.workspace = true
 unicode-normalization.workspace = true
 memchr.workspace = true
+sha1.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

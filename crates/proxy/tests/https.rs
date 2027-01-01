@@ -29,7 +29,7 @@ use rustls_pki_types::pem::PemObject;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use wafio_proxy::cert_store::{BookChange, BookEntry, certified_key_from_pem};
-use wafio_proxy::{AppSpec, Proxy, ProxyOptions, TlsSite};
+use wafio_proxy::{AppSpec, BodySpool, Proxy, ProxyOptions, TlsSite};
 
 use common::*;
 
@@ -387,6 +387,101 @@ async fn an_https_request_reaches_the_upstream_on_a_connection_that_stays_open()
     );
     assert_eq!(up.count(), 3);
     assert_eq!(h.proxy.addresses(), vec![format!("127.0.0.1:{port}")]);
+    // A target that starts with `/` is a path: the app is still the one `Host` names.
+    let r = client
+        .send(&get_host("shop.test", "//other.test/p?://"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let seen = up.last();
+    assert_eq!(seen.line, "GET /other.test/p?:// HTTP/1.1");
+    assert_eq!(seen.header("x-forwarded-host"), Some("shop.test"));
+}
+
+/// More long answers than have room in memory, to clients that read nothing for two seconds: what
+/// was sent from memory goes on from a file, and what found no room too, with no byte lost between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_tls_client_gets_every_byte_of_a_long_answer() {
+    let body: Vec<u8> = (0..6 << 20).map(|i| (i % 251) as u8).collect();
+    let up = long_answers(body.clone()).await;
+    let pki = Pki::new();
+    let files = pki.leaf("shop", &["shop.test"]);
+    let port = free_port();
+    let h = harness_with(|o| o.body_spool = Some(BodySpool::new(pki.0.clone())));
+    let site = with_tls(app("shop", 0, &up), port, &["shop.test"], &files);
+    h.proxy.apply(vec![site]).unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..13 {
+        let mut c = Https::connect(port, &pki, "shop.test").await.unwrap();
+        let asked = get_host("shop.test", "/file");
+        c.0.get_mut().write_all(&asked).await.unwrap();
+        c.0.get_mut().flush().await.unwrap();
+        clients.push(c);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for mut c in clients {
+        let r = read_reply(&mut c.0).await.unwrap();
+        assert!((r.status, &r.body) == (200, &body), "{}", r.body.len());
+        // The connection is still good.
+        let r = c.send(&get_host("shop.test", "/again")).await.unwrap();
+        assert!((r.status, &r.body) == (200, &body), "{}", r.body.len());
+    }
+}
+
+/// An application that answers every request with `body`.
+async fn long_answers(body: Vec<u8>) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    let body = Arc::new(body);
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut r = BufReader::new(s);
+                while let Ok(Some(_)) = read_head(&mut r).await {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let sent = [head.as_bytes(), &body].concat();
+                    if r.get_mut().write_all(&sent).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    at
+}
+
+#[tokio::test]
+async fn a_request_that_waits_for_memory_leaves_the_queue_with_its_tls_client() {
+    use wafio_bodyinspect::{DEFAULT_INFLIGHT_DECODE_BYTES, room_for, waiting_for_room};
+    let up = http_upstream().await;
+    let pki = Pki::new();
+    let files = pki.leaf("shop", &["shop.test"]);
+    let port = free_port();
+    let h = Harness::new();
+    h.proxy
+        .apply(vec![tls_app("shop", &up, port, &["shop.test"], &files)])
+        .unwrap();
+    let gzip = [(b"Content-Encoding".to_vec(), vec![b"gzip".to_vec()])].into();
+    let all = vec![0; DEFAULT_INFLIGHT_DECODE_BYTES as usize];
+    let held = room_for(&gzip, &all, 0).await;
+    let waiting = async |n| (waiting_for_room() == n).then_some(());
+    let raw = b"POST / HTTP/1.1\r\nHost: shop.test\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx";
+    for says_goodbye in [true, false] {
+        let mut c = Https::connect(port, &pki, "shop.test").await.unwrap();
+        c.0.get_mut().write_all(raw).await.unwrap();
+        c.0.get_mut().flush().await.unwrap();
+        until("a request in the queue", || waiting(1)).await;
+        if says_goodbye {
+            c.0.get_mut().shutdown().await.unwrap();
+            assert!(c.closed_within(Duration::from_secs(5)).await.is_some());
+        } else {
+            drop(c);
+        }
+        until("an empty queue", || waiting(0)).await;
+    }
+    drop(held);
+    assert_eq!((h.events().len(), up.count()), (0, 0));
 }
 
 #[tokio::test]
@@ -520,6 +615,12 @@ async fn the_plain_listener_redirects_every_method_to_https_and_keeps_host_path_
         Some(format!("https://shop.test:{port}/pay").as_str())
     );
     assert_eq!(one(to, &get_host("other.test", "/")).await.status, 404);
+    // A target that starts with `/` is a path, not the name of a host.
+    let r = one(to, &get_host("shop.test", "//other.test/p?://")).await;
+    assert_eq!(
+        r.header("location"),
+        Some(format!("https://shop.test:{port}//other.test/p?://").as_str())
+    );
     assert_eq!(up.count(), 0, "nothing is proxied by the redirect listener");
 }
 
@@ -729,6 +830,28 @@ async fn a_reload_keeps_the_https_listener_and_changes_what_it_serves() {
     assert!(Https::connect(port, &pki, "a.test").await.is_err());
 }
 
+/// A good bot entry proven by a secret header, which counts only over HTTPS.
+const PROBE: &str = r#"{"bot_protection":{"good_bots":[{"id":"p","name":"Probe","header":{"name":"X-Probe-Token","sha256":"b6ed1c46b1404bc04ff1427af659c69c8c7c6b1f0f77dc0bee2a1c890f42e195"},"skip":["score"]}]}}"#;
+
+#[tokio::test]
+async fn a_good_bot_secret_counts_on_a_visit_the_agent_ends_over_https() {
+    let up = http_upstream().await;
+    let pki = Pki::new();
+    let files = pki.leaf("shop", &["shop.test"]);
+    let port = free_port();
+    let h = Harness::new();
+    let mut a = tls_app("shop", &up, port, &["shop.test"], &files);
+    a.analysis = analysis_setup(PROBE);
+    h.proxy.apply(vec![a]).unwrap();
+
+    let mut c = Https::connect(port, &pki, "shop.test").await.unwrap();
+    let request =
+        b"GET / HTTP/1.1\r\nHost: shop.test\r\nX-Probe-Token: test-secret-0123456789\r\n\r\n";
+    assert_eq!(c.send(request).await.unwrap().status, 200);
+    settle().await;
+    assert_eq!(s(&h.last_event().good_bot), "Probe");
+}
+
 /// Rules that block the clients whose JA4 is listed.
 fn block_ja4(ja4: &str) -> String {
     format!(
@@ -848,8 +971,8 @@ async fn a_client_hello_sent_in_two_tcp_writes_still_handshakes_and_gets_its_ja4
     }
 }
 
-/// A client that sent `sent` to an HTTPS port and nothing more holds the port's only connection
-/// slot until the handshake deadline, when the agent closes it without an answer.
+/// A client that sent `sent` to an HTTPS port and nothing more holds the agent's only connection
+/// place until the handshake deadline, when the agent closes it without an answer.
 async fn stalled_handshake_is_closed_at_the_deadline(sent: &[u8]) {
     let up = http_upstream().await;
     let pki = Pki::new();
@@ -867,10 +990,6 @@ async fn stalled_handshake_is_closed_at_the_deadline(sent: &[u8]) {
     let mut stalled = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stalled.write_all(sent).await.unwrap();
     let start = Instant::now();
-    assert!(
-        Https::connect(port, &pki, "shop.test").await.is_err(),
-        "the stalled client holds the only slot"
-    );
     let mut answer = Vec::new();
     let read = stalled.read_to_end(&mut answer);
     let closed = tokio::time::timeout(Duration::from_secs(5), read).await;
@@ -885,7 +1004,8 @@ async fn stalled_handshake_is_closed_at_the_deadline(sent: &[u8]) {
     );
     assert!(answer.is_empty(), "no answer");
 
-    let mut c = until("the slot of the stalled client", || async {
+    settle().await;
+    let mut c = until("the place of the stalled client", || async {
         Https::connect(port, &pki, "shop.test").await.ok()
     })
     .await;
@@ -909,9 +1029,9 @@ async fn a_client_that_announces_the_largest_record_and_sends_none_of_it_is_clos
 }
 
 #[tokio::test]
-async fn past_the_connection_limit_a_tls_client_is_closed_unanswered_and_a_freed_slot_is_usable_again()
+async fn past_the_connection_limit_a_tls_client_is_closed_unanswered_only_while_every_connection_is_served()
  {
-    let up = http_upstream().await;
+    let up = http_upstream_delayed("", b"ok", Duration::from_secs(2)).await;
     let pki = Pki::new();
     let files = pki.leaf("shop", &["shop.test"]);
     let port = free_port();
@@ -922,8 +1042,14 @@ async fn past_the_connection_limit_a_tls_client_is_closed_unanswered_and_a_freed
     let ask = get_host("shop.test", "/");
     let mut a = Https::connect(port, &pki, "shop.test").await.unwrap();
     let mut b = Https::connect(port, &pki, "shop.test").await.unwrap();
-    assert_eq!(a.send(&ask).await.unwrap().status, 200);
-    assert_eq!(b.send(&ask).await.unwrap().status, 200);
+    for c in [&mut a, &mut b] {
+        c.0.get_mut().write_all(&ask).await.unwrap();
+        c.0.get_mut().flush().await.unwrap();
+    }
+    until("both requests at the application", || async {
+        (up.count() == 2).then_some(())
+    })
+    .await;
 
     // Neither a handshake nor an HTTP answer: the connection is closed as it is accepted.
     let mut third = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -935,20 +1061,57 @@ async fn past_the_connection_limit_a_tls_client_is_closed_unanswered_and_a_freed
         "closed by the agent: {closed:?}"
     );
     assert!(answer.is_empty(), "no answer");
-    assert!(Https::connect(port, &pki, "shop.test").await.is_err());
-    assert_eq!(a.send(&ask).await.unwrap().status, 200);
-    assert_eq!(b.send(&ask).await.unwrap().status, 200);
+    assert_eq!(read_reply(&mut a.0).await.unwrap().status, 200);
+    assert_eq!(read_reply(&mut b.0).await.unwrap().status, 200);
 
-    drop(a);
-    let mut c = until("the slot of the closed connection", || async {
-        Https::connect(port, &pki, "shop.test").await.ok()
-    })
-    .await;
+    // Both wait for their next request now: one of them ends for a new client.
+    settle().await;
+    let mut c = Https::connect(port, &pki, "shop.test").await.unwrap();
     assert_eq!(c.send(&ask).await.unwrap().status, 200);
-    assert_eq!(b.send(&ask).await.unwrap().status, 200);
+}
+
+/// A peer that one app of a listener trusts as its proxy is one address like any other at the
+/// apps that do not.
+#[tokio::test]
+async fn a_proxy_of_one_app_of_a_shared_listener_is_ranked_like_anyone_at_the_other() {
+    let up = http_upstream().await;
+    let pki = Pki::new();
+    let port = free_port();
+    let h = harness_with(|opts| opts.connection_limit = 5);
+    let files = pki.leaf("shop", &["shop.test"]);
+    let mut shop = tls_app("shop", &up, port, &["shop.test"], &files);
+    shop.proxy_config = br#"{"trust_forwarded":true,"trusted_proxies":["127.0.0.1"]}"#.to_vec();
+    let files = pki.leaf("blog", &["blog.test"]);
+    let blog = tls_app("blog", &up, port, &["blog.test"], &files);
+    h.proxy.apply(vec![shop, blog]).unwrap();
+
+    // Idle, of another address, and there before all of the peer's.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let mut other = socket
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for host in ["shop.test", "shop.test", "blog.test", "blog.test"] {
+        let mut c = Https::connect(port, &pki, host).await.unwrap();
+        assert_eq!(c.send(&get_host(host, "/")).await.unwrap().status, 200);
+        held.push(c);
+    }
+    settle().await;
+
+    let _new = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let ended = held[2].closed_within(Duration::from_secs(2)).await;
+    assert!(ended.is_some(), "the longest idle one at the other app");
+    for i in [0, 1, 3] {
+        let ended = held[i].closed_within(Duration::from_millis(200)).await;
+        assert!(ended.is_none(), "connection {i}");
+    }
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(200), other.read(&mut byte));
     assert!(
-        Https::connect(port, &pki, "shop.test").await.is_err(),
-        "the limit still holds with the freed slot taken"
+        read.await.is_err(),
+        "the other address keeps its connection"
     );
 }
 
@@ -1505,6 +1668,9 @@ async fn every_alpn_case_gets_the_certificate_and_the_ending_it_is_meant_for() {
         }
     }
 
+    // There is no HTTP/2: a client that offers nothing else gets no handshake.
+    assert!(connect("shop.test", &[b"h2"]).await.is_err());
+
     // acme-tls/1 with no validation pending gets no handshake, also next to http/1.1.
     for offered in [vec![ACME], vec![ACME, HTTP], vec![HTTP, ACME]] {
         assert!(connect("shop.test", &offered).await.is_err(), "{offered:?}");
@@ -1975,4 +2141,49 @@ async fn a_new_main_host_replaces_the_old_one_on_the_next_apply_without_a_restar
         c.send(&get_host("shop.test", "/")).await.unwrap().status,
         200
     );
+}
+
+/// A connection from `source` that sends nothing.
+async fn silent_from(source: &str, port: u16) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+    let to = SocketAddr::from(([127, 0, 0, 1], port));
+    socket.connect(to).await.unwrap()
+}
+
+/// A second for the handshake, while connections that never ask keep arriving: the newcomer is not
+/// the one that goes.
+#[tokio::test]
+async fn a_slow_tls_newcomer_outlives_a_flood_of_connections_that_never_ask() {
+    let up = http_upstream().await;
+    let pki = Pki::new();
+    let files = pki.leaf("shop", &["shop.test"]);
+    let port = free_port();
+    let h = harness_with(|opts| opts.connection_limit = 100);
+    h.proxy
+        .apply(vec![tls_app("shop", &up, port, &["shop.test"], &files)])
+        .unwrap();
+    let ask = get_host("shop.test", "/");
+    let mut held = Vec::new();
+    for _ in 0..60 {
+        let mut c = Https::connect(port, &pki, "shop.test").await.unwrap();
+        assert_eq!(c.send(&ask).await.unwrap().status, 200);
+        held.push(c);
+    }
+    let mut never = Vec::new();
+    for i in 1..=30 {
+        never.push(silent_from(&format!("127.3.0.{i}"), port).await);
+    }
+    let slow = Some((usize::MAX, Duration::from_secs(1)));
+    let newcomer = Https::connect_as(port, pki.client_config(), "shop.test", slow);
+    let flood = async {
+        settle().await;
+        for i in 1..=50 {
+            never.push(silent_from(&format!("127.4.0.{i}"), port).await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (newcomer, ()) = tokio::join!(newcomer, flood);
+    let mut newcomer = newcomer.expect("the handshake");
+    assert_eq!(newcomer.send(&ask).await.unwrap().status, 200);
 }

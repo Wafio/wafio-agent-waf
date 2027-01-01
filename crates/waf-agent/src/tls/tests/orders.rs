@@ -235,6 +235,21 @@ fn a_change_of_source_does_not_lift_the_wait_of_the_authority() {
 }
 
 #[test]
+fn taking_the_tls_object_off_and_putting_it_back_does_not_lift_the_wait_of_the_authority() {
+    let s = Scratch::new();
+    let mut k = keys(&s);
+    apply(&mut k, &[(APP, acme("r1"))]);
+    let job = order(&mut k, T0);
+    fails(&mut k, &job, T0, rate_limited(Some("7200")));
+
+    apply(&mut k, &[]);
+    assert_eq!(record_on_disk(&s).ca_wait_unix, T0 + 7200);
+    apply(&mut k, &[(APP, acme("r2"))]);
+    assert_eq!(waits_until(&mut k, T0 + 601), Some(T0 + 7200));
+    assert_eq!(order(&mut k, T0 + 7200).request_id, "r2");
+}
+
+#[test]
 fn a_rate_limit_waits_an_hour_at_least_and_a_week_at_most() {
     for (retry_after, wait) in [
         (None, 3600),

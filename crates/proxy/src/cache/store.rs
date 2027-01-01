@@ -24,14 +24,15 @@ use tokio::sync::Semaphore;
 use super::control::vary_names;
 use super::fills::Fills;
 use super::format::{self, Loaded, ReadError, TMP_DIR, Times};
-use super::host::{CacheRefusal, CacheRefusalCode, HostFacts, check_dir};
-use super::index::{Found, Index, MAX_ENTRIES};
-use super::key::{FileId, PrimaryId, from_hex, primary_id};
+use super::host::{CacheRefusal, CacheRefusalCode, HostFacts, check_dir, host_memory, index_total};
+use super::index::{Found, INDEX_BYTES_MAX, Index, MAX_ENTRIES, Pool};
+use super::key::{FileId, PRIMARY_KEY_MAX, PrimaryId, from_hex, primary_id};
 use super::purge::{Matcher, PurgeScope};
 use super::stats::{CacheCounters, CacheTotals, Count, Counters};
 
-/// What may be read from disk or written to it at once, in bytes of files.
-pub(crate) const IN_FLIGHT_MAX: usize = 256 << 20;
+/// What may be read from disk or written to it at once, in bytes of files. A copy that was read
+/// counts until its client has it.
+pub(crate) const IN_FLIGHT_MAX: usize = 128 << 20;
 const LOCK_FILE: &str = "cache.lock";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,6 +67,12 @@ pub(crate) struct HostState {
     /// Answers that are being written behind the visitor's back.
     stores: AtomicUsize,
     pub budget: Arc<Semaphore>,
+    /// The bytes one app's index may hold.
+    index_bytes: u64,
+    /// The memory of the host, 0 when it is not known.
+    memory: u64,
+    /// What the indexes of all apps take their bytes from.
+    pool: Arc<Pool>,
 }
 
 /// An answer that is being stored: the host counts it until this is dropped.
@@ -181,6 +188,8 @@ pub(crate) struct AppCache {
     purges: AtomicU64,
     fills: Arc<Fills>,
     counts: Counters,
+    /// Held once more by each refresh that runs.
+    refreshing: Arc<()>,
 }
 
 impl AppCache {
@@ -188,14 +197,22 @@ impl AppCache {
         AppCache {
             id: id.to_owned(),
             dir: root.join(id),
+            index: Mutex::new(Index::sharing(host.index_bytes, host.pool.clone())),
             host,
-            index: Mutex::new(Index::default()),
             dropped: Mutex::new(Dropped::default()),
             stale_s: AtomicU32::new(0),
             purges: AtomicU64::new(0),
             fills: Arc::default(),
             counts: Counters::default(),
+            refreshing: Arc::default(),
         }
+    }
+
+    /// A place among the refreshes of the app, given back when it is dropped; `None` while `limit`
+    /// run.
+    pub fn refresh_slot(&self, limit: usize) -> Option<Arc<()>> {
+        let slot = self.refreshing.clone();
+        (Arc::strong_count(&slot) - 1 <= limit).then_some(slot)
     }
 
     pub fn index(&self) -> MutexGuard<'_, Index> {
@@ -430,7 +447,8 @@ fn is_shard(name: &str) -> bool {
     name.len() == 2 && name.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn scan(root: &Path) -> Scan {
+/// Reads what is on disk. No app's entries hold more than `index_bytes` of keys.
+fn scan(root: &Path, index_bytes: u64) -> Scan {
     let mut out = Scan::default();
     let Ok(apps) = std::fs::read_dir(root) else {
         return out;
@@ -449,14 +467,15 @@ fn scan(root: &Path) -> Scan {
             out.junk.push(path);
             continue;
         }
-        let entries = scan_app(&path, &mut out.junk);
+        let entries = scan_app(&path, index_bytes, &mut out.junk);
         out.apps.insert(name, entries);
     }
     out
 }
 
-fn scan_app(dir: &Path, junk: &mut Vec<PathBuf>) -> Vec<Scanned> {
+fn scan_app(dir: &Path, index_bytes: u64, junk: &mut Vec<PathBuf>) -> Vec<Scanned> {
     let mut found = Vec::new();
+    let mut room = index_bytes;
     let Ok(children) = std::fs::read_dir(dir) else {
         return found;
     };
@@ -470,14 +489,20 @@ fn scan_app(dir: &Path, junk: &mut Vec<PathBuf>) -> Vec<Scanned> {
                     junk.extend(files.flatten().map(|f| f.path()));
                 }
             }
-            Some(n) if is_shard(&n) && is_dir => scan_shard(&n, &path, &mut found, junk),
+            Some(n) if is_shard(&n) && is_dir => scan_shard(&n, &path, &mut room, &mut found, junk),
             _ => junk.push(path),
         }
     }
     found
 }
 
-fn scan_shard(shard: &str, dir: &Path, found: &mut Vec<Scanned>, junk: &mut Vec<PathBuf>) {
+fn scan_shard(
+    shard: &str,
+    dir: &Path,
+    room: &mut u64,
+    found: &mut Vec<Scanned>,
+    junk: &mut Vec<PathBuf>,
+) {
     let Ok(files) = std::fs::read_dir(dir) else {
         return;
     };
@@ -511,16 +536,20 @@ fn scan_shard(shard: &str, dir: &Path, found: &mut Vec<Scanned>, junk: &mut Vec<
         );
         let (true, Ok(names)) = (
             super::key::file_id(&summary.key, b"") == id
-                && summary.primary_len <= summary.key.len(),
+                && summary.primary_len <= summary.key.len()
+                && summary.primary_len <= PRIMARY_KEY_MAX,
             names,
         ) else {
             junk.push(path);
             continue;
         };
-        if found.len() >= MAX_ENTRIES {
+        // The index trims to its exact limit; this bounds what is held until it does.
+        let left = room.checked_sub(summary.primary_len as u64);
+        let (true, Some(left)) = (found.len() < MAX_ENTRIES, left) else {
             junk.push(path);
             continue;
-        }
+        };
+        *room = left;
         found.push(Scanned {
             id,
             primary: primary_id(&summary.key[..summary.primary_len]),
@@ -548,10 +577,27 @@ pub struct CacheHost {
 }
 
 impl CacheHost {
+    /// Whether the budget of bytes in flight is nearly taken.
+    pub(crate) fn is_scarce(&self) -> bool {
+        self.state.budget.available_permits() < IN_FLIGHT_MAX / 8
+    }
+
     /// Opens the directory the unit made: checks it (`CacheRefusalCode::DirUnusable` says why not),
     /// tries to take the lock and starts building the index from what is on disk. The index is
     /// built on the runtime's blocking pool when there is a runtime, else here.
     pub fn open(dir: &Path, uid: u32) -> Result<Arc<CacheHost>, CacheRefusal> {
+        let memory = host_memory().unwrap_or(0);
+        CacheHost::open_bounded(dir, uid, INDEX_BYTES_MAX, memory)
+    }
+
+    /// [`CacheHost::open`] with the limit of an index and the memory of the host, which a test
+    /// chooses.
+    pub(super) fn open_bounded(
+        dir: &Path,
+        uid: u32,
+        index_bytes: u64,
+        memory: u64,
+    ) -> Result<Arc<CacheHost>, CacheRefusal> {
         check_dir(dir, uid).map_err(|why| CacheRefusal::new(CacheRefusalCode::DirUnusable, why))?;
         let host = Arc::new(CacheHost {
             dir: dir.to_owned(),
@@ -564,6 +610,9 @@ impl CacheHost {
                 pretend_free: Mutex::new(None),
                 stores: AtomicUsize::new(0),
                 budget: Arc::new(Semaphore::new(IN_FLIGHT_MAX)),
+                index_bytes,
+                memory,
+                pool: Arc::default(),
             }),
             lock: Mutex::new(None),
             apps: Mutex::new(HashMap::new()),
@@ -684,10 +733,16 @@ impl CacheHost {
 
     /// Builds every app's index from the disk and replaces what the stores hold, then cleans.
     fn rescan(&self) {
-        let scanned = scan(&self.dir);
+        let scanned = scan(&self.dir, self.state.index_bytes);
         let mut doomed: Vec<(Arc<AppCache>, Vec<FileId>)> = Vec::new();
         let names: HashSet<String> = scanned.apps.keys().cloned().collect();
+        let live = lock(&self.live).clone();
         for (name, entries) in scanned.apps {
+            // An app known to have the cache off is not read in: its folder goes, and its entries
+            // would take from what the other indexes may hold.
+            if live.as_ref().is_some_and(|live| !live.contains(&name)) {
+                continue;
+            }
             let Some(app) = self.app(&name) else { continue };
             let mut gone = Vec::new();
             {
@@ -736,6 +791,20 @@ impl CacheHost {
     /// process is the writer, then cleans in the background.
     pub fn commit(self: &Arc<Self>, apps: &[CacheLimits]) {
         let live: HashSet<String> = apps.iter().map(|a| a.app_id.clone()).collect();
+        // Each app's index has the same part of what the indexes may take together, and takes what
+        // the others leave.
+        let hot = apps.iter().map(|a| a.memory_bytes).sum();
+        let total = index_total(self.state.memory, hot);
+        self.state.pool.limit.store(total, Ordering::Relaxed);
+        let part = total / live.len().max(1) as u64;
+        // First, so that what they held is not counted against the others.
+        lock(&self.apps).retain(|id, app| {
+            let keep = live.contains(id);
+            if !keep {
+                app.index().clear();
+            }
+            keep
+        });
         for limits in apps {
             let Some(app) = self.app(&limits.app_id) else {
                 continue;
@@ -744,13 +813,13 @@ impl CacheHost {
                 .store(limits.stale_if_error_s, Ordering::Relaxed);
             let gone = {
                 let mut index = app.index();
+                index.set_part(part);
                 let gone = index.set_limits(limits.disk_bytes, limits.memory_bytes);
                 app.account_evictions(&mut index);
                 gone
             };
             app.delete_files(&gone);
         }
-        lock(&self.apps).retain(|id, _| live.contains(id));
         *lock(&self.live) = Some(live);
         let worker = self.clone();
         match tokio::runtime::Handle::try_current() {
@@ -1108,6 +1177,64 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_share_what_the_indexes_may_take() {
+        const MIB: u64 = 1 << 20;
+        let dir = Dir::new();
+        let host = CacheHost::open_bounded(&dir.0, uid(), 192 * MIB, 1024 * MIB).unwrap();
+        let app = |name| CacheLimits {
+            memory_bytes: 32 * MIB,
+            ..limits(name, 32 * MIB)
+        };
+        let room = |name: &str| host.app(name).unwrap().index().room();
+        let mut apps = vec![app("one")];
+        host.commit(&apps);
+        assert_eq!(room("one"), 192 * MIB);
+        apps.extend([app("two"), app("three"), app("four")]);
+        host.commit(&apps);
+        // 128 MiB for four: 32 MiB each, and more for one while the others are empty.
+        for name in ["one", "two", "three", "four"] {
+            assert_eq!(host.app(name).unwrap().index().part(), 32 * MIB);
+            assert_eq!(room(name), 128 * MIB);
+        }
+        // What one app holds is room the others do not have.
+        let one = host.app("one").unwrap();
+        one.index()
+            .insert([1; 32], [1; 32], b"", Vec::new(), 1, FRESH);
+        assert!(room("two") < 128 * MIB);
+        // Turned off, it gives that back, while a request still holds it.
+        apps.remove(0);
+        host.commit(&apps);
+        assert_eq!(room("two"), 160 * MIB);
+    }
+
+    #[test]
+    fn a_take_over_reads_in_only_the_apps_with_the_cache_on() {
+        let dir = Dir::new();
+        let apps = [limits("shop", 1 << 20), limits("gone", 1 << 20)];
+        let first = writable(&dir, &apps);
+        let gone = first.app("gone").unwrap();
+        gone.store(answer("g", b"body", FRESH)).unwrap();
+        let second = CacheHost::open(&dir.0, uid()).unwrap();
+        second.commit(&apps[..1]);
+        first.release();
+        assert!(second.take_over());
+        assert_eq!(second.app("gone").unwrap().index().len(), 0);
+    }
+
+    #[test]
+    fn a_scan_holds_no_more_key_bytes_than_an_index_may() {
+        let dir = Dir::new();
+        let host = writable(&dir, &[limits("shop", 1 << 20)]);
+        let app = host.app("shop").unwrap();
+        for n in 0..10 {
+            app.store(answer(&format!("{n:0100}"), b"x", FRESH))
+                .unwrap();
+        }
+        let scanned = scan(&dir.0, 450);
+        assert_eq!((scanned.apps["shop"].len(), scanned.junk.len()), (4, 6));
+    }
+
+    #[test]
     fn a_stored_answer_is_read_back_and_survives_a_restart() {
         let dir = Dir::new();
         let host = writable(&dir, &[limits("shop", 1 << 20)]);
@@ -1119,7 +1246,7 @@ mod tests {
             .unwrap();
         assert!(fresh);
         let loaded = app.read(&found, Vec::new()).unwrap();
-        assert_eq!(loaded.body, b"hello");
+        assert_eq!(loaded.body, b"hello"[..]);
         assert_eq!(host.usage("shop").unwrap().0, 1);
         host.release();
         drop(app);
@@ -1133,7 +1260,7 @@ mod tests {
             .index()
             .find(&primary_id(b"one"), b"one", |_| Vec::new(), 10)
             .unwrap();
-        assert_eq!(app.read(&found, Vec::new()).unwrap().body, b"hello");
+        assert_eq!(app.read(&found, Vec::new()).unwrap().body, b"hello"[..]);
     }
 
     #[test]
@@ -1682,7 +1809,7 @@ mod tests {
             .expect("the new entry stays");
         assert_eq!(
             app.read(&now, Vec::new()).unwrap().body,
-            b"a much longer answer than before"
+            b"a much longer answer than before"[..]
         );
         // Replaced again: the reader that holds the second entry is told the same.
         let third = Times {

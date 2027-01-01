@@ -47,6 +47,20 @@ pub fn effective_client_ip<N: AsRef<[u8]>, V: AsRef<[u8]>>(
     pxy.client_ip(peer, &xff, x_real_ip).to_string()
 }
 
+/// True when X-Real-IP names another client than `remote`, the one taken from X-Forwarded-For, as when the
+/// proxy in front sets only X-Real-IP and passes on the X-Forwarded-For the client wrote.
+pub fn real_ip_disagrees<N: AsRef<[u8]>, V: AsRef<[u8]>>(
+    peer: &IpAddress,
+    headers: &[(N, V)],
+    pxy: &ProxyConfig,
+    remote: &str,
+) -> bool {
+    let x_real_ip = values(headers, HEADER_X_REAL_IP).last().unwrap_or(b"");
+    // The peer again when X-Real-IP is absent, not an address, a proxy, or not from a trusted peer.
+    let named = pxy.client_ip::<&[u8]>(peer, &[], x_real_ip);
+    named != *peer && named.to_string() != remote
+}
+
 /// From a trusted proxy: the incoming chain (every header line, in order, trimmed, empty lines
 /// dropped) plus the TCP peer. Otherwise the peer alone, so a client's own hops never reach the upstream.
 pub fn outgoing_forwarded_for<N: AsRef<[u8]>, V: AsRef<[u8]>>(
@@ -158,6 +172,27 @@ mod tests {
 
     fn peer(s: &str) -> IpAddress {
         tcp_peer_address(Some(s.parse().unwrap()))
+    }
+
+    #[test]
+    fn real_ip_that_names_another_client() {
+        let pxy = parse_proxy_config(LISTED.as_bytes()).unwrap();
+        let disagree = |from: &str, headers: &[(&str, &str)]| {
+            let p = peer(from);
+            real_ip_disagrees(&p, headers, &pxy, &effective_client_ip(&p, headers, &pxy))
+        };
+        let xff = ("X-Forwarded-For", "6.6.6.6");
+        let real = ("X-Real-IP", "1.2.3.4");
+        assert!(disagree("10.0.0.2", &[xff, real]));
+        assert!(!disagree("10.0.0.2", &[real]));
+        assert!(!disagree("10.0.0.2", &[xff]));
+        assert!(!disagree(
+            "10.0.0.2",
+            &[("X-Forwarded-For", "1.2.3.4"), real]
+        ));
+        // The next proxy in the chain, not a client.
+        assert!(!disagree("10.0.0.2", &[xff, ("X-Real-IP", "10.0.0.1")]));
+        assert!(!disagree("203.0.113.7", &[xff, real]));
     }
 
     #[test]

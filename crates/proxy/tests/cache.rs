@@ -321,12 +321,6 @@ async fn each_case_that_is_never_stored_stays_unstored() {
             with("/x", &["Authorization: Bearer t"]),
         ),
         (
-            "userinfo",
-            "200 OK",
-            ok,
-            b"GET http://u:p@app.test/x HTTP/1.1\r\nHost: app.test\r\n\r\n".to_vec(),
-        ),
-        (
             "a session cookie",
             "200 OK",
             ok,
@@ -479,12 +473,10 @@ async fn a_signed_in_visitor_is_never_answered_from_a_copy_even_when_one_is_ther
     );
     assert_eq!(x_cache(&fetch(s.addr, &get("/page")).await), "HIT");
     // Each way of being signed in goes to the application, which is asked, and it is told so.
-    let userinfo = b"GET http://u:p@app.test/page HTTP/1.1\r\nHost: app.test\r\n\r\n".to_vec();
     let signed_in = [
         with("/page", &["Cookie: PHPSESSID=abc"]),
         with("/page", &["Cookie: theme=dark; wordpress_logged_in_x=1"]),
         with("/page", &["Authorization: Bearer t"]),
-        userinfo,
     ];
     for (i, raw) in signed_in.iter().enumerate() {
         let r = fetch(s.addr, raw).await;
@@ -511,10 +503,10 @@ async fn a_signed_in_visitor_is_never_answered_from_a_copy_even_when_one_is_ther
             c.hits_memory + c.hits_disk,
             c.skipped_private
         ),
-        (4, 1, 2, 0),
+        (3, 1, 2, 0),
         "{c:?}"
     );
-    assert_eq!(c.requests, 7);
+    assert_eq!(c.requests, 6);
 }
 
 #[tokio::test]
@@ -728,12 +720,13 @@ async fn an_upgrade_get_gets_no_stored_page_and_stores_none() {
 
 // The headers a front-end writes.
 
-const UNKEYED: [&str; 14] = [
+const UNKEYED: [&str; 15] = [
     "X-Forwarded-Port",
     "X-Forwarded-Scheme",
     "X-Forwarded-Server",
     "X-Forwarded-Prefix",
     "X_Forwarded_Port",
+    "X.Forwarded.Port",
     "X-Original-URL",
     "X-Original-Host",
     "X-Original-Uri",
@@ -950,6 +943,7 @@ async fn the_response_header_rules_reach_the_pages_of_php_sent_directly_made_and
     );
     a.cache = Some(spec());
     let (_h, addr) = serve_with(&host, a);
+    assert!(host.wait_writable(Duration::from_secs(10)));
     let made = fetch(addr, &get("/index.php")).await;
     assert_eq!(x_cache(&made), "MISS");
     has_the_header_rules(&made, "the answer that made the copy");

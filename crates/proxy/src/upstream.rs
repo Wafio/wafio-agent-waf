@@ -7,18 +7,17 @@
 //! upstream closing) or one longer than [`whole_limit`]: that one is a [`Streamed`] answer,
 //! relayed piece by piece as it arrives.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use base64::Engine;
 use bytes::Bytes;
 use pingora::http::{Method, RequestHeader, Version};
 use pingora::protocols::http::client::HttpSession;
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType};
-use tokio::sync::OwnedSemaphorePermit;
 use wafio_agent_io::client_ip::{is_client_address_header, outgoing_forwarded_for};
+use wafio_agent_io::fair_slots::{FairSlots, Slot};
 use wafio_agent_io::fastcgi_client::BodyPieces;
 use wafio_bytetext::strings::trim_whitespace;
 use wafio_domain::ip_address::IpAddress;
@@ -36,35 +35,28 @@ pub(crate) struct UpstreamHeaders {
     /// What the wire `Host` line says (it overwrites the header's host, an empty one included:
     /// no `Host` line then).
     pub host: Vec<u8>,
-    /// The header's own host, which only decides whether the client refuses a request with no
-    /// host at all.
-    pub host_header_value: Vec<u8>,
     pub content_type: Vec<u8>,
     /// The `Content-Length` text as copied from the request (what a bodyless GET/HEAD writes).
     pub content_length: Option<Vec<u8>>,
-    /// The `Trailer` names, written as one `Trailer` line after the header lines; the lines they
-    /// name are left out.
-    pub trailer: Vec<Vec<u8>>,
     pub cookies: Vec<(Vec<u8>, Vec<u8>)>,
     pub header_lines: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl UpstreamHeaders {
     /// A copy of the request's headers: the header lines (`Transfer-Encoding: chunked` of a
-    /// non-empty chunked body included until the length is set), the `Trailer` names and the
-    /// special headers; a `Connection: close` is dropped with the Connection header below.
+    /// non-empty chunked body included until the length is set) and the special headers; a
+    /// `Connection: close` is dropped with the Connection header below. The client's `Trailer` is
+    /// not copied: the body goes out with its length, so no trailer follows it.
     pub fn copy_of(req: &InboundRequest) -> UpstreamHeaders {
         UpstreamHeaders {
             user_agent: req.user_agent.clone(),
             host: req.host.clone(),
-            host_header_value: req.host_header_value.clone(),
             content_type: req.content_type.clone(),
             content_length: req
                 .headers
                 .get(&b"Content-Length"[..])
                 .and_then(|v| v.first())
                 .cloned(),
-            trailer: req.trailer.clone(),
             cookies: req.cookies.clone(),
             header_lines: req.lines.clone(),
         }
@@ -94,14 +86,20 @@ impl UpstreamHeaders {
         crate::request::remove_lines_named_in_turn(&mut self.header_lines, &names);
     }
 
+    /// Removes every line an application reads as `k`, in any spelling.
+    fn del_spellings(&mut self, k: &[u8]) {
+        let want = dashed(k);
+        self.clear_special(&title_case_header_key(&want));
+        self.header_lines
+            .retain(|(n, _)| !dashed(n).eq_ignore_ascii_case(&want));
+    }
+
     fn clear_special(&mut self, k: &[u8]) {
         match k {
-            b"Host" => self.host_header_value.clear(),
             b"Content-Type" => self.content_type.clear(),
             b"User-Agent" => self.user_agent.clear(),
             b"Cookie" => self.cookies.clear(),
             b"Content-Length" => self.content_length = None,
-            b"Trailer" => self.trailer.clear(),
             _ => {}
         }
     }
@@ -110,7 +108,8 @@ impl UpstreamHeaders {
     pub fn set(&mut self, k: &[u8], v: &[u8]) {
         let k = title_case_header_key(k);
         match k.as_slice() {
-            b"Host" => self.host_header_value = v.to_vec(),
+            // The `Host` line that goes out is `host`.
+            b"Host" => {}
             b"Content-Type" => self.content_type = v.to_vec(),
             b"User-Agent" => self.user_agent = v.to_vec(),
             // A valid length is kept as written, Transfer-Encoding is managed.
@@ -120,10 +119,6 @@ impl UpstreamHeaders {
                 }
             }
             b"Transfer-Encoding" => {}
-            b"Trailer" => {
-                // A value with a refused name keeps the names before it.
-                self.trailer = crate::head_parser::trailer_names_lenient(v);
-            }
             b"Cookie" => crate::request::parse_cookie_header(&mut self.cookies, v),
             _ => match self
                 .header_lines
@@ -166,17 +161,9 @@ impl UpstreamHeaders {
         if let Some(n) = content_length {
             r.append_header("Content-Length", n)?;
         }
-        // Exclude the lines `Trailer` names (they follow the body in a chunked request).
-        let trailer: HashSet<&[u8]> = self.trailer.iter().map(Vec::as_slice).collect();
         for (k, v) in &self.header_lines {
-            if trailer.contains(k.as_slice()) {
-                continue;
-            }
             // shortcut: a name or value http refuses is dropped.
             let _ = r.append_header(String::from_utf8_lossy(k).into_owned(), v.as_slice());
-        }
-        if !self.trailer.is_empty() {
-            r.append_header("Trailer", self.trailer.join(&b", "[..]))?;
         }
         if !self.cookies.is_empty() {
             let mut c = Vec::new();
@@ -195,6 +182,13 @@ impl UpstreamHeaders {
         Ok(r)
     }
 }
+
+/// A header name as an application may read it.
+pub(crate) fn dashed(name: &[u8]) -> Vec<u8> {
+    name.iter().copied().map(dash).collect()
+}
+
+pub(crate) use wafio_domain::text_helpers::dash;
 
 /// Builds the upstream request of the HTTP path. `target` is the request target it sends
 /// (`redirect::upstream_target`); `forward_ct` replaces the Content-Type when encrypt rules
@@ -232,14 +226,20 @@ pub(crate) fn upstream_request(
         _ => {}
     }
     // X-Real-IP is the resolved client; X-Forwarded-For the trusted chain plus the peer, or the
-    // peer. The client's lines of both and of `Proxy` (httpoxy) are deleted first, by name (a
-    // delete swaps in the last line); `request_headers` follow.
+    // peer. The agent writes the forwarding headers itself, so the client's lines of them and of
+    // `Proxy` (httpoxy) go first, in every spelling (a delete swaps in the last line);
+    // `request_headers` follow.
     let forwarded_for = outgoing_forwarded_for(peer, &req.lines, &route.proxy_config);
     let drop: Vec<Vec<u8>> = u
         .header_lines
         .iter()
         .map(|(n, _)| n)
-        .filter(|n| is_client_address_header(n) || n.eq_ignore_ascii_case(b"Proxy"))
+        .filter(|n| {
+            let n = dashed(n);
+            is_client_address_header(&n)
+                || crate::cache::forwarded_host_or_proto(&n)
+                || n.eq_ignore_ascii_case(b"Proxy")
+        })
         .cloned()
         .collect();
     u.del_each(&drop);
@@ -250,74 +250,40 @@ pub(crate) fn upstream_request(
         u.header_lines.push((name.to_vec(), value));
     }
     // With the cache on, the answer is kept per key: headers a front end writes beyond the three this agent
-    // writes are sent on only from a trusted proxy (and keyed then), and a client's copy of ours does not stay.
-    let cache_on = route.cache_active().is_some();
-    let untrusted = cache_on && !crate::cache::trusts(route, peer);
+    // writes are sent on only from a trusted proxy (and keyed then).
+    let untrusted = route.cache_active().is_some() && !crate::cache::trusts(route, peer);
     if untrusted {
         let names: Vec<Vec<u8>> = u
             .header_lines
             .iter()
             .map(|(n, _)| n)
-            .filter(|n| crate::cache::unkeyed_input(n))
-            .cloned()
-            .collect();
-        u.del_each(&names);
-    }
-    if cache_on {
-        // Every spelling: a backend that folds `_` into `-` reads `X_Forwarded_Host` as the header.
-        let names: Vec<Vec<u8>> = u
-            .header_lines
-            .iter()
-            .map(|(n, _)| n)
-            .filter(|n| crate::cache::forwarded_host_or_proto(n))
+            .filter(|n| crate::cache::unkeyed_input(&dashed(n)))
             .cloned()
             .collect();
         u.del_each(&names);
     }
     u.set(b"X-Forwarded-Host", &req.host);
     // A trusted proxy's scheme goes on in its own words; any other peer's is the scheme the key reads, so
-    // no third kind of answer exists. Every other spelling goes.
+    // no third kind of answer exists.
     let scheme = crate::cache::forwarded_scheme(req, crate::cache::trusts(route, peer))
         .unwrap_or(b"http")
         .to_vec();
-    let names: Vec<Vec<u8>> = u
-        .header_lines
-        .iter()
-        .map(|(n, _)| n)
-        .filter(|n| crate::cache::forwarded_proto(n))
-        .cloned()
-        .collect();
-    u.del_each(&names);
     u.set(b"X-Forwarded-Proto", &scheme);
+    // "remove" takes every line of a name; "set" does the same and writes its own, but a `Cookie`
+    // it sets is added to the visitor's cookies.
     for name in &route.proxy_config.request_headers.remove {
-        u.del(name.as_bytes());
+        u.del_spellings(name.as_bytes());
     }
     for (name, val) in route.proxy_config.request_headers.add.iter().flatten() {
+        if !name.eq_ignore_ascii_case("cookie") {
+            u.del_spellings(name.as_bytes());
+        }
         u.set(name.as_bytes(), val.as_bytes());
     }
-    // The userinfo of an absolute-form target becomes the Authorization header, after the header
-    // rules and over any Authorization the client sent.
-    if let Some((user, pass)) = &req.userinfo {
-        let mut cred = user.clone();
-        cred.push(b':');
-        cred.extend_from_slice(pass);
-        u.set(
-            b"Authorization",
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(cred)
-            )
-            .as_bytes(),
-        );
-    }
-    // The upstream client refuses a request without a Host: an HTTP/1.0 one that sent none (host
-    // mode `preserve`) gets 502 (`rl-http10-nohost`). With a `Host` header but no URI host
-    // (`GET ftp:////y`) it goes out with no `Host` line.
-    if u.host.is_empty() && u.host_header_value.is_empty() {
-        return Err(Error::explain(
-            ErrorType::InvalidHTTPHeader,
-            "missing required Host header in request",
-        ));
+    // An HTTP/1.0 client may send no `Host`: the backend's own address goes out, as from nginx's
+    // `proxy_pass`.
+    if u.host.is_empty() {
+        u.host = t.host.as_bytes().to_vec();
     }
     // The length comes from the body, except for a bodyless GET/HEAD, which keeps the client's `Content-Length`
     // text (`00` goes out as `00`; 0 for an emptied chunked body). Setting it swap-deletes `Transfer-Encoding`.
@@ -371,14 +337,14 @@ fn may_retry(e: &Error, method: &Method, sent: bool) -> bool {
             | ErrorType::TLSHandshakeFailure
             | ErrorType::ReadTimedout
             | ErrorType::WriteTimedout
-            | ErrorType::Custom(RESPONSE_TOO_LARGE)
+            | ErrorType::Custom(RESPONSE_TOO_LARGE | NO_ROOM)
     );
     !last && (!sent || method.is_idempotent())
 }
 
 /// The largest body with a length up front that is read whole: the most compression or the
 /// route's cache would use. A longer one is relayed as it arrives.
-fn whole_limit(route: &Route) -> usize {
+pub(crate) fn whole_limit(route: &Route) -> usize {
     let cached = route
         .cache_active()
         .map_or(0, |(s, _)| s.max_object_bytes());
@@ -387,8 +353,9 @@ fn whole_limit(route: &Route) -> usize {
 
 /// The most a body read whole may hold. Only a path whose rules rewrite the response body reads
 /// one that is longer than [`whole_limit`] or has no length up front.
-const WHOLE_BODY_MAX: usize = crate::cache::MAX_OBJECT_BYTES as usize;
-const RESPONSE_TOO_LARGE: &str = "upstream response body over the size limit";
+pub(crate) const WHOLE_BODY_MAX: usize = crate::cache::MAX_OBJECT_BYTES as usize;
+pub(crate) const RESPONSE_TOO_LARGE: &str = "upstream response body over the size limit";
+pub(crate) const NO_ROOM: &str = "no memory in time for a response body that has to be whole";
 
 /// Informational responses accepted in front of the final one.
 const INTERIM_RESPONSE_LIMIT: usize = 100;
@@ -415,25 +382,43 @@ fn status_message_of(raw: &[u8]) -> Option<Vec<u8>> {
 /// What one exchange hands back.
 enum Exchange {
     Whole(OutboundResponse),
-    /// The head only, with the upstream connection the body is still on.
-    Open(OutboundResponse, Box<HttpSession>),
+    /// The head only, with the upstream connection the body is still on, and whether the body is one
+    /// that is read whole when there is room.
+    Open(OutboundResponse, Box<HttpSession>, bool),
 }
 
 /// A response whose head is read and whose body is still on the upstream connection.
 pub(crate) struct Streamed {
     pub head: OutboundResponse,
+    /// The body is short enough to be read whole, had there been room for it.
+    pub no_room: bool,
+    /// The length of the body that is still to come, 0 for one with none up front.
+    pub length: u64,
     up: Box<HttpSession>,
     peer: HttpPeer,
     keep: Duration,
     /// The route's upstream connection slot, held until the body ends.
-    _slot: OwnedSemaphorePermit,
+    slot: Slot,
 }
 
 impl Streamed {
+    /// The connection slots of the backend, one of which this answer holds.
+    pub fn slots(&self) -> &Arc<FairSlots> {
+        self.slot.slots()
+    }
+
+    /// Whether every connection slot of the backend is taken.
+    pub fn no_other_slot(&self) -> bool {
+        self.slots().free_unkept() == 0
+    }
+
     /// The next piece of the body as the upstream sent it; `None` at its end. A quiet upstream
     /// is an error after the route's upstream timeout.
     pub async fn next(&mut self) -> pingora::Result<Option<Bytes>> {
-        self.up.read_response_body().await
+        let piece = self.up.read_response_body().await?;
+        let n = piece.as_ref().map_or(0, Bytes::len) as u64;
+        self.length = self.length.saturating_sub(n);
+        Ok(piece)
     }
 
     /// A connection whose body ended cleanly goes back to the pool; any other closes.
@@ -530,23 +515,40 @@ async fn exchange(
         // The answer of a 101 has no body; the connection is no longer HTTP.
         return Ok(Exchange::Whole(out));
     }
-    if stream
-        && head.method != Method::HEAD
-        && (out.body_unframed() || out.body_longer_than(whole_limit(route)))
-    {
+    let long = out.body_unframed() || out.body_longer_than(whole_limit(route));
+    let answers = if stream {
+        &shared.answers
+    } else {
+        &shared.rewritten
+    };
+    let no_room = || Error::explain(ErrorType::Custom(NO_ROOM), NO_ROOM);
+    let declared = if head.method == Method::HEAD {
+        0
+    } else {
+        out.declared_body()
+    };
+    if stream && head.method != Method::HEAD && (long || !out.room.grow(answers, declared)) {
         // The whole-exchange deadline ends here; from now on only the idle one applies, per read.
         if !route.upstream_unlimited {
             up.set_read_timeout(Some(route.upstream_timeout));
         }
-        return Ok(Exchange::Open(out, Box::new(up)));
+        return Ok(Exchange::Open(out, Box::new(up), !long));
     }
-    let mut whole = Vec::new();
+    let too_large = || Error::explain(ErrorType::Custom(RESPONSE_TOO_LARGE), RESPONSE_TOO_LARGE);
+    if !stream && declared > WHOLE_BODY_MAX {
+        return Err(too_large());
+    }
+    if !stream && !out.room.wait(answers, declared).await {
+        return Err(no_room());
+    }
+    // Just the room it has: grown step by step it would take up to twice that.
+    let mut whole = Vec::with_capacity(declared);
     while let Some(chunk) = up.read_response_body().await? {
         if whole.len() + chunk.len() > WHOLE_BODY_MAX {
-            return Err(Error::explain(
-                ErrorType::Custom(RESPONSE_TOO_LARGE),
-                RESPONSE_TOO_LARGE,
-            ));
+            return Err(too_large());
+        }
+        if !out.room.wait(answers, whole.len() + chunk.len()).await {
+            return Err(no_room());
         }
         whole.extend_from_slice(&chunk);
     }
@@ -561,25 +563,27 @@ async fn exchange(
 }
 
 /// Sends the request and reads the response, retried once when [`may_retry`] allows. `stream`: a
-/// body with no length up front or longer than [`whole_limit`] is not read here.
+/// body with no length up front, longer than [`whole_limit`] or without room is not read here.
 pub(crate) async fn forward_http(
     shared: &Shared,
     route: &Route,
     t: &HttpTarget,
+    remote: &str,
     head: RequestHeader,
     body: &Payload,
     stream: bool,
 ) -> Result<Forwarded, String> {
     // The connection cap and the wait for a free slot (0 = no wait): no slot is an error.
-    let permit = match t.slots.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) if route.connection_wait.is_zero() => {
+    let permit = match t.slots.try_acquire(remote.as_bytes()) {
+        Some(p) => p,
+        None if route.connection_wait.is_zero() => {
             return Err("no free connections available to host".into());
         }
-        Err(_) => {
-            match tokio::time::timeout(route.connection_wait, t.slots.clone().acquire_owned()).await
-            {
-                Ok(Ok(p)) => p,
+        None => {
+            let free = t.slots.acquire(remote.as_bytes());
+            let wait = tokio::time::timeout(route.connection_wait, free);
+            match wafio_agent_io::queue::queued(wait).await {
+                Ok(p) => p,
                 _ => return Err("timeout while waiting for a free connection to host".into()),
             }
         }
@@ -607,12 +611,14 @@ pub(crate) async fn forward_http(
     };
     match res {
         Ok(Exchange::Whole(r)) => Ok(Forwarded::Whole(r)),
-        Ok(Exchange::Open(head, up)) => Ok(Forwarded::Stream(Box::new(Streamed {
+        Ok(Exchange::Open(head, up, no_room)) => Ok(Forwarded::Stream(Box::new(Streamed {
+            length: head.declared_body() as u64,
             head,
+            no_room,
             up,
             peer,
             keep: route.idle_connection_timeout,
-            _slot: permit,
+            slot: permit,
         }))),
         Err(e) => Err(e.to_string()),
     }
@@ -702,30 +708,14 @@ mod tests {
             .collect()
     }
 
-    /// The lines `Trailer` names are left out and `Trailer` itself is written after the others.
     #[test]
-    fn trailer_lines_are_left_out_and_trailer_follows_the_others() {
-        let req = InboundRequest::from_head(
-            b"POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTrailer: x-a, X-B\r\nX-A: 1\r\nX-C: 3\r\nX-B: 2\r\n\r\n",
-        );
-        let head = UpstreamHeaders::copy_of(&req)
-            .build(b"POST", b"/p", Some(b"3"), 3)
-            .unwrap();
-        let got: Vec<(String, String)> = head
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap().to_string()))
-            .collect();
-        assert!(
-            got.contains(&("trailer".into(), "X-A, X-B".into())),
-            "{got:?}"
-        );
-        assert!(got.contains(&("x-c".into(), "3".into())), "{got:?}");
-        assert!(got.iter().all(|(k, _)| k != "x-a" && k != "x-b"), "{got:?}");
-        // Deleting `Trailer` clears the names; the lines come back.
-        let mut u = UpstreamHeaders::copy_of(&req);
-        u.del(b"Trailer");
-        assert!(u.trailer.is_empty());
+    fn an_answer_with_no_memory_for_it_is_not_asked_for_again() {
+        for why in [NO_ROOM, RESPONSE_TOO_LARGE] {
+            let e = Error::explain(ErrorType::Custom(why), why);
+            assert!(!may_retry(&e, &Method::GET, true), "{why}");
+        }
+        let e = Error::explain(ErrorType::ConnectionClosed, "");
+        assert!(may_retry(&e, &Method::GET, true));
     }
 
     /// The chunked request's `Transfer-Encoding` line stays in the copy (so the deletes before it

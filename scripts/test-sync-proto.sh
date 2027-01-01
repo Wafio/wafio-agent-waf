@@ -18,6 +18,7 @@ mkdir -p "$cp_dir/shared/proto/agent/v1" "$cp_dir/test/frontend-fixtures"
 echo 'syntax = "proto3";' >"$cp_dir/shared/proto/agent/v1/agent_control.proto"
 echo '{".bashrc":1}' >"$cp_dir/test/frontend-fixtures/trace-keep-names.json"
 echo '{"strip_path_prefix":[]}' >"$cp_dir/test/frontend-fixtures/delivery-checks.json"
+echo '{}' | tee "$cp_dir/test/frontend-fixtures/policy-absent-keys.json" >"$cp_dir/test/frontend-fixtures/proxy-absent-keys.json"
 git -C "$cp_dir" init -q
 git -C "$cp_dir" add -A
 git -C "$cp_dir" -c user.name=t -c user.email=t@example.com commit -q -m fixtures
@@ -38,7 +39,7 @@ refuses() { # refuses <message part> <what happened>
 sync shared/v9.9.9 >/dev/null
 passes 'after a sync'
 grep -q '^tag: shared/v9.9.9$' "$agent/proto/SOURCE" || fail 'the tag is not recorded'
-for f in trace-keep-names.json delivery-checks.json; do
+for f in trace-keep-names.json delivery-checks.json policy-absent-keys.json proxy-absent-keys.json; do
   grep -q "^fixture: $f [0-9a-f]\{64\}\$" "$agent/proto/SOURCE" || fail "the sha256 of $f is not recorded"
 done
 

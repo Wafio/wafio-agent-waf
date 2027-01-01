@@ -1,6 +1,7 @@
 //! Flag handling: every flag with its name and default, the `WAFIO_*` env fallback
 //! (CLI > env > error), required flags, path checks.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -259,12 +260,26 @@ pub fn parse_duration_flag(s: &str) -> Result<i64, String> {
 /// The process environment as the env fallback reads it (injectable for tests).
 pub trait Env {
     fn get(&self, key: &str) -> String;
-    /// The file exists and is not empty.
-    fn non_empty_file(&self, path: &str) -> bool {
-        std::fs::metadata(path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+    /// The user the agent runs as.
+    fn user(&self) -> u32 {
+        nix::unistd::geteuid().as_raw()
     }
+    /// The file exists and is not empty. A relative path is whatever the working directory holds,
+    /// so it counts only when it and its folders belong to root or to the user the agent runs as.
+    fn non_empty_file(&self, path: &str) -> bool {
+        let path = Path::new(path);
+        std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+            && (path.is_absolute() || owned_down_to(Path::new("."), path, self.user()))
+    }
+}
+
+/// Whether every part of the relative `path` under `base` belongs to root or to `uid`.
+fn owned_down_to(base: &Path, path: &Path, uid: u32) -> bool {
+    path.ancestors()
+        .filter(|part| !part.as_os_str().is_empty())
+        .all(|part| {
+            std::fs::symlink_metadata(base.join(part)).is_ok_and(|m| m.uid() == 0 || m.uid() == uid)
+        })
 }
 
 /// The real environment: unset and non-UTF-8 values read as "".
@@ -416,7 +431,9 @@ impl AgentArgs {
             }
             _ => Err(format!(
                 "--acme-directory: {} is not an https address",
-                wafio_domain::text_helpers::quote(url.as_bytes())
+                wafio_domain::text_helpers::quote(
+                    wafio_bytetext::url::without_userinfo(url).as_bytes()
+                )
             )),
         }
     }

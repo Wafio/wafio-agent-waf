@@ -1,14 +1,17 @@
-//! Challenge configuration and defaults, good-bot UA allowlist, PoW tokens, nonces, cookies
-//! (HMAC-SHA256), browser telemetry scoring, the click puzzle, and every page builder. Time is
-//! passed in (`now`: Unix seconds) and randomness comes from `crypto::fill_random_bytes`;
-//! `*_from` variants take the random bytes so vectors can be compared byte for byte.
+//! Challenge configuration and defaults, good-bot UA allowlist, the tokens of the check,
+//! nonces, cookies (HMAC-SHA256) and every page builder. Time is passed in (`now`: Unix
+//! seconds) and randomness comes from `crypto::fill_random_bytes`; `*_from` variants take the
+//! random bytes so vectors can be compared byte for byte.
 
-use crate::crypto::{fill_random_bytes, hex_encode, hmac_equal, hmac_sha256, sha256};
-use crate::seeded_rng::SeededRng;
+use crate::block_response::REQUEST_ID_PLACEHOLDER;
+use crate::challenge_replay::network_key_for_client;
+use crate::crypto::{fill_random_bytes, hex_decode, hex_encode, hmac_equal, hmac_sha256, sha256};
+use crate::goodbot::Crawler;
 use crate::templates as t;
 use wafio_bytetext::html::escape as html_escape;
 use wafio_bytetext::pattern::{CompiledRegex, escape_regex_meta};
 use wafio_domain::json_text::{Value, key_matches, parse, type_mismatch_text};
+use wafio_engine_api::ButtonAsk;
 
 pub const CHALLENGE_TYPE_JS: &str = "js_challenge";
 pub const CHALLENGE_TYPE_TURNSTILE: &str = "turnstile";
@@ -17,8 +20,8 @@ pub const CHALLENGE_TYPE_CLICK_PUZZLE: &str = "click_puzzle";
 pub const CHALLENGE_TYPE_ADAPTIVE: &str = "adaptive";
 
 pub use crate::templates::{
-    STOCK_BLOCK_HTML, STOCK_CLICK_PUZZLE_HTML, STOCK_GEO_BLOCK_HTML, STOCK_GEO_BLOCK_JSON,
-    STOCK_GEO_BLOCK_XML, STOCK_IP_REP_BLOCK_HTML, STOCK_IP_REP_BLOCK_JSON, STOCK_IP_REP_BLOCK_XML,
+    STOCK_BLOCK_HTML, STOCK_GEO_BLOCK_HTML, STOCK_GEO_BLOCK_JSON, STOCK_GEO_BLOCK_XML,
+    STOCK_IP_REP_BLOCK_HTML, STOCK_IP_REP_BLOCK_JSON, STOCK_IP_REP_BLOCK_XML,
     STOCK_JS_CHALLENGE_HTML, STOCK_POLICY_BLOCK_HTML, STOCK_POLICY_BLOCK_JSON,
     STOCK_POLICY_BLOCK_XML, STOCK_WAF_BLOCK_JSON, STOCK_WAF_BLOCK_XML,
 };
@@ -53,8 +56,12 @@ pub struct ChallengeSettings {
     pub cookie_ttl_sec: i64,
     pub trigger: String,
     pub simulation: bool,
+    /// While the app only monitors, the check records what it would do and answers nobody.
+    pub follow_mode: bool,
     pub pow_difficulty: i64,
     pub template_version: i64,
+    /// The HTTP status of the check page, 200 or 403; 0 = not set, which is 200.
+    pub page_status: i64,
     /// None (absent) or true = private/loopback peers bypass the challenge.
     pub allow_local_ips: Option<bool>,
     pub ip_rep_enabled: bool,
@@ -79,8 +86,8 @@ pub struct ChallengeSettings {
     pub custom_policy_block_xml: String,
     pub custom_geo_block_xml: String,
     pub custom_ip_rep_block_xml: String,
-    /// Built by `finalize_challenge_settings`.
-    pub good_bot_matchers: Vec<CompiledRegex>,
+    /// Built by `finalize_challenge_settings`: each entry with the crawlers it names.
+    pub good_bot_matchers: Vec<(Vec<Crawler>, CompiledRegex)>,
 }
 
 // Decoding and defaults
@@ -162,6 +169,7 @@ impl ChallengeSettings {
                 i!("cookie_ttl_sec", cookie_ttl_sec);
                 s!("trigger", trigger);
                 b!("simulation", simulation);
+                b!("follow_mode", follow_mode);
                 i!("pow_difficulty", pow_difficulty);
                 i!("template_version", template_version);
                 if key_matches(k, "allow_local_ips") {
@@ -260,10 +268,6 @@ impl ChallengeSettings {
                 t::STOCK_JS_CHALLENGE_HTML,
             ),
             (
-                &mut self.custom_click_puzzle_html,
-                t::STOCK_CLICK_PUZZLE_HTML,
-            ),
-            (
                 &mut self.custom_ip_rep_block_html,
                 t::STOCK_IP_REP_BLOCK_HTML,
             ),
@@ -304,8 +308,13 @@ impl ChallengeSettings {
         Some(c)
     }
 
-    pub fn matches_good_bot(&self, ua: &[u8]) -> bool {
-        !ua.is_empty() && self.good_bot_matchers.iter().any(|re| re.is_match(ua))
+    /// Whether an allowlist entry lets this User-Agent pass. For an entry that names a crawler
+    /// with published addresses, `address_ok` also has to accept the crawler the client names.
+    pub fn matches_good_bot(&self, ua: &[u8], address_ok: impl Fn(Crawler) -> bool) -> bool {
+        !ua.is_empty()
+            && self.good_bot_matchers.iter().any(|(named, re)| {
+                re.is_match(ua) && named.iter().all(|&c| !c.named_in(ua) || address_ok(c))
+            })
     }
 
     /// The cookie lifetime in seconds.
@@ -337,6 +346,10 @@ pub fn finalize_challenge_settings(c: &mut ChallengeSettings) {
             if p.is_empty() {
                 return None;
             }
+            let named: Vec<Crawler> = Crawler::ALL
+                .into_iter()
+                .filter(|c| c.named_in(p.as_bytes()))
+                .collect();
             let p = if p.contains(['.', '*', '+', '?', '[', ']', '(', ')', '|', '^', '$', '\\']) {
                 p
             } else {
@@ -346,7 +359,7 @@ pub fn finalize_challenge_settings(c: &mut ChallengeSettings) {
             if !regex_repeats_within_limit(&expr) {
                 return None;
             }
-            CompiledRegex::compile(&expr).ok()
+            CompiledRegex::compile(&expr).ok().map(|re| (named, re))
         })
         .collect();
 }
@@ -540,11 +553,11 @@ fn parse_regex_repeat_count(t: &[char]) -> Option<(u64, Option<u64>, usize)> {
 pub const NONCE_LIFETIME: i64 = 300;
 const BUILTIN_CHALLENGE_SECRET: &str = "wafio-challenge-v1";
 pub const STANDARD_POW_DIFFICULTY: i64 = 12;
-pub const CHALLENGE_COOKIE: &str = "_wafio_ch";
+pub const CHALLENGE_COOKIE: &str = "_wafio_ch2";
 pub const VERIFY_ENDPOINT_PATH: &str = "/_wafio/challenge/verify";
 
 /// Length caps checked before any split or MAC, so an oversized value costs nothing proportional
-/// (a real PoW token is 111 bytes, a puzzle token 163, a cookie 92).
+/// (a real check token is about 190 bytes, a cookie 160).
 pub const MAX_TOKEN_BYTES: usize = 512;
 pub const MAX_COOKIE_BYTES: usize = 256;
 
@@ -611,71 +624,164 @@ fn scoped(payload: &[u8], scope: &[u8]) -> Vec<u8> {
     [payload, b":", scope].concat()
 }
 
-/// A PoW token with the 16 random salt bytes given.
-pub fn issue_pow_token_from(
-    secret_key: &str,
-    scope: &[u8],
-    difficulty: i64,
-    raw: [u8; 16],
-    now: i64,
-) -> Vec<u8> {
-    let difficulty = if difficulty <= 0 {
-        STANDARD_POW_DIFFICULTY
-    } else {
-        difficulty
-    };
-    let mut payload = hex_encode(&raw);
-    payload.extend_from_slice(format!(":{}:{}", now + NONCE_LIFETIME, difficulty).as_bytes());
-    let mac = sign_message(&derive_signing_key(secret_key), &scoped(&payload, scope));
-    payload.push(b':');
-    payload.extend_from_slice(&mac);
-    payload
+// ── the check's tokens and cookie ───────────────────────────────────────────
+
+/// Who asked for a page: keyed hashes of the User-Agent and of the network (/16, /48).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Client {
+    pub ua: Vec<u8>,
+    pub net: Vec<u8>,
+    pub ipv6: bool,
 }
 
-/// A PoW token: "<salt>:<expiry>:<difficulty>:<hmac>", hmac over
-/// "<salt>:<expiry>:<difficulty>:<scope>".
-pub fn issue_pow_token(
-    secret_key: &str,
-    scope: &[u8],
-    difficulty: i64,
-    now: i64,
-) -> std::io::Result<Vec<u8>> {
-    let mut raw = [0u8; 16];
-    fill_random_bytes(&mut raw)?;
-    Ok(issue_pow_token_from(
-        secret_key, scope, difficulty, raw, now,
-    ))
+impl Client {
+    pub(crate) fn new(secret_key: &str, user_agent: &[u8], client_ip: &[u8]) -> Client {
+        let key = derive_signing_key(secret_key);
+        let hash = |label: &[u8], v: &[u8]| hex_encode(&hmac_sha256(&key, &[label, v])[..8]);
+        let network = network_key_for_client(client_ip);
+        Client {
+            ua: hash(b"ua:", user_agent),
+            net: hash(b"net:", &network),
+            ipv6: network.contains(&b':'),
+        }
+    }
 }
 
-/// (salt, difficulty) of a token authentic for `scope` and unexpired. Only a
-/// 4-part token with difficulty 1..32 is valid; the 3-part nonce of the CAPTCHA pages is not.
+/// `fields` joined by ':', followed by their MAC for `scope`.
+fn sign_fields(secret_key: &str, scope: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = fields.join(&b':');
+    let mac = sign_message(&derive_signing_key(secret_key), &scoped(&out, scope));
+    out.push(b':');
+    out.extend_from_slice(&mac);
+    out
+}
+
+/// The `N` fields of a value [`sign_fields`] made for `scope`.
+fn open_fields<'a, const N: usize>(
+    secret_key: &str,
+    scope: &[u8],
+    value: &'a [u8],
+) -> Option<[&'a [u8]; N]> {
+    if value.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    let at = value.iter().rposition(|&c| c == b':')?;
+    let (payload, mac) = (&value[..at], &value[at + 1..]);
+    let want = sign_message(&derive_signing_key(secret_key), &scoped(payload, scope));
+    if !hmac_equal(mac, &want) {
+        return None;
+    }
+    wafio_bytetext::strings::splitn(payload, b":", N as isize + 1)
+        .try_into()
+        .ok()
+}
+
+fn or_dash(v: Option<&[u8]>) -> &[u8] {
+    v.unwrap_or(b"-")
+}
+
+fn id_of(v: &[u8]) -> Option<Vec<u8>> {
+    (v != b"-").then(|| v.to_vec())
+}
+
+/// The token of a check page. Everything about the page follows from it and the seed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckToken {
+    pub expiry: i64,
+    pub seed: [u8; 16],
+    /// Zero bits the proof of work needs.
+    pub bits: i64,
+    /// The version of the check that made the script; None for the plain check after the
+    /// installed one failed.
+    pub version: Option<u32>,
+    pub button: ButtonAsk,
+    pub own_page: bool,
+    /// The ID of the cookie the answer renews.
+    pub renew: Option<Vec<u8>>,
+    pub client: Client,
+}
+
+impl CheckToken {
+    pub(crate) fn issue(&self, secret_key: &str, scope: &[u8]) -> Vec<u8> {
+        let version = self.version.map(|v| v.to_string());
+        let button: &[u8] = match self.button {
+            ButtonAsk::Never => b"n",
+            ButtonAsk::InDoubt => b"d",
+            ButtonAsk::Always => b"a",
+        };
+        sign_fields(
+            secret_key,
+            scope,
+            &[
+                b"c1",
+                self.expiry.to_string().as_bytes(),
+                &hex_encode(&self.seed),
+                self.bits.to_string().as_bytes(),
+                or_dash(version.as_deref().map(str::as_bytes)),
+                button,
+                if self.own_page { b"1" } else { b"0" },
+                or_dash(self.renew.as_deref()),
+                &self.client.ua,
+                &self.client.net,
+            ],
+        )
+    }
+
+    /// A token of this application that has not expired.
+    pub(crate) fn read(
+        secret_key: &str,
+        scope: &[u8],
+        token: &[u8],
+        now: i64,
+    ) -> Option<CheckToken> {
+        let [
+            kind,
+            expiry,
+            seed,
+            bits,
+            version,
+            button,
+            own,
+            renew,
+            ua,
+            net,
+        ] = open_fields::<10>(secret_key, scope, token)?;
+        let expiry = parse_int(expiry, 10)?;
+        if kind != b"c1" || now > expiry {
+            return None;
+        }
+        Some(CheckToken {
+            expiry,
+            seed: hex_decode(seed).ok()?.try_into().ok()?,
+            bits: parse_int(bits, 10)?,
+            version: match version {
+                b"-" => None,
+                v => Some(u32::try_from(parse_int(v, 10)?).ok()?),
+            },
+            button: match button {
+                b"n" => ButtonAsk::Never,
+                b"d" => ButtonAsk::InDoubt,
+                _ => ButtonAsk::Always,
+            },
+            own_page: own == b"1",
+            renew: id_of(renew),
+            client: Client {
+                ua: ua.to_vec(),
+                net: net.to_vec(),
+                ipv6: false,
+            },
+        })
+    }
+}
+
+/// (salt, bits) of the proof of work a check page's token asks for.
 pub fn check_pow_token(
     secret_key: &str,
     scope: &[u8],
     token: &[u8],
     now: i64,
 ) -> Option<(Vec<u8>, i64)> {
-    if token.len() > MAX_TOKEN_BYTES {
-        return None;
-    }
-    let parts = wafio_bytetext::strings::splitn(token, b":", 5);
-    if parts.len() != 4 {
-        return None;
-    }
-    let expiry = parse_int(parts[1], 10)?;
-    if now > expiry {
-        return None;
-    }
-    let diff = parse_int(parts[2], 10)?;
-    if diff <= 0 || diff > 32 {
-        return None;
-    }
-    let payload = [parts[0], b":", parts[1], b":", parts[2], b":", scope].concat();
-    let key = derive_signing_key(secret_key);
-    if !hmac_equal(parts[3], &sign_message(&key, &payload)) {
-        return None;
-    }
-    Some((parts[0].to_vec(), diff))
+    CheckToken::read(secret_key, scope, token, now).map(|t| (hex_encode(&t.seed), t.bits))
 }
 
 /// SHA-256(salt ":" solution) has `difficulty` leading zero bits.
@@ -701,170 +807,181 @@ pub fn check_pow_solution(salt: &[u8], solution: i64, difficulty: i64) -> bool {
     true
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BrowserSignals {
-    pub webdriver: bool,
-    pub no_languages: bool,
-    pub screen_invalid: bool,
-    pub automation_vars: bool,
-    pub cdp_detected: bool,
-    pub prototype_tampered: bool,
-    pub worker_mismatch: bool,
-    pub worker_webdriver: bool,
-    pub permissions_anomaly: bool,
-    pub software_renderer: bool,
-    pub no_chrome_object: bool,
-    pub canvas_failed: bool,
-    pub audio_zero: bool,
-    pub duration_ms: i64,
-    pub user_agent: Vec<u8>,
-    pub renderer: Vec<u8>,
+/// The token of the slow way: the same visitor may trade it for a cookie after a wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SlowToken {
+    pub expiry: i64,
+    pub not_before: i64,
+    pub renew: Option<Vec<u8>>,
+    pub lower: bool,
+    /// Who sent the answer.
+    pub client: Client,
+    /// The network the check page went to.
+    pub page_net: Vec<u8>,
 }
 
-impl BrowserSignals {
-    /// None when the JSON does not decode.
-    pub fn from_json_value(raw: &[u8]) -> Option<BrowserSignals> {
-        let doc = parse(raw).ok()?;
-        let mut t = BrowserSignals::default();
-        let fields = match doc {
-            Value::Object(f) => f,
-            Value::Null => return Some(t),
-            _ => return None,
-        };
-        let mut ok = true;
-        for (k, v) in &fields {
-            let bools: [(&str, &mut bool); 13] = [
-                ("wd", &mut t.webdriver),
-                ("nl", &mut t.no_languages),
-                ("sd", &mut t.screen_invalid),
-                ("au", &mut t.automation_vars),
-                ("cdp", &mut t.cdp_detected),
-                ("pt", &mut t.prototype_tampered),
-                ("wm", &mut t.worker_mismatch),
-                ("wwd", &mut t.worker_webdriver),
-                ("pm", &mut t.permissions_anomaly),
-                ("sw", &mut t.software_renderer),
-                ("nc", &mut t.no_chrome_object),
-                ("cf", &mut t.canvas_failed),
-                ("az", &mut t.audio_zero),
-            ];
-            let mut done = false;
-            for (name, dst) in bools {
-                if !done && key_matches(k, name) {
-                    done = true;
-                    ok &= set_bool(dst, name, v).is_ok();
-                }
-            }
-            if done {
-                continue;
-            }
-            if key_matches(k, "dur") {
-                ok &= set_int(&mut t.duration_ms, "dur", v).is_ok();
-            } else if key_matches(k, "ua") || key_matches(k, "ren") {
-                let dst = if key_matches(k, "ua") {
-                    &mut t.user_agent
-                } else {
-                    &mut t.renderer
-                };
-                match v {
-                    Value::String(s) => *dst = s.clone(),
-                    Value::Null => {}
-                    _ => ok = false,
-                }
-            }
+impl SlowToken {
+    pub(crate) const PREFIX: &[u8] = b"s1:";
+
+    pub(crate) fn issue(&self, secret_key: &str, scope: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut unique = [0u8; 8];
+        fill_random_bytes(&mut unique)?;
+        Ok(sign_fields(
+            secret_key,
+            scope,
+            &[
+                b"s1",
+                self.expiry.to_string().as_bytes(),
+                &hex_encode(&unique),
+                self.not_before.to_string().as_bytes(),
+                or_dash(self.renew.as_deref()),
+                if self.lower { b"l" } else { b"c" },
+                &self.client.ua,
+                &self.client.net,
+                &self.page_net,
+            ],
+        ))
+    }
+
+    pub(crate) fn read(
+        secret_key: &str,
+        scope: &[u8],
+        token: &[u8],
+        now: i64,
+    ) -> Option<SlowToken> {
+        let [kind, expiry, _, not_before, renew, worth, ua, net, page_net] =
+            open_fields::<9>(secret_key, scope, token)?;
+        let expiry = parse_int(expiry, 10)?;
+        if kind != b"s1" || now > expiry {
+            return None;
         }
-        ok.then_some(t)
+        Some(SlowToken {
+            expiry,
+            not_before: parse_int(not_before, 10)?,
+            renew: id_of(renew),
+            lower: worth == b"l",
+            client: Client {
+                ua: ua.to_vec(),
+                net: net.to_vec(),
+                ipv6: false,
+            },
+            page_net: page_net.to_vec(),
+        })
     }
 }
 
-/// (score, isBot, reasons).
-pub fn score_browser_signals(t: Option<&BrowserSignals>) -> (i64, bool, Vec<&'static str>) {
-    let Some(t) = t else {
-        return (100, true, vec!["missing_telemetry"]);
-    };
-    let mut score = 0;
-    let mut reasons = Vec::new();
-    let mut add = |hit: bool, pts: i64, why: &'static str| {
-        if hit {
-            score += pts;
-            reasons.push(why);
-        }
-    };
-    add(t.cdp_detected, 100, "cdp_detected");
-    add(t.prototype_tampered, 100, "prototype_tampered");
-    add(
-        t.worker_webdriver || t.worker_mismatch,
-        100,
-        "worker_realm_mismatch",
-    );
-    add(t.automation_vars, 100, "automation_vars");
-    add(t.webdriver, 100, "navigator_webdriver");
-    add(t.software_renderer, 50, "software_renderer");
-    add(t.permissions_anomaly, 50, "permissions_anomaly");
-    add(t.audio_zero, 40, "audio_zero_entropy");
-    add(t.screen_invalid, 40, "screen_invalid");
-    add(t.no_languages, 40, "no_languages");
-    add(t.canvas_failed, 30, "canvas_fingerprint_failed");
-    add(
-        t.no_chrome_object && wafio_bytetext::strings::contains(&t.user_agent, b"Chrome/"),
-        30,
-        "missing_chrome_object",
-    );
-    add(
-        t.duration_ms > 0 && t.duration_ms < 20,
-        60,
-        "sub_human_duration",
-    );
-    (score, score >= 80, reasons)
+/// The challenge cookie: when it was issued and ends, the visitor's ID, what it is worth, and
+/// the User-Agent and networks it was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cookie {
+    pub issued: i64,
+    pub expiry: i64,
+    /// 16 lowercase hex characters.
+    pub id: Vec<u8>,
+    /// The browser was in doubt: good for [`LOWER_PAGES`] pages or [`LOWER_SECONDS`].
+    pub lower: bool,
+    pub ua: Vec<u8>,
+    /// The hash of the network its answer came from, in the place of its IP family; "-" in the
+    /// other. The cookie's second network is kept by the agent.
+    pub net4: Vec<u8>,
+    pub net6: Vec<u8>,
+    pub mac: Vec<u8>,
 }
 
-/// (verified, isBot, score, reasons).
-pub fn verify_challenge_submission(
+/// A new cookie ID.
+pub(crate) fn new_cookie_id() -> std::io::Result<Vec<u8>> {
+    let mut id = [0u8; 8];
+    fill_random_bytes(&mut id)?;
+    Ok(hex_encode(&id))
+}
+
+pub(crate) fn issue_cookie(
     secret_key: &str,
     scope: &[u8],
-    token: &[u8],
-    solution_str: &[u8],
-    telemetry_str: &[u8],
-    hless_str: &[u8],
+    id: &[u8],
+    lower: bool,
+    client: &Client,
+    ttl_secs: i64,
     now: i64,
-) -> (bool, bool, i64, Vec<&'static str>) {
-    let token = match token.iter().position(|&c| c == b'|') {
-        Some(i) => &token[..i],
-        None => token,
+) -> Vec<u8> {
+    let (net4, net6): (&[u8], &[u8]) = if client.ipv6 {
+        (b"-", &client.net)
+    } else {
+        (&client.net, b"-")
     };
-    let Some((salt, diff)) = check_pow_token(secret_key, scope, token, now) else {
-        return (false, true, 100, vec!["invalid_token"]);
-    };
-    if diff > 0 {
-        if solution_str.is_empty() {
-            return (false, true, 100, vec!["missing_pow_solution"]);
-        }
-        match parse_int(solution_str, 10) {
-            Some(sol) if check_pow_solution(&salt, sol, diff) => {}
-            _ => return (false, true, 100, vec!["invalid_pow_solution"]),
-        }
+    sign_fields(
+        secret_key,
+        scope,
+        &[
+            now.to_string().as_bytes(),
+            (now + ttl_secs).to_string().as_bytes(),
+            id,
+            if lower { b"l" } else { b"c" },
+            &client.ua,
+            net4,
+            net6,
+        ],
+    )
+}
+
+/// The life of a cookie that names nobody.
+const HOUR: i64 = 3600;
+
+/// A clean cookie for an hour that names no User-Agent and no network.
+///
+/// # Panics
+/// When the OS CSPRNG is unreadable.
+pub fn issue_challenge_cookie(secret_key: &str, scope: &[u8], now: i64) -> Vec<u8> {
+    let id = new_cookie_id().expect("challenge: crypto/rand unavailable");
+    let nobody = Client::default();
+    issue_cookie(secret_key, scope, &id, false, &nobody, HOUR, now)
+}
+
+/// How far ahead of this server's clock the time of issue may lie: another server of the project may have issued it.
+const CLOCK_DIFFERENCE: i64 = 300;
+
+/// A cookie signed for `scope`, not expired, issued in the past and good for no longer than `lifetime` seconds. Where
+/// it may be used is the gate's business.
+pub fn decode_challenge_cookie(
+    secret_key: &str,
+    scope: &[u8],
+    val: &[u8],
+    lifetime: i64,
+    now: i64,
+) -> Option<Cookie> {
+    if val.len() > MAX_COOKIE_BYTES {
+        return None;
     }
-    let (mut is_bot, mut score, mut reasons) = (false, 0, Vec::new());
-    if !telemetry_str.is_empty() {
-        let (mut raw, ok) =
-            crate::crypto::decode_base64_partial(crate::crypto::B64::Std, telemetry_str);
-        if !ok {
-            raw = crate::crypto::decode_base64_partial(crate::crypto::B64::RawStd, telemetry_str).0;
-        }
-        if !raw.is_empty()
-            && let Some(tel) = BrowserSignals::from_json_value(&raw)
-        {
-            (score, is_bot, reasons) = score_browser_signals(Some(&tel));
-        }
+    let [issued, expiry, id, worth, ua, net4, net6] = open_fields::<7>(secret_key, scope, val)?;
+    let (issued, expiry) = (parse_int(issued, 10)?, parse_int(expiry, 10)?);
+    if now > expiry
+        || issued > now + CLOCK_DIFFERENCE
+        || expiry
+            .checked_sub(issued)
+            .is_none_or(|time| time > lifetime)
+        || id.len() != 16
+    {
+        return None;
     }
-    if hless_str == b"1" {
-        is_bot = true;
-        if score < 100 {
-            score = 100;
-        }
-        reasons.push("headless_flag");
-    }
-    (true, is_bot, score, reasons)
+    Some(Cookie {
+        issued,
+        expiry,
+        id: id.to_vec(),
+        lower: worth == b"l",
+        ua: ua.to_vec(),
+        net4: net4.to_vec(),
+        net6: net6.to_vec(),
+        mac: val[val.len() - 64..].to_vec(),
+    })
+}
+
+pub fn verify_challenge_cookie(
+    secret_key: &str,
+    scope: &[u8],
+    cookie_val: &[u8],
+    now: i64,
+) -> bool {
+    decode_challenge_cookie(secret_key, scope, cookie_val, HOUR, now).is_some()
 }
 
 /// A challenge nonce with the random bytes given: "<nonce>:<expiry>:<hmac>". The
@@ -884,81 +1001,6 @@ pub fn issue_challenge_nonce(secret_key: &str, now: i64) -> std::io::Result<Vec<
     Ok(issue_challenge_nonce_from(secret_key, raw, now))
 }
 
-/// A challenge cookie valid for 1 h.
-pub fn issue_challenge_cookie(secret_key: &str, scope: &[u8], now: i64) -> Vec<u8> {
-    issue_challenge_cookie_with_lifetime(secret_key, scope, 3600, now)
-}
-
-/// A challenge cookie with a TTL and the 8 id bytes given:
-/// "<expiry>:<id>:<hmac>", id 16 lowercase hex chars, hmac over "<expiry>:<id>:<scope>".
-pub fn issue_challenge_cookie_with_lifetime_from(
-    secret_key: &str,
-    scope: &[u8],
-    ttl_secs: i64,
-    id: [u8; 8],
-    now: i64,
-) -> Vec<u8> {
-    let mut payload = (now + ttl_secs).to_string().into_bytes();
-    payload.push(b':');
-    payload.extend_from_slice(&hex_encode(&id));
-    let mac = sign_message(&derive_signing_key(secret_key), &scoped(&payload, scope));
-    payload.push(b':');
-    payload.extend_from_slice(&mac);
-    payload
-}
-
-/// A challenge cookie with a TTL. Panics when the OS CSPRNG is unreadable.
-pub fn issue_challenge_cookie_with_lifetime(
-    secret_key: &str,
-    scope: &[u8],
-    ttl_secs: i64,
-    now: i64,
-) -> Vec<u8> {
-    let mut id = [0u8; 8];
-    fill_random_bytes(&mut id).expect("challenge: crypto/rand unavailable");
-    issue_challenge_cookie_with_lifetime_from(secret_key, scope, ttl_secs, id, now)
-}
-
-/// (id, expiry) of a cookie with 3 parts, a 16-hex id, unexpired and a
-/// constant-time HMAC over "<expiry>:<id>:<scope>". Not bound to an IP (dual-stack, CGNAT and load
-/// balancers move legitimate users): the agent limits how many networks may present one id
-/// instead (`challenge_replay`). Forgery is prevented by the HMAC under the per-agent secret.
-pub fn decode_challenge_cookie(
-    secret_key: &str,
-    scope: &[u8],
-    val: &[u8],
-    now: i64,
-) -> Option<(Vec<u8>, i64)> {
-    if val.len() > MAX_COOKIE_BYTES {
-        return None;
-    }
-    let parts = wafio_bytetext::strings::splitn(val, b":", 4);
-    if parts.len() != 3
-        || parts[1].len() != 16
-        || !parts[1]
-            .iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-    {
-        return None;
-    }
-    let expiry = parse_int(parts[0], 10)?;
-    if now > expiry {
-        return None;
-    }
-    let payload = [parts[0], b":", parts[1]].concat();
-    let want = sign_message(&derive_signing_key(secret_key), &scoped(&payload, scope));
-    hmac_equal(parts[2], &want).then(|| (parts[1].to_vec(), expiry))
-}
-
-pub fn verify_challenge_cookie(
-    secret_key: &str,
-    scope: &[u8],
-    cookie_val: &[u8],
-    now: i64,
-) -> bool {
-    decode_challenge_cookie(secret_key, scope, cookie_val, now).is_some()
-}
-
 /// Same-origin path only, no control bytes.
 pub fn sanitize_redirect_target(raw: &[u8]) -> Vec<u8> {
     if raw.is_empty()
@@ -972,16 +1014,27 @@ pub fn sanitize_redirect_target(raw: &[u8]) -> Vec<u8> {
     raw.to_vec()
 }
 
-/// Replaces the placeholder, else inserts before the last `</body>`
-/// (found in the lowercased page), else appends.
+/// Puts `inject` in the place of the first `placeholder` that is not in a comment, else before the
+/// last `</body>`, else at the end. Once: a page holds one check.
 pub fn fill_custom_page(custom_html: &[u8], placeholder: &[u8], inject: &[u8]) -> Vec<u8> {
-    if wafio_bytetext::strings::contains(custom_html, placeholder) {
-        return wafio_bytetext::strings::replace_all(custom_html, placeholder, inject);
+    use wafio_bytetext::strings::rfind;
+    let commented = |at: usize| {
+        let before = &custom_html[..at];
+        rfind(before, b"<!--") > rfind(before, b"-->")
+    };
+    let mark = custom_html
+        .windows(placeholder.len())
+        .enumerate()
+        .find(|&(at, w)| w == placeholder && !commented(at));
+    if let Some((at, _)) = mark {
+        let after = &custom_html[at + placeholder.len()..];
+        return [&custom_html[..at], inject, after].concat();
     }
-    let lower = wafio_bytetext::strings::to_lowercase(custom_html);
-    if let Some(idx) = wafio_bytetext::strings::rfind(&lower, b"</body>") {
-        // The original is sliced at the lowercased index (panics past its end).
-        return [&custom_html[..idx], inject, b"\n", &custom_html[idx..]].concat();
+    let body_end = custom_html
+        .windows(7)
+        .rposition(|w| w.eq_ignore_ascii_case(b"</body>"));
+    if let Some(at) = body_end {
+        return [&custom_html[..at], inject, b"\n", &custom_html[at..]].concat();
     }
     [custom_html, b"\n", inject].concat()
 }
@@ -1060,6 +1113,49 @@ pub fn quote_literal(s: &[u8]) -> Vec<u8> {
     out
 }
 
+// ── the pages the check stands in ───────────────────────────────────────────
+
+/// SHA-256 of the built-in check and puzzle pages shipped before, whitespace at the ends left
+/// out. The control plane stored its built-in text in every project that never changed it, so
+/// such a page is not a customer's. A change to a built-in text adds its line here and removes
+/// none; the control plane holds the same values.
+const EARLIER_CHECK_PAGES: [&str; 1] =
+    ["8e2c7fb87abe2c100dac7bbcaf4e048ea21e6a263a5c99e78613d968ad187dbc"];
+const EARLIER_PUZZLE_PAGES: [&str; 1] =
+    ["803e4bcc9a24d68b32db132912481f061c326ba547e4d599383e65cda91ecd40"];
+
+fn is_built_in(html: &str, earlier: &[&str]) -> bool {
+    let hash = hex_encode(&sha256(html.trim().as_bytes()));
+    earlier.iter().any(|h| h.as_bytes() == hash.as_slice())
+}
+
+impl ChallengeSettings {
+    /// The page the check stands in, and whether it is the customer's own. Only the type with a
+    /// button still uses a stored puzzle page, and only one the customer changed.
+    pub fn check_page(&self) -> (&str, bool) {
+        let puzzle = &self.custom_click_puzzle_html;
+        if self.type_ == CHALLENGE_TYPE_CLICK_PUZZLE
+            && !puzzle.is_empty()
+            && !is_built_in(puzzle, &EARLIER_PUZZLE_PAGES)
+        {
+            return (puzzle, true);
+        }
+        let page = &self.custom_js_challenge_html;
+        if page.trim().is_empty()
+            || page.trim() == t::STOCK_JS_CHALLENGE_HTML.trim()
+            || is_built_in(page, &EARLIER_CHECK_PAGES)
+        {
+            return (t::STOCK_JS_CHALLENGE_HTML, false);
+        }
+        (page, true)
+    }
+
+    /// The HTTP status of the check's pages.
+    pub fn check_page_status(&self) -> u16 {
+        if self.page_status == 403 { 403 } else { 200 }
+    }
+}
+
 /// Parses an integer in base 10 or 16 (optional sign, no prefix, no '_').
 pub fn parse_int(s: &[u8], base: u32) -> Option<i64> {
     let (neg, digits) = match s.first() {
@@ -1099,305 +1195,155 @@ pub fn parse_uint(s: &[u8], base: u32, bits: u32) -> Option<u64> {
 
 // ── page builders ───────────────────────────────────────────────────────────
 
-/// The JS challenge script (escapes redirectTo once more).
-fn render_js_challenge_script(token: &[u8], redirect_to: &[u8], extra_inputs: &[u8]) -> Vec<u8> {
-    let redirect_to = html_escape(redirect_to);
-    fill_format_template(
-        t::BUILD_JS_CHALLENGE_SCRIPT_FMT,
-        &[
-            VERIFY_ENDPOINT_PATH.as_bytes(),
-            token,
-            &redirect_to,
-            extra_inputs,
-            &quote_literal(token),
-        ],
-    )
-}
-
-pub fn render_js_challenge_inline(nonce: &[u8], redirect_to: &[u8]) -> Vec<u8> {
-    render_js_challenge_script(nonce, redirect_to, b"")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PuzzleCell {
-    pub shape: &'static str,
-    pub color: &'static str,
-}
-
-const PUZZLE_SHAPES: [&str; 4] = ["circle", "square", "triangle", "star"];
-const PUZZLE_COLORS: [&str; 5] = ["red", "blue", "green", "yellow", "purple"];
-
-fn puzzle_color_hex(c: &str) -> &'static str {
-    match c {
-        "red" => "#ef4444",
-        "blue" => "#3b82f6",
-        "green" => "#10b981",
-        "yellow" => "#f59e0b",
-        "purple" => "#8b5cf6",
-        _ => "",
-    }
-}
-
-fn puzzle_shape_plural(s: &str) -> &'static str {
-    match s {
-        "circle" => "circles",
-        "square" => "squares",
-        "triangle" => "triangles",
-        "star" => "stars",
-        _ => "",
-    }
-}
-
-pub fn puzzle_cell_svg(cell: PuzzleCell) -> String {
-    let c = puzzle_color_hex(cell.color);
-    match cell.shape {
-        "circle" => format!(
-            r#"<svg viewBox="0 0 60 60" xmlns="http://www.w3.org/2000/svg"><circle cx="30" cy="30" r="22" fill="{c}"/></svg>"#
-        ),
-        "square" => format!(
-            r#"<svg viewBox="0 0 60 60" xmlns="http://www.w3.org/2000/svg"><rect x="9" y="9" width="42" height="42" rx="5" fill="{c}"/></svg>"#
-        ),
-        "triangle" => format!(
-            r#"<svg viewBox="0 0 60 60" xmlns="http://www.w3.org/2000/svg"><polygon points="30,6 54,54 6,54" fill="{c}"/></svg>"#
-        ),
-        "star" => format!(
-            r#"<svg viewBox="0 0 60 60" xmlns="http://www.w3.org/2000/svg"><polygon points="30,5 36,22 54,22 40,33 45,50 30,40 15,50 20,33 6,22 24,22" fill="{c}"/></svg>"#
-        ),
-        _ => String::new(),
-    }
-}
-
-/// A generated click puzzle: token, signature, "blue circles", and the 9 cells.
-#[derive(Clone, Debug)]
-pub struct GeneratedPuzzle {
-    pub token: Vec<u8>,
-    pub sig: Vec<u8>,
-    pub target_label: String,
-    pub cells: Vec<PuzzleCell>,
-}
-
-/// The PRNG seed of a puzzle grid, the first 8 bytes of
-/// HMAC-SHA256(key, "cpgrid:<scope>:<seedHex>"), big-endian. The seed in the token alone does not
-/// reproduce the cells or the answer mask.
-fn grid_seed_for(key: &[u8], scope: &[u8], seed_hex: &[u8]) -> i64 {
-    let mac = hmac_sha256(key, &[b"cpgrid:", scope, b":", seed_hex]);
-    i64::from_be_bytes(mac[..8].try_into().expect("8 bytes"))
-}
-
-/// Draws the target, its 1-3 positions and the decoys from `rng`.
-fn layout_click_grid(rng: &mut SeededRng) -> (&'static str, &'static str, Vec<PuzzleCell>, u16) {
-    let target_color = PUZZLE_COLORS[rng.next_below(PUZZLE_COLORS.len())];
-    let target_shape = PUZZLE_SHAPES[rng.next_below(PUZZLE_SHAPES.len())];
-    let target_count = 1 + rng.next_below(3);
-    let perm = rng.shuffled_indices(9);
-    let positions = &perm[..target_count];
-    let mut cells = Vec::with_capacity(9);
-    let mut correct_mask: u16 = 0;
-    for i in 0..9 {
-        if positions.contains(&i) {
-            cells.push(PuzzleCell {
-                shape: target_shape,
-                color: target_color,
-            });
-            correct_mask |= 1 << i;
-        } else {
-            loop {
-                let s = PUZZLE_SHAPES[rng.next_below(PUZZLE_SHAPES.len())];
-                let c = PUZZLE_COLORS[rng.next_below(PUZZLE_COLORS.len())];
-                if !(s == target_shape && c == target_color) {
-                    cells.push(PuzzleCell { shape: s, color: c });
-                    break;
-                }
-            }
-        }
-    }
-    (target_color, target_shape, cells, correct_mask)
-}
-
-/// "cpuzzle:<scope>:<token>|<mask %04x>".
-fn puzzle_answer_message(scope: &[u8], token: &[u8], mask: u16) -> Vec<u8> {
-    [
-        b"cpuzzle:".as_slice(),
-        scope,
-        b":",
-        token,
-        format!("|{mask:04x}").as_bytes(),
-    ]
-    .concat()
-}
-
-/// A click puzzle token with the 16 seed bytes given. The token carries no answer:
-///
-/// ```text
-/// token = "<seedHex>|<color>|<shape>|<expiryHex>|<tmac>"
-/// tmac  = hex HMAC("cptoken:<scope>:<seedHex>|<color>|<shape>|<expiryHex>")
-/// sig   = hex HMAC("cpuzzle:<scope>:<token>|<mask %04x>")
-/// ```
-///
-/// tmac authenticates the token alone, so the agent can spend it on any attempt without knowing
-/// the answer; sig commits to the answer mask (bit i = cell i).
-pub fn issue_click_puzzle_token_from(
-    secret_key: &str,
-    scope: &[u8],
-    seed: [u8; 16],
-    now: i64,
-) -> GeneratedPuzzle {
-    let seed_hex = hex_encode(&seed);
-    let key = derive_signing_key(secret_key);
-    let mut rng = SeededRng::new(grid_seed_for(&key, scope, &seed_hex));
-    let (target_color, target_shape, cells, correct_mask) = layout_click_grid(&mut rng);
-    let expiry = now + 300;
-    let mut token = seed_hex;
-    token.extend_from_slice(format!("|{target_color}|{target_shape}|{expiry:x}").as_bytes());
-    let tmac = sign_message(&key, &[b"cptoken:", scope, b":", &token].concat());
-    token.push(b'|');
-    token.extend_from_slice(&tmac);
-    let sig = sign_message(&key, &puzzle_answer_message(scope, &token, correct_mask));
-    GeneratedPuzzle {
-        token,
-        sig,
-        target_label: format!("{target_color} {}", puzzle_shape_plural(target_shape)),
-        cells,
-    }
-}
-
-pub fn issue_click_puzzle_token(
-    secret_key: &str,
-    scope: &[u8],
-    now: i64,
-) -> std::io::Result<GeneratedPuzzle> {
-    let mut seed = [0u8; 16];
-    fill_random_bytes(&mut seed)?;
-    Ok(issue_click_puzzle_token_from(secret_key, scope, seed, now))
-}
-
-/// The expiry of a puzzle token that authenticates on its own (5 fields,
-/// unexpired, tmac valid for `scope`). The agent spends a token on every attempt that passes this,
-/// right answer or not.
-pub fn click_puzzle_expiry(secret_key: &str, scope: &[u8], token: &[u8], now: i64) -> Option<i64> {
-    if token.len() > MAX_TOKEN_BYTES {
-        return None;
-    }
-    let parts = wafio_bytetext::strings::splitn(token, b"|", 6);
-    if parts.len() != 5 {
-        return None;
-    }
-    let expiry = parse_int(parts[3], 16)?;
-    if now > expiry {
-        return None;
-    }
-    let body = &token[..token.len() - parts[4].len() - 1];
-    let want = sign_message(
-        &derive_signing_key(secret_key),
-        &[b"cptoken:", scope, b":", body].concat(),
-    );
-    hmac_equal(parts[4], &want).then_some(expiry)
-}
-
-/// Checks that the token authenticates (`click_puzzle_expiry`) and sig
-/// commits to exactly the cells clicked. `clicked_csv` is a comma-separated list of cell indices
-/// 0..8 like "0,2,5"; any invalid index fails. Keeps no state: single use is the caller's job
-/// (`challenge_replay`).
-pub fn check_click_puzzle_token(
-    secret_key: &str,
-    scope: &[u8],
-    token: &[u8],
-    sig: &[u8],
-    clicked_csv: &[u8],
-    now: i64,
-) -> bool {
-    if click_puzzle_expiry(secret_key, scope, token, now).is_none() {
-        return false;
-    }
-    if clicked_csv.len() > 64 {
-        // 9 indices need at most 17 bytes.
-        return false;
-    }
-    let mut clicked: u16 = 0;
-    if !clicked_csv.is_empty() {
-        for s in clicked_csv.split(|&c| c == b',') {
-            let s = wafio_bytetext::strings::trim_whitespace(s);
-            if s.is_empty() {
-                continue;
-            }
-            match parse_int(s, 10) {
-                Some(idx) if (0..=8).contains(&idx) => clicked |= 1 << idx,
-                _ => return false,
-            }
-        }
-    }
-    let want = sign_message(
-        &derive_signing_key(secret_key),
-        &puzzle_answer_message(scope, token, clicked),
-    );
-    hmac_equal(sig, &want)
-}
-
-fn puzzle_grid(cells: &[PuzzleCell]) -> Vec<u8> {
-    let mut g = Vec::new();
-    for (i, cell) in cells.iter().enumerate() {
-        g.extend_from_slice(
-            format!(
-                r#"<div class="cell" data-idx="{i}">{}<div class="ck">&#10003;</div></div>"#,
-                puzzle_cell_svg(*cell)
-            )
-            .as_bytes(),
-        );
-    }
-    g
-}
-
-fn error_banner_html(error_msg: &[u8]) -> Vec<u8> {
-    if error_msg.is_empty() {
-        Vec::new()
-    } else {
-        [b"<div class=\"err\">".as_slice(), error_msg, b"</div>"].concat()
-    }
-}
-
-/// The click puzzle widget from a generated puzzle.
-pub fn render_click_puzzle_widget_from(
-    p: &GeneratedPuzzle,
-    redirect_to: &[u8],
-    error_msg: &[u8],
-    extra: &[u8],
+/// Puts a widget into the page the check stands in: the texts every challenge page carries,
+/// `body`, the request ID, then `scripts`.
+fn check_page(
+    cfg: &ChallengeSettings,
+    request_id: &[u8],
+    body: &[u8],
+    scripts: &[&[u8]],
 ) -> Vec<u8> {
-    let redirect_to = html_escape(redirect_to);
-    fill_format_template(
-        t::BUILD_CLICK_PUZZLE_WIDGET_FMT,
-        &[
-            t::CLICK_WIDGET_STYLES.as_bytes(),
-            &error_banner_html(error_msg),
-            p.target_label.as_bytes(),
-            &puzzle_grid(&p.cells),
-            VERIFY_ENDPOINT_PATH.as_bytes(),
-            &p.token,
-            &p.sig,
-            &redirect_to,
-            extra,
-        ],
+    let mut widget = [
+        t::CHECK_HEAD.as_bytes(),
+        b"<div id=\"wafio-check\">\n",
+        body,
+    ]
+    .concat();
+    if !request_id.is_empty() {
+        widget.extend_from_slice(
+            b"<p class=\"wafio-id\"><span data-wafio=\"id\">Request ID</span>: ",
+        );
+        widget.extend_from_slice(&html_escape(request_id));
+        widget.extend_from_slice(b"</p>\n");
+    }
+    widget.extend_from_slice(b"</div>\n");
+    for script in scripts {
+        widget.extend_from_slice(script);
+    }
+    let page = wafio_bytetext::strings::replace_all(
+        cfg.check_page().0.as_bytes(),
+        REQUEST_ID_PLACEHOLDER,
+        &html_escape(request_id),
+    );
+    fill_custom_page(&page, b"{{WAFIO_INJECT}}", &widget)
+}
+
+/// A form that posts to the verify endpoint, `fields` with their values.
+fn verify_form(attributes: &str, fields: &[(&str, &[u8])], rest: &str) -> Vec<u8> {
+    let mut form =
+        format!("<form id=\"f\" method=\"POST\" action=\"{VERIFY_ENDPOINT_PATH}\"{attributes}>\n")
+            .into_bytes();
+    for (name, value) in fields {
+        form.extend_from_slice(
+            format!("<input type=\"hidden\" name=\"{name}\" value=\"").as_bytes(),
+        );
+        form.extend_from_slice(&html_escape(value));
+        form.extend_from_slice(b"\">\n");
+    }
+    form.extend_from_slice(rest.as_bytes());
+    form.extend_from_slice(b"</form>\n");
+    form
+}
+
+/// What one check page asks for.
+pub(crate) struct CheckForm<'a> {
+    pub token: &'a [u8],
+    pub salt: &'a [u8],
+    pub bits: i64,
+    pub redirect: &'a [u8],
+    /// The script of the check.
+    pub script: &'a str,
+    pub button: bool,
+    /// The page sends its answer by itself and counts towards the three rounds in a minute.
+    pub counted: bool,
+}
+
+pub(crate) fn render_check_page(
+    cfg: &ChallengeSettings,
+    request_id: &[u8],
+    f: &CheckForm<'_>,
+) -> Vec<u8> {
+    // The built-in page says by itself that it is checking.
+    let say: &[u8] = if cfg.check_page().1 {
+        b"Checking your browser."
+    } else {
+        b""
+    };
+    let button = if f.button {
+        "<button type=\"button\" id=\"wafio-go\" data-wafio=\"go\" hidden>Continue</button>\n"
+    } else {
+        ""
+    };
+    let round = if f.counted { " data-round=\"1\"" } else { "" };
+    let salt = String::from_utf8_lossy(f.salt);
+    let attributes = format!(" data-salt=\"{salt}\" data-bits=\"{}\"{round}", f.bits);
+    let fields: [(&str, &[u8]); 4] = [
+        ("token", f.token),
+        ("solution", b""),
+        ("answer", b""),
+        ("redirect", f.redirect),
+    ];
+    let body = [
+        b"<p id=\"wafio-say\" role=\"status\" data-wafio=\"wait\">",
+        say,
+        b"</p>\n",
+        &verify_form(&attributes, &fields, button),
+    ]
+    .concat();
+    let script = [b"<script>\n", f.script.as_bytes(), b"\n</script>\n"].concat();
+    check_page(
+        cfg,
+        request_id,
+        &body,
+        &[&script, t::CHECK_DRIVER.as_bytes()],
     )
 }
 
-pub fn render_click_puzzle_widget(
-    secret_key: &str,
-    scope: &[u8],
-    redirect_to: &[u8],
-    error_msg: &[u8],
-    extra: &[u8],
-    now: i64,
-) -> std::io::Result<Vec<u8>> {
-    Ok(render_click_puzzle_widget_from(
-        &issue_click_puzzle_token(secret_key, scope, now)?,
-        redirect_to,
-        error_msg,
-        extra,
-    ))
+/// The page of the slow way.
+pub(crate) fn render_slow_page(
+    cfg: &ChallengeSettings,
+    request_id: &[u8],
+    token: &[u8],
+    redirect: &[u8],
+) -> Vec<u8> {
+    let fields: [(&str, &[u8]); 2] = [("token", token), ("redirect", redirect)];
+    let body = [
+        b"<p id=\"wafio-say\" role=\"status\" data-wafio=\"slow\">One moment, about 10 seconds.</p>\n",
+        &verify_form("", &fields, "")[..],
+    ]
+    .concat();
+    check_page(cfg, request_id, &body, &[t::CHECK_SLOW.as_bytes()])
 }
 
-pub fn render_js_challenge_page(nonce: &[u8], redirect_to: &[u8]) -> Vec<u8> {
-    let body = render_js_challenge_script(nonce, &html_escape(redirect_to), b"");
-    fill_format_template(t::BUILD_JS_CHALLENGE_PAGE_FMT, &[&body])
+/// A page that lets the visitor through by no means of its own: it says why, `name` being the
+/// text's name on a customer's own page.
+pub(crate) fn render_refusal_page(
+    cfg: &ChallengeSettings,
+    request_id: &[u8],
+    name: &str,
+    text: &str,
+    redirect: &[u8],
+) -> Vec<u8> {
+    let mut body =
+        format!("<p id=\"wafio-say\" data-wafio=\"{name}\">{text}</p>\n<p><a href=\"").into_bytes();
+    body.extend_from_slice(&html_escape(redirect));
+    body.extend_from_slice(b"\" data-wafio=\"retry\">Try again</a></p>\n");
+    let page = check_page(cfg, request_id, &body, &[t::CHECK_REFUSED.as_bytes()]);
+    if cfg.check_page().1 {
+        return page;
+    }
+    // The built-in page says that a check is running.
+    use wafio_bytetext::strings::replace_all;
+    let page = replace_all(
+        &page,
+        b"<h1>Checking Your Browser</h1>",
+        b"<h1>The Check Did Not Pass</h1>",
+    );
+    replace_all(
+        &page,
+        b"<p class=\"sub\">We check your browser before the page opens.</p>",
+        b"",
+    )
 }
 
 pub fn render_turnstile_page(site_key: &[u8], nonce: &[u8], redirect_to: &[u8]) -> Vec<u8> {
@@ -1416,85 +1362,6 @@ pub fn render_hcaptcha_page(site_key: &[u8], nonce: &[u8], redirect_to: &[u8]) -
     )
 }
 
-fn assemble_click_page(
-    p: &GeneratedPuzzle,
-    redirect_to: &[u8],
-    error_msg: &[u8],
-    extra: &[u8],
-) -> Vec<u8> {
-    let r = html_escape(redirect_to);
-    fill_format_template(
-        t::CLICK_CHALLENGE_PAGE_TEMPLATE,
-        &[
-            &error_banner_html(error_msg),
-            p.target_label.as_bytes(),
-            &puzzle_grid(&p.cells),
-            VERIFY_ENDPOINT_PATH.as_bytes(),
-            &p.token,
-            &p.sig,
-            &r,
-            extra,
-        ],
-    )
-}
-
-const ADAPTIVE_STAGE2_INPUTS: &[u8] = br#"<input type="hidden" name="ct" value="adaptive"><input type="hidden" name="stage" value="2">"#;
-
-/// The click challenge page from a generated puzzle.
-pub fn render_click_page_from(
-    p: &GeneratedPuzzle,
-    redirect_to: &[u8],
-    error_msg: &[u8],
-) -> Vec<u8> {
-    assemble_click_page(p, redirect_to, error_msg, b"")
-}
-
-pub fn render_click_page(
-    secret_key: &str,
-    scope: &[u8],
-    redirect_to: &[u8],
-    error_msg: &[u8],
-    now: i64,
-) -> std::io::Result<Vec<u8>> {
-    Ok(render_click_page_from(
-        &issue_click_puzzle_token(secret_key, scope, now)?,
-        redirect_to,
-        error_msg,
-    ))
-}
-
-/// The adaptive click challenge page from a generated puzzle.
-pub fn render_adaptive_click_page_from(
-    p: &GeneratedPuzzle,
-    redirect_to: &[u8],
-    error_msg: &[u8],
-) -> Vec<u8> {
-    assemble_click_page(p, redirect_to, error_msg, ADAPTIVE_STAGE2_INPUTS)
-}
-
-pub fn render_adaptive_click_page(
-    secret_key: &str,
-    scope: &[u8],
-    redirect_to: &[u8],
-    error_msg: &[u8],
-    now: i64,
-) -> std::io::Result<Vec<u8>> {
-    Ok(render_adaptive_click_page_from(
-        &issue_click_puzzle_token(secret_key, scope, now)?,
-        redirect_to,
-        error_msg,
-    ))
-}
-
-pub fn render_adaptive_js_page(nonce: &[u8], redirect_to: &[u8]) -> Vec<u8> {
-    let body = render_js_challenge_script(
-        nonce,
-        &html_escape(redirect_to),
-        br#"<input type="hidden" name="ct" value="adaptive">"#,
-    );
-    fill_format_template(t::BUILD_ADAPTIVE_JS_CHALLENGE_PAGE_FMT, &[&body])
-}
-
 pub fn render_simulation_page(redirect_to: &[u8]) -> Vec<u8> {
     let mut r = html_escape(redirect_to);
     if r.is_empty() {
@@ -1503,8 +1370,6 @@ pub fn render_simulation_page(redirect_to: &[u8]) -> Vec<u8> {
     fill_format_template(t::BUILD_SIMULATION_SUCCESS_PAGE_FMT, &[&r])
 }
 
-pub(crate) const ADAPTIVE_STAGE2: &[u8] = ADAPTIVE_STAGE2_INPUTS;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,162 +1377,205 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     const SECRET: &str = "cookie-secret-0123456789abcdef";
 
-    #[test]
-    fn cookie_validates_without_ip_and_rejects_expired_tampered_legacy() {
-        let c = issue_challenge_cookie_with_lifetime(SECRET, b"", 3600, NOW);
-        assert!(verify_challenge_cookie(SECRET, b"", &c, NOW));
-        assert!(!verify_challenge_cookie(
-            SECRET,
-            b"",
-            &issue_challenge_cookie_with_lifetime(SECRET, b"", -60, NOW),
-            NOW
-        ));
-        assert!(!verify_challenge_cookie(
-            "a-different-secret-value-000000",
-            b"",
-            &c,
-            NOW
-        ));
-        assert!(!verify_challenge_cookie(
-            SECRET,
-            b"",
-            &[c.as_slice(), b"x"].concat(),
-            NOW
-        ));
-        assert!(!verify_challenge_cookie(SECRET, b"", b"not-a-cookie", NOW));
-        assert!(!verify_challenge_cookie(
-            SECRET,
-            b"",
-            b"9999999999:1.2.3.4:deadbeef",
-            NOW
-        ));
+    fn visitor() -> Client {
+        Client::new(SECRET, b"Mozilla/5.0", b"198.51.100.7")
     }
 
-    // Round trip: id of 16 hex chars, every cookie unique.
-    #[test]
-    fn cookie_round_trip_and_unique_ids() {
-        for secret in [SECRET, ""] {
-            let c = issue_challenge_cookie_with_lifetime(secret, b"", 3600, NOW);
-            let (id, exp) = decode_challenge_cookie(secret, b"", &c, NOW).unwrap();
-            assert_eq!((id.len(), exp), (16, NOW + 3600), "secret {secret:?}");
-            assert_ne!(
-                issue_challenge_cookie_with_lifetime(secret, b"", 3600, NOW),
-                c,
-                "two cookies minted in the same second must differ"
-            );
+    fn token() -> CheckToken {
+        CheckToken {
+            expiry: NOW + NONCE_LIFETIME,
+            seed: [7; 16],
+            bits: 12,
+            version: Some(7),
+            button: ButtonAsk::InDoubt,
+            own_page: true,
+            renew: Some(b"0123456789abcdef".to_vec()),
+            client: visitor(),
         }
     }
 
-    // The key of the old derivation (a public constant) signs nothing, the 2-part form is gone,
-    // the id is 16 lowercase hex chars.
     #[test]
-    fn cookie_rejects_old_public_key_and_two_part_form() {
-        let exp = (NOW + 3600).to_string();
-        let public = sha256(b"wafio-challenge-v1:");
-        let inst = derive_signing_key("");
-        assert_ne!(public, inst);
-        let sign =
-            |k: &[u8], msg: String| String::from_utf8(sign_message(k, msg.as_bytes())).unwrap();
-        for (name, c) in [
-            (
-                "old 2-part, public key",
-                format!("{exp}:{}", sign(&public, exp.clone())),
-            ),
-            (
-                "3-part, public key",
-                format!(
-                    "{exp}:0123456789abcdef:{}",
-                    sign(&public, format!("{exp}:0123456789abcdef:"))
-                ),
-            ),
-            (
-                "bad id (uppercase)",
-                format!(
-                    "{exp}:0123456789ABCDEF:{}",
-                    sign(&inst, format!("{exp}:0123456789ABCDEF:"))
-                ),
-            ),
-            (
-                "bad id (short)",
-                format!("{exp}:0123:{}", sign(&inst, format!("{exp}:0123:"))),
-            ),
-            (
-                "2-part, instance key",
-                format!("{exp}:{}", sign(&inst, exp.clone())),
-            ),
-            (
-                "4-part",
-                format!(
-                    "{exp}:0123456789abcdef:{}:x",
-                    sign(&inst, format!("{exp}:0123456789abcdef:"))
-                ),
-            ),
-        ] {
-            assert!(
-                !verify_challenge_cookie("", b"", c.as_bytes(), NOW),
-                "{name}"
-            );
-        }
-    }
-
-    // A token or cookie of one app opens no other app, with or without a provider secret_key.
-    #[test]
-    fn macs_are_bound_to_scope() {
-        for secret in ["", SECRET] {
-            let c = issue_challenge_cookie_with_lifetime(secret, b"app-a", 3600, NOW);
-            assert!(
-                verify_challenge_cookie(secret, b"app-a", &c, NOW),
-                "secret {secret:?}"
-            );
-            for other in [&b"app-b"[..], b""] {
-                assert!(!verify_challenge_cookie(secret, other, &c, NOW));
-            }
-            let pow = issue_pow_token(secret, b"app-a", 4, NOW).unwrap();
-            assert!(check_pow_token(secret, b"app-a", &pow, NOW).is_some());
-            assert!(check_pow_token(secret, b"app-b", &pow, NOW).is_none());
-            let p = issue_click_puzzle_token(secret, b"app-a", NOW).unwrap();
-            let csv = expected_puzzle_answer(secret, b"app-a", &p);
-            assert!(click_puzzle_expiry(secret, b"app-b", &p.token, NOW).is_none());
-            assert!(!check_click_puzzle_token(
-                secret,
-                b"app-b",
-                &p.token,
-                &p.sig,
-                csv.as_bytes(),
-                NOW
-            ));
-            assert!(check_click_puzzle_token(
-                secret,
-                b"app-a",
-                &p.token,
-                &p.sig,
-                csv.as_bytes(),
-                NOW
-            ));
-        }
-    }
-
-    /// The clicked-cell CSV a puzzle's sig commits to: the token carries no answer, so try every
-    /// mask (512) against the validator. Exactly one must match.
-    fn expected_puzzle_answer(secret: &str, scope: &[u8], p: &GeneratedPuzzle) -> String {
-        let found: Vec<String> = (0..512u32)
-            .map(|mask| {
-                (0..9)
-                    .filter(|i| mask & (1 << i) != 0)
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .filter(|csv| {
-                check_click_puzzle_token(secret, scope, &p.token, &p.sig, csv.as_bytes(), NOW)
-            })
-            .collect();
+    fn check_and_slow_tokens_round_trip_and_hold_only_for_their_app() {
+        let t = token();
+        let raw = t.issue(SECRET, b"a1");
+        let read = CheckToken::read(SECRET, b"a1", &raw, NOW).unwrap();
         assert_eq!(
-            found.len(),
-            1,
-            "want exactly one accepted mask, got {found:?}"
+            read,
+            CheckToken {
+                client: Client {
+                    ipv6: false,
+                    ..t.client.clone()
+                },
+                ..t.clone()
+            }
         );
-        found.into_iter().next().unwrap()
+        assert_eq!(
+            check_pow_token(SECRET, b"a1", &raw, NOW),
+            Some((b"07070707070707070707070707070707".to_vec(), 12))
+        );
+        assert!(
+            CheckToken::read(SECRET, b"a2", &raw, NOW).is_none(),
+            "other app"
+        );
+        assert!(
+            CheckToken::read("another-secret-0123456789", b"a1", &raw, NOW).is_none(),
+            "other key"
+        );
+        assert!(
+            CheckToken::read(SECRET, b"a1", &raw, NOW + NONCE_LIFETIME + 1).is_none(),
+            "expired"
+        );
+        for i in 0..raw.len() {
+            let mut bad = raw.clone();
+            bad[i] ^= 1;
+            assert!(
+                CheckToken::read(SECRET, b"a1", &bad, NOW).is_none(),
+                "byte {i}"
+            );
+        }
+        let plain = CheckToken {
+            version: None,
+            renew: None,
+            ..t
+        };
+        let read = CheckToken::read(SECRET, b"a1", &plain.issue(SECRET, b"a1"), NOW).unwrap();
+        assert_eq!((read.version, read.renew), (None, None));
+
+        let slow = SlowToken {
+            expiry: NOW + NONCE_LIFETIME,
+            not_before: NOW + 10,
+            renew: None,
+            lower: true,
+            client: visitor(),
+            page_net: b"0011223344556677".to_vec(),
+        };
+        let raw = slow.issue(SECRET, b"a1").unwrap();
+        assert!(raw.starts_with(SlowToken::PREFIX));
+        let read = SlowToken::read(SECRET, b"a1", &raw, NOW).unwrap();
+        assert_eq!((read.not_before, read.lower), (NOW + 10, true));
+        assert_eq!(read.page_net, slow.page_net);
+        assert!(SlowToken::read(SECRET, b"a2", &raw, NOW).is_none());
+        // One kind of token is never read as the other.
+        assert!(CheckToken::read(SECRET, b"a1", &raw, NOW).is_none());
+        assert!(SlowToken::read(SECRET, b"a1", &token().issue(SECRET, b"a1"), NOW).is_none());
+        assert_ne!(raw, slow.issue(SECRET, b"a1").unwrap(), "two of one second");
+    }
+
+    #[test]
+    fn a_cookie_counts_from_its_issue_and_for_no_longer_than_the_setting() {
+        let nobody = Client::default();
+        let read = |lifetime: i64, issued: i64| {
+            let id = b"0123456789abcdef";
+            let raw = issue_cookie(SECRET, b"a1", id, false, &nobody, lifetime, issued);
+            decode_challenge_cookie(SECRET, b"a1", &raw, 600, NOW).is_some()
+        };
+        for (lifetime, issued, taken) in [
+            (600, NOW, true),
+            (600, NOW - 600, true),
+            (600, NOW - 601, false),
+            (601, NOW, false),
+            (i64::from(i32::MAX), NOW - 1, false),
+            // The clock of another server may be ahead by a little.
+            (600, NOW + CLOCK_DIFFERENCE, true),
+            (600, NOW + CLOCK_DIFFERENCE + 1, false),
+            (600, NOW + 86_400, false),
+        ] {
+            assert_eq!(read(lifetime, issued), taken, "{lifetime} from {issued}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_names_its_worth_user_agent_and_networks() {
+        for (ip, ipv6) in [(&b"198.51.100.7"[..], false), (b"2001:db8:1:2::1", true)] {
+            let client = Client::new(SECRET, b"Mozilla/5.0", ip);
+            assert_eq!(client.ipv6, ipv6);
+            let raw = issue_cookie(SECRET, b"a1", b"0123456789abcdef", true, &client, 600, NOW);
+            let c = decode_challenge_cookie(SECRET, b"a1", &raw, 600, NOW).unwrap();
+            assert_eq!(
+                (c.issued, c.expiry, c.lower, c.id.as_slice()),
+                (NOW, NOW + 600, true, &b"0123456789abcdef"[..])
+            );
+            let (own, other) = if ipv6 {
+                (&c.net6, &c.net4)
+            } else {
+                (&c.net4, &c.net6)
+            };
+            assert_eq!((own, other.as_slice()), (&client.net, &b"-"[..]));
+            assert_eq!(c.ua, client.ua);
+            assert!(decode_challenge_cookie(SECRET, b"a2", &raw, 600, NOW).is_none());
+            assert!(decode_challenge_cookie(SECRET, b"a1", &raw, 600, NOW + 601).is_none());
+            assert!(
+                decode_challenge_cookie(SECRET, b"a1", &token().issue(SECRET, b"a1"), 600, NOW)
+                    .is_none()
+            );
+        }
+        // The /16 and the /48 are the network, so an address next door is the same visitor.
+        let near = |a: &[u8], b: &[u8]| {
+            Client::new(SECRET, b"u", a).net == Client::new(SECRET, b"u", b).net
+        };
+        assert!(near(b"198.51.100.7", b"198.51.9.9"));
+        assert!(!near(b"198.51.100.7", b"198.52.100.7"));
+        assert!(near(b"2001:db8:1:2::1", b"2001:db8:1:ffff::9"));
+        assert!(!near(b"2001:db8:1::1", b"2001:db8:2::1"));
+        let nobody = issue_challenge_cookie(SECRET, b"", NOW);
+        assert_ne!(
+            nobody,
+            issue_challenge_cookie(SECRET, b"", NOW),
+            "own ID each"
+        );
+    }
+
+    #[test]
+    fn built_in_pages_of_any_release_are_not_the_customers_own() {
+        let settings = |type_: &str, js: &str, click: &str| ChallengeSettings {
+            type_: type_.into(),
+            custom_js_challenge_html: js.into(),
+            custom_click_puzzle_html: click.into(),
+            ..Default::default()
+        };
+        let stock = t::STOCK_JS_CHALLENGE_HTML;
+        let built_in = (stock, false);
+        let v2_3 = include_str!("../tests/data/js_challenge_v2.3.0.html");
+        let puzzle = include_str!("../tests/data/click_puzzle_v2.3.0.html");
+        for (name, js) in [
+            ("empty", String::new()),
+            ("this release", stock.to_string()),
+            ("v2.3.0", v2_3.to_string()),
+            ("v2.3.0 with space around it", format!("\n  {v2_3}\n\n")),
+        ] {
+            for type_ in ["js_challenge", "adaptive", "click_puzzle"] {
+                let c = settings(type_, &js, puzzle);
+                assert_eq!(c.check_page(), built_in, "{name} {type_}");
+            }
+        }
+        // A changed text is the customer's, served as stored.
+        for own in [
+            "<p>{{WAFIO_INJECT}}</p>".to_string(),
+            format!("{v2_3}<!-- ours -->"),
+        ] {
+            let c = settings("js_challenge", &own, "");
+            assert_eq!(c.check_page(), (own.as_str(), true));
+        }
+        // A customer's puzzle page stands only for the type with a button.
+        let click = settings("click_puzzle", stock, "<h1>ours</h1>");
+        assert_eq!(click.check_page(), ("<h1>ours</h1>", true));
+        assert_eq!(
+            settings("adaptive", stock, "<h1>ours</h1>").check_page(),
+            built_in
+        );
+        let changed = format!("{puzzle}<!-- ours -->");
+        assert!(settings("click_puzzle", v2_3, &changed).check_page().1);
+    }
+
+    #[test]
+    fn page_status_is_200_unless_403() {
+        for (stored, want) in [(0, 200), (200, 200), (403, 403), (500, 200)] {
+            let c = ChallengeSettings {
+                page_status: stored,
+                ..Default::default()
+            };
+            assert_eq!(c.check_page_status(), want, "{stored}");
+        }
     }
 
     #[test]
@@ -1695,48 +1603,15 @@ mod tests {
     #[test]
     fn pages_escape_redirect() {
         let payload = b"/\"><script>alert(1)</script>";
-        let p = issue_click_puzzle_token_from("secret-0123456789abcdef", b"", [7; 16], NOW);
         for page in [
-            render_js_challenge_page(b"nonce", payload),
-            render_adaptive_js_page(b"nonce", payload),
             render_turnstile_page(b"sitekey", b"nonce", payload),
             render_simulation_page(payload),
-            render_click_page_from(&p, payload, b""),
         ] {
             assert!(!wafio_bytetext::strings::contains(
                 &page,
                 b"\"><script>alert(1)"
             ));
         }
-    }
-
-    #[test]
-    fn pow_token_generation_and_validation() {
-        let tok = issue_pow_token(SECRET, b"", 12, NOW).unwrap();
-        let (salt, diff) = check_pow_token(SECRET, b"", &tok, NOW).unwrap();
-        assert!(!salt.is_empty());
-        assert_eq!(diff, 12);
-        let mut tampered = tok.clone();
-        tampered[0] = if tampered[0] == b'a' { b'b' } else { b'a' };
-        assert!(check_pow_token(SECRET, b"", &tampered, NOW).is_none());
-        assert!(check_pow_token("wrong", b"", &tok, NOW).is_none());
-        assert!(check_pow_token(SECRET, b"", &tok, NOW + 301).is_none());
-    }
-
-    #[test]
-    fn pow_token_rejects_extra_colons_and_old_mac_input() {
-        let tok = issue_pow_token(SECRET, b"app", 4, NOW).unwrap();
-        assert!(check_pow_token(SECRET, b"app", &[tok.as_slice(), b":x"].concat(), NOW).is_none());
-        // A MAC computed without the scope suffix (the previous input) is not valid.
-        let p: Vec<&[u8]> = tok.split(|&c| c == b':').collect();
-        let body = [p[0], b":", p[1], b":", p[2]].concat();
-        let old = [
-            body.clone(),
-            b":".to_vec(),
-            sign_message(&derive_signing_key(SECRET), &body),
-        ]
-        .concat();
-        assert!(check_pow_token(SECRET, b"app", &old, NOW).is_none());
     }
 
     #[test]
@@ -1752,240 +1627,12 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_scoring_and_submission() {
-        let clean = BrowserSignals {
-            duration_ms: 150,
-            user_agent: b"Mozilla/5.0 Chrome/120".to_vec(),
-            ..Default::default()
-        };
-        let (score, bot, reasons) = score_browser_signals(Some(&clean));
-        assert_eq!((score, bot, reasons.len()), (0, false, 0));
-        let stealth = BrowserSignals {
-            cdp_detected: true,
-            prototype_tampered: true,
-            software_renderer: true,
-            ..Default::default()
-        };
-        let (score, bot, reasons) = score_browser_signals(Some(&stealth));
-        assert!(bot && score >= 100 && reasons.len() > 1);
-
-        let tok = issue_pow_token(SECRET, b"", 8, NOW).unwrap();
-        let (salt, _) = check_pow_token(SECRET, b"", &tok, NOW).unwrap();
-        let sol = (0..1_000_000)
-            .find(|&s| check_pow_solution(&salt, s, 8))
-            .unwrap();
-        let tel = crate::crypto::encode_base64(
-            crate::crypto::B64::Std,
-            br#"{"wd":false,"dur":150,"ua":"Mozilla Chrome/1"}"#,
-        );
-        let (ok, bot, _, _) = verify_challenge_submission(
-            SECRET,
-            b"",
-            &tok,
-            sol.to_string().as_bytes(),
-            &tel,
-            b"0",
-            NOW,
-        );
-        assert!(ok && !bot);
-        let (ok, ..) = verify_challenge_submission(
-            SECRET,
-            b"",
-            &tok,
-            (sol + 1).to_string().as_bytes(),
-            b"",
-            b"0",
-            NOW,
-        );
-        assert!(!ok || check_pow_solution(&salt, sol + 1, 8));
-        let bad =
-            crate::crypto::encode_base64(crate::crypto::B64::RawStd, br#"{"cdp":true,"pt":true}"#);
-        let (ok, bot, _, reasons) = verify_challenge_submission(
-            SECRET,
-            b"",
-            &tok,
-            sol.to_string().as_bytes(),
-            &bad,
-            b"0",
-            NOW,
-        );
-        assert!(ok && bot && !reasons.is_empty());
-        // Wrong field type: the telemetry does not decode and is ignored.
-        let typed = crate::crypto::encode_base64(crate::crypto::B64::Std, br#"{"cdp":1}"#);
-        let (_, bot, score, _) = verify_challenge_submission(
-            SECRET,
-            b"",
-            &tok,
-            sol.to_string().as_bytes(),
-            &typed,
-            b"0",
-            NOW,
-        );
-        assert!(!bot && score == 0);
-    }
-
-    // A 3-part nonce (what turnstile/hcaptcha pages embed) is not a PoW token: it never
-    // verifies, with or without telemetry.
-    #[test]
-    fn submission_rejects_non_pow_tokens() {
-        let nonce = issue_challenge_nonce(SECRET, NOW).unwrap();
-        let pow0 = format!("salt:{}:0", NOW + 60);
-        let signed0 = format!(
-            "{pow0}:{}",
-            String::from_utf8(sign_message(
-                &derive_signing_key(SECRET),
-                format!("{pow0}:").as_bytes()
-            ))
-            .unwrap()
-        );
-        for (name, tok) in [
-            ("3-part nonce", nonce.clone()),
-            ("nonce with proof", [nonce.as_slice(), b"|x"].concat()),
-            ("empty", Vec::new()),
-            ("difficulty 0 signed", signed0.into_bytes()),
-        ] {
-            for tel in [&b""[..], b"e30="] {
-                for hless in [&b"0"[..], b"1"] {
-                    let (ok, ..) =
-                        verify_challenge_submission(SECRET, b"", &tok, b"", tel, hless, NOW);
-                    assert!(!ok, "{name} (telemetry {tel:?}) verified");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn click_puzzle_round_trip() {
-        let p = issue_click_puzzle_token_from(SECRET, b"", [1; 16], NOW);
-        let mask: Vec<String> = p
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                p.target_label.starts_with(c.color) && p.target_label.contains(c.shape)
-            })
-            .map(|(i, _)| i.to_string())
-            .collect();
-        let v = |sig: &[u8], csv: &[u8], now| {
-            check_click_puzzle_token(SECRET, b"", &p.token, sig, csv, now)
-        };
-        assert!(v(&p.sig, mask.join(", ").as_bytes(), NOW));
-        assert!(!v(&p.sig, b"9", NOW));
-        assert!(!v(&p.sig, mask.join(",").as_bytes(), NOW + 301));
-        assert_eq!(expected_puzzle_answer(SECRET, b"", &p), mask.join(","));
-    }
-
-    #[test]
-    fn click_puzzle_token_carries_no_answer() {
-        for _ in 0..50 {
-            let p = issue_click_puzzle_token(SECRET, b"app", NOW).unwrap();
-            let mut parts: Vec<Vec<u8>> =
-                p.token.split(|&c| c == b'|').map(<[u8]>::to_vec).collect();
-            assert!(
-                parts.len() == 5 && parts[0].len() == 32 && parts[4].len() == 64,
-                "token shape: {:?}",
-                String::from_utf8_lossy(&p.token)
-            );
-            let csv = expected_puzzle_answer(SECRET, b"app", &p);
-            assert!(!csv.is_empty(), "the answer clicks at least one cell");
-            let v = |csv: &str| {
-                check_click_puzzle_token(SECRET, b"app", &p.token, &p.sig, csv.as_bytes(), NOW)
-            };
-            assert!(
-                v(&format!("{csv},{csv}")),
-                "duplicate indices of the right cells"
-            );
-            for bad in [
-                format!("{csv},9"),
-                format!("{csv},-1"),
-                format!("{csv},x"),
-                "1,".repeat(100),
-            ] {
-                assert!(!v(&bad), "clicked {bad:?} accepted");
-            }
-            // tmac covers the expiry: a tampered token is not authentic.
-            parts[3] = b"ffffffffff".to_vec();
-            assert!(click_puzzle_expiry(SECRET, b"app", &parts.join(&b'|'), NOW).is_none());
-        }
-        let a = issue_click_puzzle_token(SECRET, b"", NOW).unwrap();
-        let b = issue_click_puzzle_token(SECRET, b"", NOW).unwrap();
-        let csv = expected_puzzle_answer(SECRET, b"", &a);
-        assert!(
-            !check_click_puzzle_token(SECRET, b"", &b.token, &a.sig, csv.as_bytes(), NOW),
-            "sig of one token validated another"
-        );
-    }
-
-    #[test]
-    fn click_puzzle_token_expiry_rejects_expired_and_malformed() {
-        let p = issue_click_puzzle_token(SECRET, b"", NOW).unwrap();
-        assert_eq!(
-            click_puzzle_expiry(SECRET, b"", &p.token, NOW),
-            Some(NOW + 300)
-        );
-        assert_eq!(click_puzzle_expiry(SECRET, b"", &p.token, NOW + 301), None);
-        let t = String::from_utf8(p.token.clone()).unwrap();
-        let fields: Vec<&str> = t.split('|').collect();
-        for (name, bad) in [
-            ("empty", String::new()),
-            ("4 fields", fields[..4].join("|")),
-            ("6 fields", format!("{t}|x")),
-            ("no tmac", t[..t.rfind('|').unwrap() + 1].to_string()),
-            (
-                "old format",
-                "00112233445566778899aabbccddeeff|red|star|01ff|ffffffff".to_string(),
-            ),
-        ] {
-            assert!(
-                click_puzzle_expiry(SECRET, b"", bad.as_bytes(), NOW).is_none(),
-                "{name} accepted"
-            );
-        }
-    }
-
-    // The cells come from an HMAC-keyed seed.
-    #[test]
-    fn click_puzzle_grid_needs_the_key_not_just_the_seed() {
-        let key = derive_signing_key(SECRET);
-        for i in 0..20u8 {
-            let seed = [i + 1; 16];
-            let p = issue_click_puzzle_token_from(SECRET, b"app-a", seed, NOW);
-            let cells = |rng_seed: i64| {
-                layout_click_grid(&mut SeededRng::new(rng_seed))
-                    .2
-                    .iter()
-                    .map(|c| (c.shape, c.color))
-                    .collect::<Vec<_>>()
-            };
-            let shown: Vec<_> = p.cells.iter().map(|c| (c.shape, c.color)).collect();
-            // The raw token seed (the old derivation) must not give the shown cells.
-            assert_ne!(
-                cells(i64::from_be_bytes(seed[..8].try_into().unwrap())),
-                shown
-            );
-            // Documented derivation: first 8 bytes of HMAC-SHA256(key, "cpgrid:<scope>:<seedHex>").
-            let mac = hmac_sha256(&key, &[b"cpgrid:app-a:", &hex_encode(&seed)]);
-            assert_eq!(
-                cells(i64::from_be_bytes(mac[..8].try_into().unwrap())),
-                shown
-            );
-        }
-    }
-
-    // Oversized values are refused before any split or MAC.
-    #[test]
     fn parsers_reject_huge_inputs() {
         let huge_token = b"a:".repeat(4 << 20);
         let huge_cookie = b"a:".repeat(8 << 10);
-        let huge_puzzle = b"a|".repeat(4 << 20);
         assert!(check_pow_token(SECRET, b"", &huge_token, NOW).is_none());
-        assert!(decode_challenge_cookie(SECRET, b"", &huge_cookie, NOW).is_none());
-        assert!(click_puzzle_expiry(SECRET, b"", &huge_puzzle, NOW).is_none());
-        let p = issue_click_puzzle_token(SECRET, b"", NOW).unwrap();
-        let huge_csv = b"1,".repeat(4 << 20);
-        assert!(!check_click_puzzle_token(
-            SECRET, b"", &p.token, &p.sig, &huge_csv, NOW
-        ));
+        assert!(SlowToken::read(SECRET, b"", &huge_token, NOW).is_none());
+        assert!(decode_challenge_cookie(SECRET, b"", &huge_cookie, 600, NOW).is_none());
         // Exactly at the caps a well-formed value still parses past the length check.
         assert!(check_pow_token(SECRET, b"", &b"x".repeat(MAX_TOKEN_BYTES), NOW).is_none());
     }
@@ -2020,6 +1667,23 @@ mod tests {
             b"<BODY>aI\n</BODY>"
         );
         assert_eq!(fill_custom_page(b"a", b"{{X}}", b"I"), b"a\nI");
+        // Once, and not inside a comment.
+        assert_eq!(
+            fill_custom_page(b"<!-- {{X}} --><p>{{X}}</p>{{X}}", b"{{X}}", b"I"),
+            b"<!-- {{X}} --><p>I</p>{{X}}"
+        );
+        assert_eq!(
+            fill_custom_page(b"<!--{{X}}--></body>", b"{{X}}", b"I"),
+            b"<!--{{X}}-->I\n</body>"
+        );
+        // Letters that change their length in lower case move nothing.
+        for letter in ["\u{130}", "\u{23a}"] {
+            let letters = letter.repeat(40);
+            assert_eq!(
+                fill_custom_page(format!("{letters}</Body>").as_bytes(), b"{{X}}", b"I"),
+                format!("{letters}I\n</Body>").into_bytes()
+            );
+        }
         assert_eq!(
             quote_literal(b"a\"b\\\n\x01\xff\xe2\x80\xa8"),
             b"\"a\\\"b\\\\\\n\\x01\\xff\\u2028\""
@@ -2036,13 +1700,13 @@ mod tests {
                 && c.cookie_ttl_sec == 3600
         );
         assert_eq!(c.good_bot_matchers.len(), 2);
-        assert!(c.matches_good_bot(b"xx CURL{2} yy"));
-        assert!(c.matches_good_bot(b"Mozilla/5.0 FooBot"));
-        assert!(!c.matches_good_bot(b""));
+        assert!(c.matches_good_bot(b"xx CURL{2} yy", |_| true));
+        assert!(c.matches_good_bot(b"Mozilla/5.0 FooBot", |_| true));
+        assert!(!c.matches_good_bot(b"", |_| true));
         assert!(ChallengeSettings::from_rules_json(br#"{"enabled":"yes"}"#).is_none());
         assert!(ChallengeSettings::from_rules_json(br#"{"cookie_ttl_sec":1.5}"#).is_none());
         let d = ChallengeSettings::from_rules_json(b"null").unwrap();
-        assert!(d.matches_good_bot(b"Mozilla/5.0 (compatible; Googlebot/2.1)"));
+        assert!(d.matches_good_bot(b"Mozilla/5.0 (compatible; Googlebot/2.1)", |_| true));
     }
 
     // Regexp semantics: ASCII \b \d \s, repeat limits.
@@ -2058,16 +1722,16 @@ mod tests {
         };
         let c = cfg(&["\\bbot\\b", "MyBot\\d", "Bot\\sX", "^x{1001}"]);
         assert_eq!(c.good_bot_matchers.len(), 3);
-        assert!(c.matches_good_bot("ébot/1.0".as_bytes()));
-        assert!(!c.matches_good_bot("MyBot١".as_bytes()));
+        assert!(c.matches_good_bot("ébot/1.0".as_bytes(), |_| true));
+        assert!(!c.matches_good_bot("MyBot١".as_bytes(), |_| true));
         let ws = cfg(&["Bot\\sX"]);
         assert!(
-            ws.matches_good_bot(b"Bot X")
-                && !ws.matches_good_bot("Bot\u{a0}X".as_bytes())
-                && !ws.matches_good_bot(b"Bot\x0bX")
+            ws.matches_good_bot(b"Bot X", |_| true)
+                && !ws.matches_good_bot("Bot\u{a0}X".as_bytes(), |_| true)
+                && !ws.matches_good_bot(b"Bot\x0bX", |_| true)
         );
-        assert!(!c.matches_good_bot("x".repeat(1001).as_bytes()));
-        assert!(c.matches_good_bot(b"a\xffbot"));
+        assert!(!c.matches_good_bot("x".repeat(1001).as_bytes(), |_| true));
+        assert!(c.matches_good_bot(b"a\xffbot", |_| true));
         for (pat, ok) in [
             ("(a{30}){40}", false),
             ("(b{30}){33}", true),

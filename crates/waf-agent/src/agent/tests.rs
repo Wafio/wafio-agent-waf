@@ -30,6 +30,8 @@ struct FakeProxy {
     session: Mutex<Vec<Vec<Vec<String>>>>,
     /// What the proxy counts, by app.
     counted: Mutex<HashMap<String, CompressionCounters>>,
+    /// The connection limit of each bundle that was applied.
+    limits: Mutex<Vec<Option<usize>>>,
     fail: Mutex<Option<String>>,
     /// What an apply that fails with `BIND_ERROR` says it could not bind.
     unbound: Mutex<Option<(String, std::io::ErrorKind)>>,
@@ -38,7 +40,24 @@ struct FakeProxy {
 
 impl RouteSink for FakeProxy {
     fn apply(&self, apps: Vec<AppSpec>) -> Result<(), String> {
-        if let Some(e) = self.fail.lock().unwrap().clone() {
+        // An address can only fail to bind while an app of the bundle names it.
+        let named = |address: &str| {
+            apps.iter().any(|a| match &a.tls {
+                Some(t) => t.listen == address || t.redirect_listen.as_deref() == Some(address),
+                None => {
+                    let host = if a.listen_host.is_empty() {
+                        "0.0.0.0"
+                    } else {
+                        &a.listen_host
+                    };
+                    format!("{host}:{}", a.listen_port) == address
+                }
+            })
+        };
+        if let Some(e) = self.fail.lock().unwrap().clone()
+            && (e != wafio_proxy::listeners::BIND_ERROR
+                || (self.unbound.lock().unwrap().as_ref()).is_none_or(|(a, _)| named(a)))
+        {
             return Err(e);
         }
         self.applied.lock().unwrap().push(
@@ -86,6 +105,10 @@ impl RouteSink for FakeProxy {
     fn compression_counters(&self, app_id: &str) -> Option<CompressionCounters> {
         self.counted.lock().unwrap().get(app_id).copied()
     }
+
+    fn set_connection_limit(&self, own: Option<usize>) {
+        self.limits.lock().unwrap().push(own);
+    }
 }
 
 fn agent() -> (Arc<Agent>, Arc<FakeProxy>, Arc<Ready>) {
@@ -109,7 +132,123 @@ fn apply(a: &Agent, json: &str, generation: i64) -> Result<(), BundleError> {
     a.install_bundle(&b)
 }
 
+/// Whether the control plane hears that the settings of the app were refused.
+fn app_refused(a: &Agent, app_id: &str) -> bool {
+    a.edge_statuses(true)
+        .iter()
+        .filter(|s| s.app_id == app_id)
+        .any(|s| s.features.iter().any(|f| f.feature == "app"))
+}
+
 const APP: &str = r#"{"app_id":"a1","listen_host":"127.0.0.1","listen_port":18080,"upstream":"http://127.0.0.1:9000","mode":"monitor"}"#;
+
+#[test]
+fn a_misspelled_name_of_a_rule_is_said_once_with_the_rule_and_the_right_spelling() {
+    let rule = CustomGuiRule {
+        id: "r1".into(),
+        name: "keep out".into(),
+        enabled: true,
+        conditions: vec![wafio_engine_rules::RuleCondition {
+            field: "path".into(),
+            operator: "CONTAINS".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let disabled = CustomGuiRule {
+        id: "r2".into(),
+        enabled: false,
+        ..rule.clone()
+    };
+    let mut seen = HashSet::new();
+    let rules = [rule, disabled];
+    assert_eq!(
+        new_spelling_notes(&mut seen, "app1", &rules, &[]),
+        [
+            r#"app "app1": rule "keep out" (r1): operator "CONTAINS" is unknown, so the condition never holds: write "contains""#
+        ]
+    );
+    assert!(new_spelling_notes(&mut seen, "app1", &rules, &[]).is_empty());
+}
+
+#[test]
+fn a_bundle_with_a_misspelled_rule_has_it_said() {
+    let (a, _, _) = agent();
+    let rule = r#"{"id":"r1","name":"keep out","enabled":true,"action":"block","conditions":[{"field":"path","operator":"CONTAINS","value":"/x"}]}"#;
+    let app = APP.replacen('{', &format!(r#"{{"custom_gui_rules":[{rule}],"#), 1);
+    apply(
+        &a,
+        &format!(r#"{{"agent_id":"x","project_id":"p1","apps":[{app}]}}"#),
+        3,
+    )
+    .unwrap();
+    assert_eq!(a.state.lock().unwrap().spelling_notes.len(), 1);
+}
+
+#[test]
+fn a_user_agent_list_that_is_not_used_is_said_once_for_each_change_of_the_list() {
+    let (a, _, _) = agent();
+    let rules = |block: &str| {
+        format!(
+            r#"{{"bot_protection":{{"enabled":true,"mode":"block","ua_blocklist":[{block}]}}}}"#
+        )
+    };
+    let said = |project: &str, own: Option<&str>, generation: i64| {
+        let app = own.map_or_else(
+            || APP.to_string(),
+            |own| APP.replacen('{', &format!(r#"{{"rules_json":{own},"#), 1),
+        );
+        let bundle = format!(
+            r#"{{"agent_id":"x","project_id":"p1","rules_json":{project},"apps":[{app}]}}"#
+        );
+        let (applied, lines) = logged(|| apply(&a, &bundle, generation));
+        applied.unwrap();
+        (lines.lines())
+            .filter(|line| line.contains("bot_protection"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // The list of an app that has its own policy, with the app named.
+    let wrong = rules(r#""evil(bot""#);
+    let lines = said("{}", Some(&wrong), 1);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(
+        r#"app "a1": bot_protection.ua_blocklist: the pattern "evil(bot" does not compile"#
+    ));
+    assert!(lines[0].len() < 300, "{lines:?}");
+    assert!(said("{}", Some(&wrong), 2).is_empty());
+    assert_eq!(said("{}", Some(&rules(r#""evil(bot","curl""#)), 3).len(), 1);
+    assert!(said("{}", Some(&rules(r#""curl""#)), 4).is_empty());
+
+    // The list of the project's policy, which an app without its own shares: one line.
+    let lines = said(&wrong, None, 5);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].contains("app \"a1\""), "{lines:?}");
+    assert!(said(&wrong, None, 6).is_empty());
+}
+
+#[test]
+fn the_connection_limit_of_a_bundle_goes_to_the_proxy_also_when_its_routes_are_refused() {
+    let (a, proxy, _) = agent();
+    for (generation, json) in [
+        r#"{"max_connections":12000}"#,
+        r#"{}"#,
+        r#"{"max_connections":50}"#,
+        r#"{"max_connections":null}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&a, json, generation as i64 + 1).unwrap();
+    }
+    *proxy.fail.lock().unwrap() = Some("refused".to_string());
+    assert!(apply(&a, r#"{"max_connections":2000}"#, 9).is_err());
+    assert_eq!(
+        *proxy.limits.lock().unwrap(),
+        [Some(12_000), None, None, None, Some(2000)]
+    );
+}
 
 #[test]
 fn first_bundle_applies_and_signals_ready() {
@@ -291,16 +430,15 @@ fn the_bundle_address_of_an_app_served_over_https_is_not_checked() {
             "duplicate listener in WAF bundle".into()
         ))
     );
-    assert_eq!(
-        apply(&plain, &bundle_of(&[app_json(SHOP, 70000, None)]), 1),
-        Err(BundleError::Apply(
-            "failed to bind WAF route listener".into()
-        ))
+    apply(&plain, &bundle_of(&[app_json(SHOP, 70000, None)]), 1).unwrap();
+    assert!(
+        app_refused(&plain, SHOP),
+        "no port, so the app is not served"
     );
 }
 
 #[test]
-fn an_entry_that_fails_a_check_refuses_the_whole_bundle_and_the_previous_one_serves_on() {
+fn an_entry_that_fails_a_check_keeps_only_that_app_out() {
     let (a, proxy, _dir) = agent_with_keys();
     let good = tls_object("shop.example.com", CERT, &"ab".repeat(32));
     let shop = app_json(SHOP, 18080, Some(&good));
@@ -311,26 +449,18 @@ fn an_entry_that_fails_a_check_refuses_the_whole_bundle_and_the_previous_one_ser
         18081,
         Some(&good.replace("shop.example.com", "*.example.com")),
     );
-    let (refused, lines) = logged(|| apply(&a, &bundle_of(&[shop.clone(), bad]), 2));
-    assert_eq!(
-        refused,
-        Err(BundleError::Apply("invalid TLS site settings".into()))
-    );
-    assert_eq!(
-        proxy.applied.lock().unwrap().len(),
-        1,
-        "the proxy was not asked"
-    );
-    assert_eq!(a.generation().0, 1);
+    let (taken, lines) = logged(|| apply(&a, &bundle_of(&[shop.clone(), bad]), 2));
+    assert_eq!(taken, Ok(()));
+    assert!(app_refused(&a, BLOG) && !app_refused(&a, SHOP));
+    assert_eq!(proxy.applied.lock().unwrap().len(), 2);
+    assert_eq!(a.generation().0, 2);
     assert_eq!(a.app_ids(), [SHOP]);
     assert!(lines.contains(BLOG) && lines.contains("hosts"), "{lines}");
 
     // An app id that is no UUID cannot name files either.
     let named = app_json("shop", 18082, Some(&good));
-    assert_eq!(
-        apply(&a, &bundle_of(&[shop, named]), 3),
-        Err(BundleError::Apply("invalid TLS site settings".into()))
-    );
+    apply(&a, &bundle_of(&[shop, named]), 3).unwrap();
+    assert!(app_refused(&a, "shop"));
 }
 
 #[test]
@@ -381,6 +511,86 @@ fn a_refusal_for_an_address_that_cannot_be_bound_is_told_apart() {
             "duplicate listener in WAF bundle".into()
         ))
     );
+}
+
+#[test]
+fn an_https_app_whose_new_address_is_taken_keeps_its_old_ones_and_takes_the_rest() {
+    let (a, proxy, _dir) = agent_with_keys();
+    let f = fixture();
+    let tls = |listen: &str, redirect: &str, host: &str| {
+        format!(
+            r#"{{"listen":"{listen}","redirect_listen":"{redirect}","hosts":["{host}"],"source":"uploaded","certificate_id":"{CERT}","leaf_sha256":"{}"}}"#,
+            f.ec.leaf
+        )
+    };
+    let bundle = |listen: &str, redirect: &str, host: &str| {
+        bundle_of(&[app_json(SHOP, 18080, Some(&tls(listen, redirect, host)))])
+    };
+    let taken = |address: &str| {
+        *proxy.fail.lock().unwrap() = Some(wafio_proxy::listeners::BIND_ERROR.into());
+        *proxy.unbound.lock().unwrap() = Some((address.into(), std::io::ErrorKind::AddrInUse));
+    };
+    let served = || {
+        proxy.tls.lock().unwrap().last().unwrap()[0]
+            .clone()
+            .unwrap()
+    };
+    apply(
+        &a,
+        &bundle("127.0.0.1:18443", "127.0.0.1:18081", "old.example.com"),
+        1,
+    )
+    .unwrap();
+
+    // The HTTPS address is taken: the redirect address moves, the HTTPS one waits.
+    taken("127.0.0.1:19443");
+    assert!(
+        apply(
+            &a,
+            &bundle("127.0.0.1:19443", "127.0.0.1:19081", "new.example.com"),
+            2
+        )
+        .is_err()
+    );
+    let site = served();
+    assert_eq!(site.listen, "127.0.0.1:18443");
+    assert_eq!(site.redirect_listen.as_deref(), Some("127.0.0.1:19081"));
+    assert_eq!(site.hosts, ["new.example.com"]);
+    assert!(app_refused(&a, SHOP));
+
+    // The redirect address is taken: the one the app ran with stays.
+    taken("127.0.0.1:20081");
+    assert!(
+        apply(
+            &a,
+            &bundle("127.0.0.1:18443", "127.0.0.1:20081", "third.example.com"),
+            3
+        )
+        .is_err()
+    );
+    let site = served();
+    assert_eq!(site.redirect_listen.as_deref(), Some("127.0.0.1:19081"));
+    assert_eq!(site.hosts, ["third.example.com"]);
+    assert_eq!(
+        a.tls_apps()[0].1.redirect_listen.as_deref(),
+        Some("127.0.0.1:19081")
+    );
+}
+
+#[test]
+fn an_app_that_was_to_turn_to_https_on_a_taken_address_stays_on_http_with_its_new_settings() {
+    let (a, proxy, _dir) = agent_with_keys();
+    apply(&a, &bundle_of(&[app_json(SHOP, 18080, None)]), 1).unwrap();
+
+    *proxy.fail.lock().unwrap() = Some(wafio_proxy::listeners::BIND_ERROR.into());
+    *proxy.unbound.lock().unwrap() = Some(("0.0.0.0:443".into(), std::io::ErrorKind::AddrInUse));
+    let tls = tls_object("shop.example.com", CERT, &"ab".repeat(32));
+    let second = app_json(SHOP, 18080, Some(&tls)).replace("monitor", "block");
+    assert!(apply(&a, &bundle_of(&[second]), 2).is_err());
+    let applied = proxy.applied.lock().unwrap().last().unwrap().clone();
+    assert_eq!(applied, [(SHOP.to_string(), 18080, "block".to_string())]);
+    assert!(proxy.tls.lock().unwrap().last().unwrap()[0].is_none());
+    assert!(app_refused(&a, SHOP));
 }
 
 /// Everything the process logs at `info` and above while the tests run, which `capture_logs`
@@ -478,6 +688,34 @@ fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
 }
 
 #[test]
+fn crawler_ranges_of_the_bundle_are_loaded() {
+    let (a, _, _) = agent();
+    apply(
+        &a,
+        &format!(
+            r#"{{"agent_id":"x","project_id":"p1","apps":[{APP}],"googlebot_cidrs":["66.249.64.0/27","2001:4860:4801::/48"],"bingbot_cidrs":["157.55.39.0/24"]}}"#
+        ),
+        1,
+    )
+    .unwrap();
+    for (crawler, address) in [
+        (Crawler::Googlebot, "157.55.39.1"),
+        (Crawler::Googlebot, "2001:db8::5"),
+        (Crawler::Bingbot, "66.249.64.5"),
+    ] {
+        assert_eq!(
+            a.good_bots.crawler_address(crawler, address.as_bytes()),
+            Some(false)
+        );
+    }
+    assert_eq!(
+        a.good_bots
+            .crawler_address(Crawler::Googlebot, b"2001:4860:4801::1"),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_default_bundle_logs_no_line_about_a_missing_engine() {
     let (a, _, _) = agent();
     let ((), lines) = logged(|| {
@@ -521,20 +759,8 @@ fn bundle_level_refusals_use_the_wire_texts() {
             "duplicate app in WAF bundle",
         ),
         (
-            r#"{"apps":[{"app_id":"a","upstream":""}]}"#,
-            "invalid app route in WAF bundle",
-        ),
-        (
-            r#"{"apps":[{"app_id":"a","upstream":"ftp://u"}]}"#,
-            "invalid app route in WAF bundle",
-        ),
-        (
             r#"{"apps":[{"app_id":"a","upstream":"http://u","listen_port":80},{"app_id":"b","upstream":"http://u","listen_port":80,"listen_host":"0.0.0.0"}]}"#,
             "duplicate listener in WAF bundle",
-        ),
-        (
-            r#"{"apps":[{"app_id":"a","upstream":"http://u","listen_port":70000}]}"#,
-            "failed to bind WAF route listener",
         ),
         (
             r#"{"rules_json":{"Thresholds":{"block":100},"thresholds":{"block":110}}}"#,
@@ -604,12 +830,10 @@ fn stores_survive_reloads_and_unblock_reaches_every_store() {
     let e2 = a.app_executor("a2").unwrap();
     assert_eq!(e2.analyze.request_body_limit, 120 << 10, "app rules");
     let shared = a.stores(None).unwrap();
-    s1.block.record_block(b"k");
-    s1.block
-        .set_block_until(b"k", SystemTime::now() + std::time::Duration::from_secs(60));
-    shared
-        .block
-        .set_block_until(b"k", SystemTime::now() + std::time::Duration::from_secs(60));
+    s1.block.record_block(b"k", None);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    s1.block.set_block_until(b"k", until);
+    shared.block.set_block_until(b"k", until);
     apply(&a, &two, 2).unwrap();
     let s1b = a.stores(Some("a1")).unwrap();
     assert!(
@@ -636,6 +860,53 @@ fn stores_survive_reloads_and_unblock_reaches_every_store() {
         2,
         "management bundles never change the configuration"
     );
+}
+
+#[test]
+fn an_unblock_by_address_clears_what_the_block_policy_holds_of_it() {
+    let (a, _, _) = agent();
+    let app = r#"{"apps":[{"app_id":"a1","upstream":"http://u","mode":"block","rules_json":{
+        "bot_protection":{"enabled":true,"mode":"block","ua_blocklist":["evilbot"]},
+        "block_policy":{"enabled":true,"key_fields":["remote_addr","user_agent"],"block_after_n_blocks":2,"block_duration_sec":600,"ipv6_network":true}}}]}"#;
+    apply(&a, app, 1).unwrap();
+    let cfg = a.app_executor("a1").unwrap().analyze.clone();
+    let ask = |address: &str, agent: &str| {
+        let req = wafio_domain::IncomingRequest {
+            method: "GET".into(),
+            uri: "/".into(),
+            remote_address: address.into(),
+            user_agent: agent.into(),
+            ..Default::default()
+        };
+        wafio_application::analyze(&req, &cfg).action
+    };
+    let clients = ["203.0.113.7", "203.0.113.8", "2001:db8::7"];
+    for address in clients {
+        for _ in 0..2 {
+            assert_eq!(ask(address, "evilbot"), "block");
+        }
+        assert_eq!(ask(address, "Mozilla/5.0"), "allow", "a key of its own");
+        assert_eq!(ask(address, "evilbot"), "block");
+    }
+    let unblock = |key: &str| {
+        let json = format!(
+            r#"{{"management_only":true,"unblock_entries":[{{"type":"blockpolicy","key":"{key}"}}]}}"#
+        );
+        apply(&a, &json, 0).unwrap();
+    };
+    let block = a.stores(Some("a1")).unwrap().block;
+    assert_eq!(block.len(), 3);
+    unblock("203.0.113.7");
+    // Another address of the same IPv6 network.
+    unblock("2001:db8::99");
+    assert_eq!(block.len(), 1);
+    // The count starts at nothing again, and the window opens after two once more.
+    for address in ["203.0.113.7", "2001:db8::7"] {
+        assert_eq!(ask(address, "evilbot"), "block", "{address}");
+        assert_eq!(block.len(), 2);
+        unblock(address);
+    }
+    assert_eq!(block.len(), 1, "the other address stays");
 }
 
 #[test]
@@ -938,7 +1209,7 @@ fn only_an_app_with_a_certificate_to_report_gets_a_status_after_a_bundle() {
 }
 
 #[test]
-fn a_bundle_refused_for_its_tls_settings_gives_each_gateway_app_in_it_failed_with_a_fixed_phrase() {
+fn an_app_refused_for_its_tls_settings_is_failed_with_a_fixed_phrase() {
     let (a, _proxy, _dir, mut offers) = agent_with_statuses();
     let f = fixture();
     let tls = tls_object("shop.example.com", CERT, &f.ec.leaf);
@@ -953,7 +1224,7 @@ fn a_bundle_refused_for_its_tls_settings_gives_each_gateway_app_in_it_failed_wit
     let bad = r#"{"listen":"0.0.0.0:443","hosts":["*.example.com"],"source":"uploaded","certificate_id":"7e1f3a90-2c1d-4b8e-9a55-1d3c4f6a8b02","leaf_sha256":"abababababababababababababababababababababababababababababababab"}"#;
     let acme = r#"{"listen":"0.0.0.0:444","hosts":["acme.example.com"],"source":"acme","acme_request_id":"r1"}"#;
     let empty = r#"{"listen":"0.0.0.0:445","hosts":["bare.example.com"],"source":""}"#;
-    let refused = apply(
+    apply(
         &a,
         &bundle_of(&[
             shop.clone(),
@@ -963,11 +1234,8 @@ fn a_bundle_refused_for_its_tls_settings_gives_each_gateway_app_in_it_failed_wit
             app_json(NO_CERT_APP, 18084, None),
         ]),
         2,
-    );
-    assert_eq!(
-        refused,
-        Err(BundleError::Apply("invalid TLS site settings".into()))
-    );
+    )
+    .unwrap();
     a.report_bundle();
     let offer = only(&mut offers);
     assert!(
@@ -976,11 +1244,8 @@ fn a_bundle_refused_for_its_tls_settings_gives_each_gateway_app_in_it_failed_wit
     );
     assert_eq!(
         states(&offer),
-        [
-            (SHOP.into(), "uploaded".into(), "failed".into()),
-            (BLOG.into(), "uploaded".into(), "failed".into()),
-        ],
-        "an ordered certificate reports through its order, and a `failed` here would stay on it"
+        [(BLOG.into(), "uploaded".into(), "failed".into())],
+        "no other app is at fault"
     );
     for s in &offer.statuses {
         assert_eq!(s.error, REFUSED_SETTINGS);
@@ -989,24 +1254,20 @@ fn a_bundle_refused_for_its_tls_settings_gives_each_gateway_app_in_it_failed_wit
             "a retry of the same bundle fails the same check"
         );
     }
-    let [shop_status, blog_status] = &offer.statuses[..] else {
-        panic!("two statuses");
+    let [blog_status] = &offer.statuses[..] else {
+        panic!("one status");
     };
     // The uploaded one names its certificate the bundle carries.
     assert_eq!(blog_status.certificate_id, ORPHAN);
-    // The certificate an app is served meanwhile stays described.
+    assert!(blog_status.chain_pem.is_empty());
+    // The other apps are in force, and the certificate of the first stays described.
+    let shop_status = offer.in_force.iter().find(|s| s.app_id == SHOP).unwrap();
     assert_eq!(shop_status.leaf_sha256, f.ec.leaf);
     assert_eq!(shop_status.chain_pem, f.ec.cert);
-    assert!(blog_status.chain_pem.is_empty());
-    // The bundle in force is what the apps go back to.
-    assert_eq!(
-        summary(&offer.in_force),
-        [(SHOP.into(), "uploaded".into(), "active".into())]
-    );
 }
 
 #[test]
-fn a_refused_bundle_is_answered_for_the_ordered_apps_in_force_with_the_state_of_their_order() {
+fn a_refused_app_leaves_an_ordered_app_with_the_state_of_its_order() {
     let (a, _proxy, _dir, mut offers) = agent_with_statuses();
     let acme = r#"{"listen":"0.0.0.0:444","hosts":["acme.example.com"],"source":"acme","acme_request_id":"r1"}"#;
     let ordered = app_json(ACME_APP, 18081, Some(acme));
@@ -1015,25 +1276,18 @@ fn a_refused_bundle_is_answered_for_the_ordered_apps_in_force_with_the_state_of_
     offers.drain();
 
     let bad = r#"{"listen":"0.0.0.0:443","hosts":["*.example.com"],"source":"uploaded","certificate_id":"7e1f3a90-2c1d-4b8e-9a55-1d3c4f6a8b02","leaf_sha256":"abababababababababababababababababababababababababababababababab"}"#;
-    let refused = apply(
+    apply(
         &a,
         &bundle_of(&[ordered, app_json(BLOG, 18082, Some(bad))]),
         2,
-    );
-    assert!(refused.is_err());
+    )
+    .unwrap();
     a.report_bundle();
     let offer = only(&mut offers);
     assert!(offer.forced && !offer.whole);
     let mut told = states(&offer);
     told.sort();
-    assert_eq!(
-        told,
-        [
-            (ACME_APP.into(), "acme".into(), "pending".into()),
-            (BLOG.into(), "uploaded".into(), "failed".into()),
-        ],
-        "the ordered app of the bundle in force hears its state, like after any live bundle"
-    );
+    assert_eq!(told, [(BLOG.into(), "uploaded".into(), "failed".into())]);
     assert_eq!(
         summary(&offer.in_force),
         [(ACME_APP.into(), "acme".into(), "pending".into())]
@@ -1113,7 +1367,7 @@ fn a_bundle_refused_for_an_address_it_cannot_bind_says_which_and_why_for_an_http
         *proxy.unbound.lock().unwrap() = Some((address.into(), std::io::ErrorKind::AddrInUse));
     };
 
-    // The HTTPS address, and then the redirect address: every gateway app of the bundle fails.
+    // The HTTPS address, and then the redirect address: the gateway app that names it fails.
     for address in ["127.0.0.1:18443", "127.0.0.1:18080"] {
         fail(address);
         let got = apply(&a, &bundle("127.0.0.1:18443", "127.0.0.1:18080"), 1);
@@ -1124,7 +1378,10 @@ fn a_bundle_refused_for_an_address_it_cannot_bind_says_which_and_why_for_an_http
         a.report_bundle();
         let offer = only(&mut offers);
         assert!(offer.forced && !offer.whole);
-        assert!(offer.in_force.is_empty(), "no bundle is in force yet");
+        assert!(
+            offer.in_force.iter().any(|s| s.app_id == ACME_APP),
+            "the other apps are in force"
+        );
         assert_eq!(
             states(&offer),
             [(SHOP.into(), "uploaded".into(), "failed".into())]
@@ -1150,14 +1407,18 @@ fn a_bundle_refused_for_an_address_it_cannot_bind_says_which_and_why_for_an_http
     assert!(apply(&a, &bundle("127.0.0.1:18443", "127.0.0.1:18080"), 1).is_err());
     a.report_bundle();
     let offer = only(&mut offers);
-    assert!(offer.whole, "nothing was applied, so no app is in force");
-    assert!(offer.statuses.is_empty());
+    assert!(offer.statuses.iter().all(|s| s.state != "failed"));
 
     // A refusal that has nothing to do with HTTPS is not reported as a failure of it either.
     *proxy.fail.lock().unwrap() = Some("duplicate listener in WAF bundle".into());
     assert!(apply(&a, &bundle("127.0.0.1:18443", "127.0.0.1:18080"), 1).is_err());
     a.report_bundle();
-    assert!(only(&mut offers).statuses.is_empty());
+    assert!(
+        only(&mut offers)
+            .statuses
+            .iter()
+            .all(|s| s.state != "failed")
+    );
 
     // The same bundle once the address is free: the state of each app, and the old failure is not
     // reported again.
@@ -1228,7 +1489,7 @@ fn at_state(at: u64, state: &str) -> (u64, String) {
 }
 
 #[test]
-fn a_bundle_refused_for_a_bind_does_not_end_the_request_for_a_certificate_still_missing() {
+fn an_app_whose_address_is_taken_does_not_end_the_certificate_request_of_another() {
     let (a, proxy, _dir, offers) = agent_with_statuses();
     let f = fixture();
     let clock = Clocked::start(offers);
@@ -1258,38 +1519,31 @@ fn a_bundle_refused_for_a_bind_does_not_end_the_request_for_a_certificate_still_
     clock.at(20);
     assert_eq!(clock.heard(SHOP), [at_state(0, "missing")]);
 
-    // A bundle that adds the second app is refused for its address. Each gateway app in it hears
-    // `failed`, and the first goes on asking for its certificate a few seconds later: the bundle
-    // in force still names it.
+    // A bundle adds the second app, whose address is taken. It hears `failed`; the first is in
+    // force and goes on as it was.
     taken();
     assert!(apply(&a, &bundle_of(&[shop.clone(), blog.clone()]), 2).is_err());
     a.report_bundle();
     clock.at(60);
-    assert_eq!(
-        clock.heard(SHOP),
-        [
-            at_state(0, "missing"),
-            at_state(20, "failed"),
-            at_state(30, "missing")
-        ]
+    assert!(
+        clock
+            .heard(SHOP)
+            .iter()
+            .all(|(_, state)| state == "missing")
     );
     assert_eq!(clock.heard(BLOG), [at_state(20, "failed")]);
 
-    // The retry fails the same way a minute later, and the request goes on after each.
+    // The retry fails the same way a minute later.
     clock.at(80);
     taken();
     assert!(apply(&a, &bundle_of(&[shop, blog]), 2).is_err());
     a.report_bundle();
     clock.at(100);
-    assert_eq!(
-        clock.heard(SHOP),
-        [
-            at_state(0, "missing"),
-            at_state(20, "failed"),
-            at_state(30, "missing"),
-            at_state(80, "failed"),
-            at_state(90, "missing")
-        ]
+    assert!(
+        clock
+            .heard(SHOP)
+            .iter()
+            .all(|(_, state)| state == "missing")
     );
     assert_eq!(
         clock.heard(BLOG),
@@ -1305,7 +1559,10 @@ fn a_bundle_refused_for_a_bind_does_not_end_the_request_for_a_certificate_still_
     clock.at(500);
     let shop_heard = clock.heard(SHOP);
     assert_eq!(shop_heard.last(), Some(&at_state(100, "active")));
-    assert_eq!(shop_heard.len(), 6, "{shop_heard:?}");
+    assert!(
+        shop_heard.iter().all(|(_, state)| state != "failed"),
+        "{shop_heard:?}"
+    );
 }
 
 #[test]
@@ -1422,3 +1679,24 @@ fn a_bundle_cannot_be_applied_between_the_check_of_an_install_and_its_commit() {
 
 mod edge;
 mod orders;
+
+#[test]
+fn a_custom_rule_that_does_not_decode_is_named_for_the_log() {
+    let app = BundleApp {
+        app_id: "a1".into(),
+        custom_gui_rules: vec![br#"{"id":"g1"}"#.to_vec(), br#"{"name":5}"#.to_vec()],
+        custom_tuning_rules: vec![b"not json".to_vec()],
+        ..Default::default()
+    };
+    let (gui, _, tuning, left_out) = decode_custom_rules(&app);
+    assert_eq!((gui.len(), tuning.len()), (1, 0));
+    assert_eq!(left_out.len(), 2, "{left_out:?}");
+    assert!(
+        left_out[0].starts_with(r#"app "a1": GUI rule 2 of the bundle does not decode"#),
+        "{left_out:?}"
+    );
+    assert!(
+        left_out[1].starts_with(r#"app "a1": tuning rule 1 "#),
+        "{left_out:?}"
+    );
+}

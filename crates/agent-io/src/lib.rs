@@ -5,11 +5,14 @@
 #![forbid(unsafe_code)]
 
 pub mod client_ip;
+pub mod fair_slots;
 pub mod fastcgi_client;
 pub mod ip_jail;
 pub mod ip_jail_guard;
 pub mod metrics;
+pub mod queue;
 mod sha1;
+pub mod shared_room;
 pub mod store_limits;
 #[cfg(test)]
 mod test_dir;

@@ -2,17 +2,175 @@
 //! without levels: every event at INFO and above is printed, fields after the message as
 //! `key=value`.
 //!
+//! After [`write_in_background`] a thread of its own writes the lines, so that a log that takes
+//! nothing holds up no other thread. Lines wait in a queue of [`QUEUE_BYTES`]; what does not fit
+//! is counted, and the count is written where the lines are missing. An ending process calls
+//! [`flush`].
+//!
 //! Timestamps are UTC (no tz database in the workspace).
 //! Under systemd the journal adds its own timestamp.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::Write;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
 pub struct StderrLog;
+
+const QUEUE_BYTES: usize = 1 << 20;
+
+/// How long an ending process waits for a log that takes no line.
+pub const PATIENCE: Duration = Duration::from_secs(5);
+
+struct Waiting {
+    /// A thread writes the queue. Without one each line is written by the thread that logs it.
+    background: bool,
+    lines: String,
+    left_out: u64,
+    writing: bool,
+}
+
+struct Log {
+    waiting: Mutex<Waiting>,
+    queued: Condvar,
+    written: Condvar,
+}
+
+static LOG: Log = Log::new();
+
+impl Log {
+    const fn new() -> Self {
+        Self {
+            waiting: Mutex::new(Waiting {
+                background: false,
+                lines: String::new(),
+                left_out: 0,
+                writing: false,
+            }),
+            queued: Condvar::new(),
+            written: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the line, unless no thread writes the queue.
+    fn queue(&self, line: &str) -> bool {
+        let mut w = self.lock();
+        if !w.background {
+            return false;
+        }
+        // After one line left out all are, until the queue is taken: the count stands at the gap.
+        let full = !w.lines.is_empty() && w.lines.len() + line.len() > QUEUE_BYTES;
+        if full || w.left_out > 0 {
+            w.left_out += 1;
+        } else {
+            w.lines.push_str(line);
+        }
+        self.queued.notify_one();
+        true
+    }
+
+    fn write_to(&self, mut out: impl Write) {
+        let mut w = self.lock();
+        loop {
+            while w.lines.is_empty() {
+                w = self.queued.wait(w).unwrap_or_else(PoisonError::into_inner);
+            }
+            let mut batch = std::mem::take(&mut w.lines);
+            let left_out = std::mem::take(&mut w.left_out);
+            w.writing = true;
+            drop(w);
+            if left_out > 0 {
+                let _ = writeln!(
+                    batch,
+                    "{} [log] WARNING: {left_out} lines left out: the log did not take them in time",
+                    timestamp(now())
+                );
+            }
+            // One write per line: during an upgrade the successor writes to the same log.
+            for line in batch.split_inclusive('\n') {
+                let _ = out.write_all(line.as_bytes());
+                self.written.notify_all();
+            }
+            w = self.lock();
+            w.writing = false;
+            self.written.notify_all();
+        }
+    }
+
+    fn flush(&self, patience: Duration) {
+        let mut w = self.lock();
+        while !w.lines.is_empty() || w.writing {
+            let (next, timeout) = self
+                .written
+                .wait_timeout(w, patience)
+                .unwrap_or_else(PoisonError::into_inner);
+            if timeout.timed_out() {
+                return;
+            }
+            w = next;
+        }
+    }
+}
+
+/// Writes a line, given with its newline, the way of every line of the log.
+pub fn write_line(line: &str) {
+    if !LOG.queue(line) {
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
+}
+
+/// Moves the writing to a thread of its own. Call it once the environment is set up.
+pub fn write_in_background() {
+    let mut w = LOG.lock();
+    if !w.background {
+        w.background = std::thread::Builder::new()
+            .name("log".into())
+            .spawn(|| LOG.write_to(std::io::stderr()))
+            .is_ok();
+    }
+}
+
+/// Waits until the queued lines are written, and gives up once the log has taken no line for
+/// `patience`.
+pub fn flush(patience: Duration) {
+    LOG.flush(patience);
+}
+
+/// Writes the report of a panic like every other line, so that a request that panics does not
+/// stand still at a log that takes nothing.
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let trace = Backtrace::capture();
+        let trace = match trace.status() {
+            BacktraceStatus::Captured => trace.to_string(),
+            _ => String::new(),
+        };
+        write_line(&format!("thread '{name}' {panic}\n{trace}"));
+        // A panic of the main thread ends the process, and the report must not be lost with it.
+        flush(if name == "main" {
+            PATIENCE
+        } else {
+            Duration::from_millis(100)
+        });
+    }));
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
 
 struct Fields(String, String);
 
@@ -70,11 +228,7 @@ impl Subscriber for StderrLog {
     fn event(&self, e: &Event<'_>) {
         let mut f = Fields(String::new(), String::new());
         e.record(&mut f);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let line = format!("{} {}{}\n", timestamp(now), f.0, f.1);
-        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        write_line(&format!("{} {}{}\n", timestamp(now()), f.0, f.1));
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
@@ -87,6 +241,63 @@ pub fn init() {
 
 #[cfg(test)]
 mod tests {
+    use super::{Log, QUEUE_BYTES};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Takes nothing until the sender of `let_go` is dropped.
+    struct Stuck {
+        let_go: mpsc::Receiver<()>,
+        taken: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.let_go.recv();
+            self.taken.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_log_that_takes_nothing_holds_no_caller_and_names_what_it_left_out() {
+        static LOG: Log = Log::new();
+        let (release, let_go) = mpsc::channel();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let out = Stuck {
+            let_go,
+            taken: taken.clone(),
+        };
+        LOG.lock().background = true;
+        std::thread::spawn(move || LOG.write_to(out));
+        assert!(LOG.queue("first\n"));
+        while !LOG.lock().writing {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..QUEUE_BYTES / line.len() + 3 {
+            assert!(LOG.queue(&line));
+        }
+        // It would fit, but it comes after the gap.
+        assert!(LOG.queue("short\n"));
+        LOG.flush(Duration::from_millis(50));
+        assert!(taken.lock().unwrap().is_empty());
+
+        drop(release);
+        LOG.flush(Duration::from_secs(60));
+        let text = String::from_utf8(taken.lock().unwrap().clone()).unwrap();
+        assert!(text.starts_with("first\nxxx"));
+        assert_eq!(text.matches(&line).count(), QUEUE_BYTES / line.len());
+        assert!(!text.contains("short"));
+        assert!(
+            text.ends_with(" [log] WARNING: 4 lines left out: the log did not take them in time\n")
+        );
+    }
+
     #[test]
     fn stderr_log_timestamp() {
         assert_eq!(super::timestamp(0), "1970/01/01 00:00:00");

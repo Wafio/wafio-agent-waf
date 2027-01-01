@@ -113,9 +113,21 @@ impl HostFacts {
     }
 }
 
+/// What the indexes of all apps may take together on a host with `memory` bytes whose apps ask for
+/// `hot` bytes of memory: what that leaves of the quarter the host check allows, and an eighth of
+/// the memory at least, so that settings the host check accepts stay accepted and keep their copies.
+/// 768 MiB when the memory of the host is not known.
+pub(super) fn index_total(memory: u64, hot: u64) -> u64 {
+    if memory == 0 {
+        768 << 20
+    } else {
+        (memory / 4).saturating_sub(hot).max(memory / 8)
+    }
+}
+
 /// `MemTotal` of `/proc/meminfo`, lowered to the `memory.max` of the agent's cgroup (v2) when that
 /// is a number.
-fn host_memory() -> Option<u64> {
+pub(crate) fn host_memory() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| {
@@ -234,6 +246,15 @@ mod tests {
                 .check(0, 0, 100 * GIB)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_indexes_take_what_the_hot_copies_leave_of_the_quarter_and_an_eighth_at_least() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(index_total(GIB, 32 * MIB), 224 * MIB);
+        assert_eq!(index_total(GIB, 256 * MIB), 128 * MIB);
+        assert_eq!(index_total(16 * GIB, 0), 4 * GIB);
+        assert_eq!(index_total(0, GIB), 768 * MIB);
     }
 
     #[test]

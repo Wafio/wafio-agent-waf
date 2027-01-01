@@ -110,7 +110,7 @@ fn rules(case: &Value) -> Vec<CustomGuiRule> {
 
 #[test]
 fn the_cases_of_the_dry_run() {
-    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::apply_known_transforms);
+    let _ = TRANSFORMS_HOOK.set(wafio_bytetext::transforms::transform_readings);
     wafio_engine_api::install(&FakeEngine);
     let Ok(Value::Array(cases)) = json_text::parse(CASES.as_bytes()) else {
         panic!("a list of cases");

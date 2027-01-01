@@ -7,9 +7,10 @@
 
 use std::io;
 use std::os::fd::RawFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pingora::server::Fds;
 use tokio::io::AsyncReadExt;
@@ -65,6 +66,29 @@ pub fn run_dir() -> PathBuf {
     }
 }
 
+/// A new directory under the run directory that only this user can enter, removed when dropped.
+/// The two handover sockets are in it: a socket is open to whoever can reach its path, and the run
+/// directory is the temp directory without a `RUNTIME_DIRECTORY`.
+struct HandoverDir(PathBuf);
+
+impl HandoverDir {
+    fn new(run_dir: &Path) -> io::Result<HandoverDir> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        // Short: the path of a unix socket holds at most 107 bytes.
+        let dir = run_dir.join(format!("wafio-r{}-{nanos:x}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(HandoverDir(dir))
+    }
+}
+
+impl Drop for HandoverDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Starts the successor with this process's arguments plus `env`, hands it `fds` (listen
 /// address → socket) and waits until it reports ready. Returns its pid; on error the
 /// successor is killed and this process keeps serving.
@@ -81,10 +105,9 @@ pub async fn spawn_successor(
             fds.len()
         )));
     }
-    let pid = std::process::id();
-    let sock = run_dir.join(format!("wafio-upgrade-{pid}.sock"));
-    let ready = run_dir.join(format!("wafio-ready-{pid}.sock"));
-    let _ = std::fs::remove_file(&ready);
+    let dir = HandoverDir::new(run_dir)?;
+    let sock = dir.0.join("up.sock");
+    let ready = dir.0.join("ready.sock");
     let ready_listener = tokio::net::UnixListener::bind(&ready)?;
     let mut child = std::process::Command::new(successor_exe()?)
         .args(std::env::args_os().skip(1))
@@ -122,7 +145,6 @@ pub async fn spawn_successor(
         .and_then(|r| r.map(|_| ())),
         Err(e) => Err(e),
     };
-    let _ = std::fs::remove_file(&ready);
     if let Err(e) = result {
         let _ = child.kill();
         let _ = child.wait();
@@ -134,6 +156,18 @@ pub async fn spawn_successor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_handover_sockets_are_in_a_directory_of_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = HandoverDir::new(&std::env::temp_dir()).unwrap();
+        let path = dir.0.clone();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(path.join("ready.sock"), "").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn upgrade_admission_phases() {

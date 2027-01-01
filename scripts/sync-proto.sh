@@ -16,7 +16,7 @@ dst=proto/agent/v1/agent_control.proto
 cp_dir=${WAFIO_CP_BACKEND:-../wafio-cp-backend}
 fixture_src=test/frontend-fixtures
 fixture_dst=crates/proxy/tests/data
-fixtures=(trace-keep-names.json delivery-checks.json)
+fixtures=(trace-keep-names.json delivery-checks.json policy-absent-keys.json proxy-absent-keys.json)
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 src_value() { sed -n "s/^$1: //p" proto/SOURCE; }

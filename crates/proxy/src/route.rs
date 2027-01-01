@@ -10,27 +10,34 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use bytes::{Buf, BufMut, BytesMut};
-use pingora::protocols::Stream;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use pingora::server::ShutdownWatch;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use wafio_agent_io::client_ip::{effective_client_ip, tcp_peer_address};
+use wafio_agent_io::shared_room::{self, PACE};
+use wafio_application::client_network;
 
+use crate::answer_room::SMALL;
 use crate::body_limit;
 use crate::body_reader::{self, BodyState, Stop};
+use crate::client_stream::ClientStream;
 use crate::config::Route;
+use crate::connections::Place;
 use crate::head_parser::{self, HeadError, UriParts};
 use crate::https::RedirectTable;
 use crate::linger::{self, finish_close};
 use crate::maintenance::{self, Watch};
-use crate::pipeline::{self, Done};
+use crate::pipeline::{self, Arriving, Done};
 use crate::proxy::Shared;
+use crate::reply_spool::STALLED;
 use crate::request::{InboundRequest, TlsClient};
 use crate::response::OutboundResponse;
-use crate::spool;
+use crate::spool::{self, Spool, SpoolFile};
 use crate::upstream::ms;
 
 pub struct RouteApp {
@@ -90,20 +97,20 @@ impl RouteApp {
     #[allow(clippy::too_many_arguments)]
     async fn serve_one(
         self: Arc<Self>,
-        mut stream: Stream,
+        mut stream: ClientStream,
         mut buf: BytesMut,
         head: head_parser::Head,
         parts: head_parser::UriParts,
         deadline: Option<Instant>,
         peer: &Peer,
         shutdown: &ShutdownWatch,
-    ) -> Option<(Stream, BytesMut)> {
+    ) -> Option<(ClientStream, BytesMut)> {
         let route = self.route();
         let write_ms = route.proxy_config.timeouts.write_ms;
         buf.advance(head.len);
         // An app in maintenance mode answers from the head: no `100 Continue`, no body read.
         if let Some(r) = maintenance::gate(&route, &head, peer.ip) {
-            return write_answer(stream, buf, &head, r, head.len, write_ms, shutdown).await;
+            return write_answer(stream, buf, &head, r, head.len, write_ms, None, shutdown).await;
         }
         let limits = body_limit::Limits::of(&route, &head);
         // A declared length over a limit: the body is not asked for.
@@ -129,7 +136,15 @@ impl RouteApp {
         } else {
             limits.keep
         };
-        let st = BodyState::default();
+        let st = BodyState::of(peer.place.clone());
+        // Whose share of the room a body takes; a short one takes none.
+        let client: Arc<[u8]> = if head.content_length == -1 || declared > shared_room::SMALL {
+            let from = tcp_peer_address(peer.ip);
+            let from = effective_client_ip(&from, &head.lines, &route.proxy_config);
+            client_network(from.as_bytes()).into()
+        } else {
+            Arc::default()
+        };
         let body = match run_until_deadline(
             deadline,
             body_reader::read_framed_body(
@@ -143,12 +158,14 @@ impl RouteApp {
                     .spool
                     .as_ref()
                     .filter(|_| !route.proxy_config.body_spool_off),
+                (&self.shared.bodies, client),
                 &st,
             ),
         )
         .await
         {
             Ok(Ok(b)) => b,
+            Ok(Err(Stop::Ended)) => return None,
             Ok(Err(Stop::TooLong { data, size })) => {
                 // What the policy refuses is dropped for as long as its read may last; a body over
                 // `max_body_bytes` for the plain drain time.
@@ -167,17 +184,22 @@ impl RouteApp {
                 req.tls = peer.tls.clone();
                 let refusal =
                     body_limit::refuse(&self.shared, &route, req, data, size, limits.max, peer.ip);
-                let r = Box::pin(refusal).await?;
+                let r = Box::pin(peer.place.queueing(refusal)).await??;
                 let close = closes(&r, &head, shutdown);
                 let Some(rest) = rest.filter(|_| !close) else {
                     drop(buf);
                     let wire = wire(&r, &head, true);
-                    linger::close_refused(stream, wire, write_ms, drain).await;
+                    let close = linger::close_refused(stream, wire, write_ms, drain);
+                    peer.place.while_waiting(close).await;
                     return None;
                 };
                 let wire = wire(&r, &head, false);
-                return linger::skip_rest(stream, buf, rest, wire, write_ms, drain)
+                let skip = linger::skip_rest(stream, buf, rest, wire, write_ms, drain);
+                return peer
+                    .place
+                    .while_waiting(skip)
                     .await
+                    .flatten()
                     .map(|(stream, next)| (stream, shrink_idle_buffer(next, consumed)));
             }
             Ok(Err(stop @ (Stop::NoMemory | Stop::Spool(_)))) => {
@@ -191,7 +213,8 @@ impl RouteApp {
                 drop(buf);
                 let r = OutboundResponse::error(503, why);
                 let wire = wire(&r, &head, true);
-                linger::close_refused(stream, wire, write_ms, linger::DRAIN).await;
+                let close = linger::close_refused(stream, wire, write_ms, linger::DRAIN);
+                peer.place.while_waiting(close).await;
                 return None;
             }
             // A bare EOF at a chunk boundary ends the connection silently, except after `Expect:
@@ -204,6 +227,15 @@ impl RouteApp {
                     malformed_request_response()
                 };
                 reject(stream, r, write_ms).await;
+                return None;
+            }
+            Ok(Err(Stop::Slow)) => {
+                reject(
+                    stream,
+                    OutboundResponse::error(408, "Request timeout"),
+                    write_ms,
+                )
+                .await;
                 return None;
             }
             Err(_) => {
@@ -225,7 +257,23 @@ impl RouteApp {
             InboundRequest::from_parsed(&head, parts, &body.trailers, body.data.is_empty());
         req.tls = peer.tls.clone();
         let size = body.data.len();
-        let done = pipeline::handle(&self.shared, &route, req, body.data, size, peer.ip).await;
+        let left = client_left(&mut stream, &mut buf, route.header_buffer_size());
+        // Ended while the request stood in a queue: there is no connection left to answer.
+        // In memory of its own: a connection that only waits does not hold the room for it.
+        let work = Box::pin(pipeline::handle(
+            &self.shared,
+            &route,
+            req,
+            body.data,
+            size,
+            peer.ip,
+            left,
+        ));
+        let done = peer
+            .place
+            .queueing(work)
+            .await
+            .unwrap_or_else(|| Err(pingora::Error::new(pingora::ErrorType::ConnectionClosed)));
         // The body has reached the application or is gone: its room is free for the next one.
         drop(body.room);
         // The allocator gives a block this long pages of its own. Freed by another thread than the one
@@ -240,11 +288,23 @@ impl RouteApp {
             Ok(Done::Stream(s)) => {
                 let close = head.connection_close || *shutdown.borrow();
                 // An event stream has no end of its own: it stops when maintenance turns on.
-                let watch = maintenance::is_event_stream(s.head.content_type())
+                let watch = maintenance::is_event_stream(s.head().content_type())
                     .then(|| Watch::for_request(self.subscribe(), &route, &head, peer.ip));
-                return relay(&self.shared, stream, buf, &head, *s, close, write_ms, watch)
-                    .await
-                    .map(|(stream, rest)| (stream, shrink_idle_buffer(rest, consumed)));
+                let spool = self.shared.spool.as_ref();
+                let spool = spool.filter(|_| !route.proxy_config.body_spool_off);
+                return relay(
+                    &self.shared,
+                    stream,
+                    buf,
+                    &head,
+                    s,
+                    close,
+                    write_ms,
+                    spool,
+                    watch,
+                )
+                .await
+                .map(|(stream, rest)| (stream, shrink_idle_buffer(rest, consumed)));
             }
             Ok(Done::File(f)) => {
                 let close = head.connection_close || *shutdown.borrow();
@@ -254,6 +314,12 @@ impl RouteApp {
             }
             Err(_) => return None,
             Ok(Done::Upgrade(plan)) => {
+                // WebSockets have their own share of the agent's connections.
+                if !peer.place.websocket(plan.visitor()) {
+                    let r = plan.refuse();
+                    return write_answer(stream, buf, &head, r, consumed, write_ms, None, shutdown)
+                        .await;
+                }
                 // The client stream (and the bytes read past the handshake) become the relay's.
                 let task = tokio::spawn(crate::websocket::serve(
                     self.shared.clone(),
@@ -262,6 +328,7 @@ impl RouteApp {
                     buf.to_vec(),
                     self.subscribe(),
                     shutdown.clone(),
+                    peer.place.clone(),
                 ));
                 let _guard = AbortOnDrop(task.abort_handle());
                 if let Err(e) = task.await
@@ -273,24 +340,62 @@ impl RouteApp {
                 return None;
             }
         };
-        write_answer(stream, buf, &head, r, consumed, write_ms, shutdown).await
+        let spool = self.shared.spool.as_ref();
+        let spool = spool.filter(|_| !route.proxy_config.body_spool_off);
+        let long = Some((&*self.shared, spool));
+        write_answer(stream, buf, &head, r, consumed, write_ms, long, shutdown).await
     }
+}
+
+/// Ends when the client has closed its side of the connection or broke it off. What it sends before
+/// that is the start of its next request and stays in `buf`; with `cap` bytes of it nobody looks on.
+async fn client_left(stream: &mut ClientStream, buf: &mut BytesMut, cap: usize) {
+    while buf.len() < cap {
+        let room = cap - buf.len();
+        buf.reserve(room.min(4096));
+        if !matches!(stream.read_buf(&mut (&mut *buf).limit(room)).await, Ok(1..)) {
+            // Ended for another connection, not left by the client: the work is dropped for that.
+            if stream.place().is_ended() {
+                break;
+            }
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Writes the answer. The connection ends with it when the response says so (`Connection:
 /// close`, an upstream HTTP/1.0 answer, a close-delimited body) or the request / the draining
 /// server does; else it stays open for the next request. `consumed` is what the request took
 /// off the front of `buf`.
+#[allow(clippy::too_many_arguments)]
 async fn write_answer(
-    mut stream: Stream,
+    mut stream: ClientStream,
     buf: BytesMut,
     head: &head_parser::Head,
     r: OutboundResponse,
     consumed: usize,
     write_ms: i64,
+    long: Option<(&Shared, Option<&Arc<Spool>>)>,
     shutdown: &ShutdownWatch,
-) -> Option<(Stream, BytesMut)> {
+) -> Option<(ClientStream, BytesMut)> {
     let close = closes(&r, head, shutdown);
+    if let Some((shared, spool)) = long
+        && r.body.len() > SMALL
+        && !sends_no_body(&r, head)
+    {
+        let deadline = ms(write_ms).map(|d| Instant::now() + d);
+        let scarce = || shared.answers_are_scarce();
+        let send = send_long(&mut stream, head, r, close, spool, scarce);
+        if !matches!(run_until_deadline(deadline, send).await, Ok(Ok(()))) {
+            return None;
+        }
+        if close {
+            finish_close(stream, Vec::new(), write_ms).await;
+            return None;
+        }
+        return Some((stream, shrink_idle_buffer(buf, consumed)));
+    }
     let wire = wire(&r, head, close);
     if close {
         finish_close(stream, wire, write_ms).await;
@@ -306,24 +411,130 @@ async fn write_answer(
     }
 }
 
+/// How long a client may take its answer from memory.
+const FROM_MEMORY: Duration = Duration::from_secs(1);
+/// The bytes of an answer written to its file at once.
+const TO_FILE: usize = 1 << 20;
+
+/// Writes an answer that is in memory. What a slow client has not taken after [`FROM_MEMORY`] goes
+/// to a file, which gives the room to the next answer; not while others hold the same body, since
+/// that frees nothing. A short rest stays in memory without the room, as a short answer does. Where
+/// no file takes a longer one, it stays in memory, and while memory for answers is scarce a client
+/// that takes less than [`Pace::LEAST`] in [`STALLED`] loses it.
+async fn send_long(
+    stream: &mut ClientStream,
+    head: &head_parser::Head,
+    r: OutboundResponse,
+    close: bool,
+    spool: Option<&Arc<Spool>>,
+    scarce: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    let mut wire = Vec::with_capacity(512);
+    r.head_wire(&mut wire, head.http10, false, close, now_unix());
+    let OutboundResponse { mut body, room, .. } = r;
+    stream.write_all(&wire).await?;
+    loop {
+        if let Ok(sent) = tokio::time::timeout(FROM_MEMORY, write_off(stream, &mut body)).await {
+            return sent;
+        }
+        if !room.is_shared() || body.is_unique() {
+            break;
+        }
+    }
+    let patience = Duration::from_millis(REPLY_STALL_MS as u64);
+    let file = if body.len() > SMALL {
+        in_a_file(spool, &body).await
+    } else {
+        None
+    };
+    let Some(file) = file else {
+        loop {
+            let left = body.len();
+            if left <= SMALL {
+                // A copy, since a slice would keep the memory of the whole answer.
+                let mut rest = Bytes::copy_from_slice(&body);
+                drop((body, room));
+                return tokio::time::timeout(patience, write_off(stream, &mut rest)).await?;
+            }
+            match tokio::time::timeout(STALLED, write_off(stream, &mut body)).await {
+                Ok(sent) => return sent,
+                Err(_) if left - body.len() < Pace::LEAST && scarce() => {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Err(_) => {}
+            }
+        }
+    };
+    drop((body, room));
+    let mut at = 0;
+    while at < file.len() {
+        let piece = file
+            .read(at)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        at += piece.len();
+        let write = stream.write_all(&piece);
+        tokio::time::timeout(patience, write).await??;
+    }
+    stream.flush().await
+}
+
+/// Writes `body` and takes off it what went out, so that a write that is cut off can go on.
+async fn write_off(stream: &mut ClientStream, body: &mut Bytes) -> std::io::Result<()> {
+    while !body.is_empty() {
+        let n = stream.write(body).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        body.advance(n);
+    }
+    stream.flush().await
+}
+
+/// What is left of an answer, in a file; `None` when no file takes it.
+async fn in_a_file(spool: Option<&Arc<Spool>>, body: &[u8]) -> Option<SpoolFile> {
+    let mut file = spool?.reply_file();
+    for piece in body.chunks(TO_FILE) {
+        file.append(&mut piece.to_vec()).await.ok()?;
+    }
+    Some(file)
+}
+
+fn sends_no_body(r: &OutboundResponse, head: &head_parser::Head) -> bool {
+    head.method == b"HEAD" || (100..200).contains(&r.status) || r.status == 204 || r.status == 304
+}
+
 fn closes(r: &OutboundResponse, head: &head_parser::Head, shutdown: &ShutdownWatch) -> bool {
     r.close || head.connection_close || *shutdown.borrow()
 }
 
 /// `r` as the client of `head` reads it.
 fn wire(r: &OutboundResponse, head: &head_parser::Head, close: bool) -> Vec<u8> {
-    let no_body = head.method == b"HEAD"
-        || (100..200).contains(&r.status)
-        || r.status == 204
-        || r.status == 304;
-    r.wire(head.http10, no_body, close, now_unix())
+    r.wire(head.http10, sends_no_body(r, head), close, now_unix())
 }
 
 /// Writes `parts` and flushes them within the write deadline; false when that fails.
-async fn send(stream: &mut Stream, parts: &[&[u8]], write_ms: i64) -> bool {
+async fn send(stream: &mut ClientStream, parts: &[&[u8]], write_ms: i64) -> bool {
+    send_counted(stream, parts, write_ms, &AtomicUsize::new(0)).await
+}
+
+/// [`send`], with the bytes that went out so far in `went`.
+async fn send_counted(
+    stream: &mut ClientStream,
+    parts: &[&[u8]],
+    write_ms: i64,
+    went: &AtomicUsize,
+) -> bool {
     let write = async {
-        for p in parts {
-            stream.write_all(p).await?;
+        for mut p in parts.iter().copied() {
+            while !p.is_empty() {
+                let n = stream.write(p).await?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                went.fetch_add(n, Relaxed);
+                p = &p[n..];
+            }
         }
         stream.flush().await
     };
@@ -333,31 +544,149 @@ async fn send(stream: &mut Stream, parts: &[&[u8]], write_ms: i64) -> bool {
     )
 }
 
-/// A response whose body has no length up front: the head goes out at once, then every piece the
-/// upstream sends, flushed as it comes, chunked for an HTTP/1.1 client and delimited by the
-/// connection's close otherwise. `closing`: the request or the draining server ends the
-/// connection with this answer. A failure on either side drops the connection with no closing
-/// chunk, which is how the client learns the body is cut. `watch`: an event stream, which ends
+/// The write deadline, for an app with none, of an answer whose rest waits in a file.
+const REPLY_STALL_MS: i64 = 60_000;
+
+/// What a client took of an answer since [`STALLED`] of being waited for began.
+#[derive(Default)]
+struct Pace {
+    waited: Duration,
+    took: usize,
+    /// What it took in the time before.
+    before: usize,
+    /// The client was waited for before: what goes out from then on is what it took.
+    filled: bool,
+}
+
+impl Pace {
+    /// The least a client takes in that time to keep an answer that holds a connection to the
+    /// application while every one of them is taken, or memory while that is scarce: 11 KB a second.
+    const LEAST: usize = PACE / 2;
+
+    /// `n` bytes went out since `began`. What fills the buffers before the client is waited for the
+    /// first time does not count. `true`: the time is over, and it took less than the least, also
+    /// together with the time before: a program that reads slowly takes its answer in gulps some
+    /// seconds apart.
+    fn is_short(&mut self, began: Instant, n: usize) -> bool {
+        const AT_ONCE: Duration = Duration::from_millis(10);
+        let waited = began.elapsed();
+        if !self.filled && waited < AT_ONCE {
+            return false;
+        }
+        self.waited += waited;
+        if std::mem::replace(&mut self.filled, true) {
+            self.took += n;
+        }
+        if self.waited < STALLED {
+            return false;
+        }
+        self.waited = Duration::ZERO;
+        let (took, before) = (std::mem::take(&mut self.took), self.before);
+        self.before = took;
+        took < Self::LEAST && took + before < 2 * Self::LEAST
+    }
+
+    /// How long until the time is over, or until the first look: what fills the buffers is not
+    /// counted, and should take none of the time.
+    fn left(&self) -> Duration {
+        if self.filled {
+            STALLED.saturating_sub(self.waited)
+        } else {
+            FROM_MEMORY / 4
+        }
+    }
+}
+
+enum Pass {
+    Sent,
+    /// The client left or took too long.
+    Failed,
+    /// The rest is better read before the client takes it.
+    Slow,
+}
+
+/// Writes a piece of `up` to its client. Slow is a client of an answer that got no room after
+/// `until`, and while every connection to the application is taken any client that takes only a
+/// part. One that takes nothing then waits with its connection until `pace` ends it: to read ahead
+/// for it would fill the disk with what it may never take.
+async fn pass_on(
+    stream: &mut ClientStream,
+    piece: &mut Bytes,
+    up: &mut Arriving,
+    until: Instant,
+    write_ms: i64,
+    pace: &mut Pace,
+) -> Pass {
+    let end = ms(write_ms).map(|d| Instant::now() + d);
+    loop {
+        let (began, left, filled) = (Instant::now(), piece.len(), pace.filled);
+        let look = began + FROM_MEMORY;
+        let stop = match (up.had_no_room(), up.holds_the_last()) {
+            (_, true) => began + FROM_MEMORY / 4,
+            (true, false) => until.min(look),
+            (false, false) => look,
+        };
+        let written = tokio::time::timeout_at(stop, write_off(stream, piece)).await;
+        let took = left - piece.len();
+        let short = pace.is_short(began, took);
+        match written {
+            Ok(Ok(())) => return Pass::Sent,
+            Ok(Err(_)) => return Pass::Failed,
+            Err(_) if up.holds_the_last() => {
+                if short {
+                    return Pass::Failed;
+                }
+                if filled && took > 0 {
+                    return Pass::Slow;
+                }
+            }
+            Err(_) if up.had_no_room() && Instant::now() >= until => return Pass::Slow,
+            Err(_) if end.is_some_and(|end| Instant::now() >= end) => return Pass::Failed,
+            Err(_) => {}
+        }
+    }
+}
+
+/// A response whose body is not held whole (no length up front, or too long): the head goes out at
+/// once, then every piece the application sends, flushed as it comes. Without a length it is chunked
+/// for an HTTP/1.1 client and delimited by the connection's close otherwise. `closing`: the request
+/// or the draining server ends the connection with this answer. A failure on either side drops the
+/// connection with no closing chunk or short of the length, which is how the client learns the body
+/// is cut. `watch`: an event stream, which ends
 /// with the closing chunk and the connection when maintenance turns on for its client; the
 /// upstream connection is dropped, not pooled.
 #[allow(clippy::too_many_arguments)]
 async fn relay(
-    shared: &Shared,
-    mut stream: Stream,
+    shared: &Arc<Shared>,
+    mut stream: ClientStream,
     buf: BytesMut,
     req: &head_parser::Head,
-    mut up: crate::upstream::Streamed,
+    mut up: Arriving,
     closing: bool,
     write_ms: i64,
+    spool: Option<&Arc<Spool>>,
     mut watch: Option<Watch>,
-) -> Option<(Stream, BytesMut)> {
-    let chunked = up.head.upstream_chunked() && !req.http10;
-    up.head.chunked = chunked;
-    let close = up.head.close || closing || !chunked;
-    let wire = up.head.wire(req.http10, true, close, now_unix());
+) -> Option<(ClientStream, BytesMut)> {
+    let chunked = up.head().upstream_chunked() && !req.http10;
+    up.head_mut().chunked = chunked;
+    let close = up.head().close || closing || !(chunked || up.exact_length());
+    // A client that does not read holds a reply's file, or a PHP worker where there is none, so an
+    // app with no write timeout does not wait for ever.
+    let mut write_ms = write_ms;
+    if up.is_reply() && write_ms <= 0 {
+        write_ms = REPLY_STALL_MS;
+    }
+    let wire = up.head().wire(req.http10, true, close, now_unix());
     if !send(&mut stream, &[&wire], write_ms).await {
+        drop(stream);
+        up.visitor_left().await;
         return None;
     }
+    let mut spool = spool.filter(|_| up.can_read_ahead());
+    // A client that takes an answer that got no room faster than this needs no file.
+    let until = Instant::now() + FROM_MEMORY;
+    let place = stream.place();
+    let mut pace = Pace::default();
     loop {
         let next = match watch.as_mut() {
             Some(w) => tokio::select! {
@@ -369,22 +698,81 @@ async fn relay(
                     finish_close(stream, Vec::new(), write_ms).await;
                     return None;
                 }
-                next = up.next() => next,
+                next = place.unless_ended(up.next()) => next,
             },
-            None => up.next().await,
+            None => place.unless_ended(up.next()).await,
+        };
+        // A client that was slow a moment ago lost its place while the application was silent.
+        let Some(next) = next else {
+            drop(stream);
+            up.visitor_left().await;
+            return None;
         };
         match next {
             Ok(Some(piece)) if piece.is_empty() => {}
-            Ok(Some(piece)) => {
+            Ok(Some(mut piece)) => {
+                if let Some(files) = spool {
+                    let pass =
+                        pass_on(&mut stream, &mut piece, &mut up, until, write_ms, &mut pace).await;
+                    match pass {
+                        Pass::Sent => continue,
+                        Pass::Failed => {
+                            drop(stream);
+                            up.visitor_left().await;
+                            return None;
+                        }
+                        Pass::Slow => {
+                            (up, spool) = (up.read_ahead(files, shared), None);
+                            if write_ms <= 0 {
+                                write_ms = REPLY_STALL_MS;
+                            }
+                        }
+                    }
+                }
                 let size = format!("{:x}\r\n", piece.len());
-                let sent = if chunked {
-                    send(&mut stream, &[size.as_bytes(), &piece, b"\r\n"], write_ms).await
+                let parts: &[&[u8]] = if chunked {
+                    &[size.as_bytes(), &piece, b"\r\n"]
                 } else {
-                    send(&mut stream, &[&piece], write_ms).await
+                    &[&piece]
+                };
+                let (mut began, went) = (Instant::now(), AtomicUsize::new(0));
+                let sent = {
+                    let sending = send_counted(&mut stream, parts, write_ms, &went);
+                    let mut sending = std::pin::pin!(sending);
+                    // What a client takes at the pace of `send_long`.
+                    let (mut due, mut step) = (0, began);
+                    loop {
+                        let left = pace.left().min(STALLED.saturating_sub(step.elapsed()));
+                        match tokio::time::timeout(left, &mut sending).await {
+                            Ok(sent) => break sent,
+                            Err(_)
+                                if pace.is_short(began, went.swap(0, Relaxed))
+                                    && up.holds_the_last() =>
+                            {
+                                break false;
+                            }
+                            Err(_) => {
+                                began = Instant::now();
+                                if began - step < STALLED {
+                                    continue;
+                                }
+                                (due, step) = (due + Pace::LEAST, began);
+                                if due >= piece.len()
+                                    && up.holds_room()
+                                    && shared.answers_are_scarce()
+                                {
+                                    break false;
+                                }
+                            }
+                        }
+                    }
                 };
                 if !sent {
+                    drop(stream);
+                    up.visitor_left().await;
                     return None;
                 }
+                pace.is_short(began, went.into_inner());
             }
             Ok(None) => break,
             Err(e) => {
@@ -413,13 +801,13 @@ async fn relay(
 /// answer, the request and the draining server allow it.
 async fn relay_file(
     shared: &Shared,
-    mut stream: Stream,
+    mut stream: ClientStream,
     buf: BytesMut,
     req: &head_parser::Head,
     file: crate::static_files::FileAnswer,
     closing: bool,
     write_ms: i64,
-) -> Option<(Stream, BytesMut)> {
+) -> Option<(ClientStream, BytesMut)> {
     let close = file.head.close || closing;
     let wire = file.head.wire(req.http10, true, close, now_unix());
     if !send(&mut stream, &[&wire], write_ms).await {
@@ -468,9 +856,6 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Connections one listener serves at once.
-pub(crate) const CONNECTION_LIMIT: usize = 256 * 1024;
-
 /// Runs `f` until `deadline` (none = unbounded); `Err` = the deadline passed.
 pub(crate) async fn run_until_deadline<F: Future>(
     deadline: Option<Instant>,
@@ -502,22 +887,29 @@ enum Head {
 
 /// The request-head read for one connection: at most `cap` bytes (the read buffer size) until
 /// the head parses, within one read timeout that also covers the body (the returned deadline).
+/// `limits` gives both, and is asked again when a waiting connection gets its first byte.
 /// The first request's clock starts at accept; a kept-alive connection waits `read_to` for its
 /// first byte (the idle timeout equals the read timeout) and starts the clock there. The head is
 /// parsed again whenever a line may have completed, over at most the first `cap` bytes; an
 /// error in the request line is answered before the headers end.
 async fn read_head(
-    stream: &mut Stream,
+    stream: &mut ClientStream,
     mut buf: BytesMut,
-    cap: usize,
     first: bool,
-    read_to: Option<Duration>,
+    limits: impl Fn() -> HeadLimits,
     stop: &mut ShutdownWatch,
+    place: &Place,
 ) -> Head {
-    let clock = |from: Instant| read_to.map(|d| from + d);
+    stream.new_request();
+    let HeadLimits {
+        mut cap,
+        mut read_to,
+        ..
+    } = limits();
+    let clock = |from: Instant, read_to: Option<Duration>| read_to.map(|d| from + d);
     let mut idle = !first && buf.is_empty();
     let mut started = Instant::now();
-    let mut deadline = clock(started);
+    let mut deadline = clock(started, read_to);
     // Bytes pipelined behind the previous request are parsed at once.
     let mut dirty = !buf.is_empty();
     loop {
@@ -546,21 +938,24 @@ async fn read_head(
         buf.reserve(room.min(4096));
         let mut window = (&mut buf).limit(room);
         let read = run_until_deadline(deadline, stream.read_buf(&mut window));
-        let n = if idle {
-            tokio::select! {
-                biased;
-                _ = async { let _ = stop.wait_for(|v| *v).await; } => return Head::Close,
-                r = read => r,
-            }
-        } else {
-            read.await
+        // Only a head that has to be waited for: one that came whole behind the last request is
+        // being served.
+        place.wait();
+        let n = tokio::select! {
+            biased;
+            () = place.ended() => return Head::Close,
+            _ = async { let _ = stop.wait_for(|v| *v).await; }, if idle => return Head::Close,
+            r = read => r,
         };
         match n {
             Ok(Ok(n)) if n > 0 => {
                 if idle {
                     idle = false;
+                    // The route can have changed during the wait: this request gets the
+                    // limits of now.
+                    HeadLimits { cap, read_to, .. } = limits();
                     started = Instant::now();
-                    deadline = clock(started);
+                    deadline = clock(started, read_to);
                 }
                 dirty = buf[buf.len() - n..].contains(&b'\n');
             }
@@ -580,7 +975,7 @@ async fn read_head(
 }
 
 /// An error answer written with `Connection: close`, then the lingering close.
-async fn reject(stream: Stream, r: OutboundResponse, write_ms: i64) {
+async fn reject(stream: ClientStream, r: OutboundResponse, write_ms: i64) {
     let wire = r.wire(false, false, true, now_unix());
     finish_close(stream, wire, write_ms).await;
 }
@@ -676,30 +1071,34 @@ impl Site for PlainSite {
 struct Peer {
     ip: Option<IpAddr>,
     tls: Option<Arc<TlsClient>>,
+    place: Arc<Place>,
 }
 
 /// The connection loop for HTTP/1 (no h2c): the requests are read, bounded and answered one at a
 /// time.
-pub(crate) async fn serve_connection<S: Site>(site: S, stream: Stream, mut stop: ShutdownWatch) {
+pub(crate) async fn serve_connection<S: Site>(
+    site: S,
+    stream: pingora::protocols::Stream,
+    mut stop: ShutdownWatch,
+    place: Arc<Place>,
+) {
     let peer = Peer {
         ip: stream
             .get_socket_digest()
             .and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).map(|a| a.ip())),
         tls: site.tls(),
+        place,
     };
-    let mut stream = stream;
+    let mut stream = ClientStream::new(stream, peer.place.clone());
     let (mut prefix, mut first) = (BytesMut::new(), true);
     loop {
+        let limits = || site.limits();
+        let head = read_head(&mut stream, prefix, first, limits, &mut stop, &peer.place).await;
+        // The wait is over: nothing from here on may be ended.
+        if !peer.place.serve() {
+            return;
+        }
         let limits = site.limits();
-        let head = read_head(
-            &mut stream,
-            prefix,
-            limits.cap,
-            first,
-            limits.read_to,
-            &mut stop,
-        )
-        .await;
         match head {
             Head::Close => return,
             Head::Answer(r) => return reject(stream, r, limits.write_ms).await,
@@ -720,6 +1119,10 @@ pub(crate) async fn serve_connection<S: Site>(site: S, stream: Stream, mut stop:
                     let r = OutboundResponse::error(421, "Misdirected Request");
                     return reject(stream, r, limits.write_ms).await;
                 };
+                // From here on the app of the request says whether the peer is a proxy.
+                let from = tcp_peer_address(peer.ip);
+                let trusted = app.route().proxy_config.may_supply_forwarded_headers(&from);
+                peer.place.behind_proxy(trusted);
                 if !site.head_fits(&app, head.len) {
                     // The app is chosen: its own write timeout holds, not the listener's.
                     let write_ms = app.route().proxy_config.timeouts.write_ms;
@@ -743,21 +1146,31 @@ pub(crate) async fn serve_connection<S: Site>(site: S, stream: Stream, mut stop:
 /// no route, so the head is read with fixed limits.
 pub(crate) async fn serve_redirect(
     table: Arc<RedirectTable>,
-    mut stream: Stream,
+    stream: pingora::protocols::Stream,
     mut stop: ShutdownWatch,
+    place: Arc<Place>,
 ) {
     const HEAD_LIMIT: usize = 16 * 1024;
     const READ_TIMEOUT: Duration = Duration::from_secs(10);
     const WRITE_MS: i64 = 10_000;
+    let mut stream = ClientStream::new(stream, place.clone());
+    let limits = || HeadLimits {
+        cap: HEAD_LIMIT,
+        read_to: Some(READ_TIMEOUT),
+        write_ms: WRITE_MS,
+    };
     let head = read_head(
         &mut stream,
         BytesMut::new(),
-        HEAD_LIMIT,
         true,
-        Some(READ_TIMEOUT),
+        limits,
         &mut stop,
+        &place,
     )
     .await;
+    if !place.serve() {
+        return;
+    }
     let answer = match head {
         Head::Close => return,
         Head::Answer(r) => r,
@@ -774,6 +1187,46 @@ pub(crate) async fn serve_redirect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::{Connections, MAX_CONNECTIONS};
+
+    #[test]
+    fn a_client_is_judged_by_what_it_takes_once_the_buffers_are_full() {
+        const KB: usize = 1000;
+        let judge = |looks: &[(u64, usize)]| {
+            let mut pace = Pace::default();
+            let mut short = Vec::new();
+            for &(waited, took) in looks {
+                let began = Instant::now() - Duration::from_millis(waited);
+                short.push(pace.is_short(began, took));
+            }
+            short
+        };
+        assert_eq!(Pace::default().left(), Duration::from_millis(250));
+        // Takes nothing: over after 3 s, whatever filled the buffers.
+        assert_eq!(judge(&[(250, 200 * KB), (2750, 0)]), [false, true]);
+        // 30 KB a second.
+        assert_eq!(
+            judge(&[(250, 60 * KB), (1950, 58 * KB), (800, 24 * KB)]),
+            [false; 3]
+        );
+        // Less than 11 KB a second in the time before and this one together.
+        assert_eq!(
+            judge(&[(250, 0), (2750, 60 * KB), (3000, 0)]),
+            [false, false, true]
+        );
+        // 128 KB at once every 4.4 s, and then no more.
+        assert_eq!(
+            judge(&[
+                (250, 0),
+                (2750, 128 * KB),
+                (3000, 0),
+                (3000, 128 * KB),
+                (3000, 0),
+                (3000, 0)
+            ]),
+            [false, false, false, false, false, true]
+        );
+    }
 
     #[test]
     fn idle_buffer_shrinks_only_when_big_and_keeps_the_pending_bytes() {
@@ -804,5 +1257,50 @@ mod tests {
         let kept = shrink_idle_buffer(big, consumed);
         assert_eq!(&kept[..], b"GET /");
         assert!(kept.capacity() < 1024);
+    }
+
+    /// While memory is scarce and no file takes an answer, a slow client gets it whole at 15 KB a
+    /// second. The short end of one needs no room, so nothing hurries who takes that.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_gets_its_answer_while_memory_is_scarce() {
+        for (len, a_second, whole, after) in [
+            (50_000, 10_000, true, 4),
+            (200_000, 15_000, true, 13),
+            (200_000, 8_000, false, 4),
+            (200_000, 0, false, 4),
+            (50_000, 0, false, 61),
+        ] {
+            let table = Connections::new(4, 0, MAX_CONNECTIONS);
+            let place = table.take(None, false).expect("a place");
+            let (near, mut far) = tokio::io::duplex(4096);
+            let taking = tokio::spawn(async move {
+                let mut piece = vec![0; a_second];
+                while !piece.is_empty() && far.read_exact(&mut piece).await.is_ok() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            let mut stream = ClientStream::new(Box::new(near), place);
+            let answer = OutboundResponse::with(200, "image/jpeg", vec![0; len]);
+            let head = head_parser::Head::default();
+            let began = tokio::time::Instant::now();
+            let sent = send_long(&mut stream, &head, answer, false, None, || true).await;
+            assert_eq!(sent.is_ok(), whole, "{len} at {a_second}");
+            assert_eq!(began.elapsed().as_secs(), after, "{len} at {a_second}");
+            taking.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_connection_is_not_a_client_that_left() {
+        let table = Connections::new(1, 0, MAX_CONNECTIONS);
+        let place = table.take(None, false).expect("a place");
+        let (near, _far) = tokio::io::duplex(64);
+        let mut stream = ClientStream::new(Box::new(near), place);
+        let _new = table.take(None, false).expect("the first one ends");
+        let mut buf = BytesMut::new();
+        let left = client_left(&mut stream, &mut buf, 1024);
+        let soon = Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, left).await.is_err());
     }
 }

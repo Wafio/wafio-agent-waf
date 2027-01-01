@@ -36,6 +36,39 @@ impl fmt::Display for UrlError {
 
 impl std::error::Error for UrlError {}
 
+/// `url`, with a scheme or without one, as log lines and errors show it: without its userinfo.
+pub fn without_userinfo(url: &str) -> Cow<'_, str> {
+    let is_scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    let start = match url.find("://") {
+        Some(i) if is_scheme(&url[..i]) => i + 3,
+        _ if url.starts_with("fcgi:") => 5,
+        _ if url.starts_with("//") => 2,
+        _ => 0,
+    };
+    let rest = &url[start..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let at = authority.rfind('@').or_else(|| {
+        // A `/`, `?` or `#` written as is in a password ends the authority early: what is left is then
+        // no host and port, and the userinfo runs to the last `@`.
+        let after_host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map_or("", |(_, after)| after),
+            None => authority.find(':').map_or("", |i| &authority[i..]),
+        };
+        let is_port = after_host
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        rest.rfind('@')
+            .filter(|_| !after_host.is_empty() && !is_port)
+    });
+    match at {
+        Some(at) => Cow::Owned(format!("{}{}", &url[..start], &rest[at + 1..])),
+        None => Cow::Borrowed(url),
+    }
+}
+
 fn is_hex_digit(c: u8) -> bool {
     c.is_ascii_hexdigit()
 }
@@ -240,6 +273,36 @@ pub fn parse_query(query: &[u8]) -> (QueryParams, Option<UrlError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_userinfo_takes_the_userinfo_and_nothing_else() {
+        for (url, shown) in [
+            ("http://bob:s3cret@app:8080/x", "http://app:8080/x"),
+            ("http://token@app/x", "http://app/x"),
+            ("bob:s3cret@proxy:3128", "proxy:3128"),
+            ("//bob@app/x", "//app/x"),
+            ("fcgi:bob:s3cret@app", "fcgi:app"),
+            ("http://bob:p@ss@app", "http://app"),
+            ("http://bob:s3/cr?et#@app/x", "http://app/x"),
+            ("http://bob:/s3cret@app", "http://app"),
+            ("https://bob:s3cret@app/p?q=@", "https://app/p?q=@"),
+            ("http://bob:s3cret@app/a@b", "http://app/a@b"),
+            ("http://bob:s3cret@[::1]:8080/a@b", "http://[::1]:8080/a@b"),
+            ("http://bob@[fe80::1%25eth0]/x", "http://[fe80::1%25eth0]/x"),
+        ] {
+            assert_eq!(without_userinfo(url), shown, "{url}");
+        }
+        for url in [
+            "http://app",
+            "app:8080",
+            "http://app/a@b",
+            "http://app:80/a@b?c=d@e",
+            "http://[::1]:8080/a@b",
+            "http://[::1]/a@b",
+        ] {
+            assert_eq!(without_userinfo(url), url);
+        }
+    }
 
     #[test]
     fn unescape_cow_borrows_when_nothing_decodes() {

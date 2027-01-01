@@ -97,16 +97,50 @@ pub(super) fn kept_name(segment: &[u8]) -> bool {
         .is_ok()
 }
 
-/// Endings of a name that a PHP server runs: the folder never serves these as files.
+/// Endings of a name that a PHP server runs: the folder never serves these, or a copy of one, as files.
 const PHP_ENDINGS: [&str; 10] = [
     ".php", ".php3", ".php4", ".php5", ".php6", ".php7", ".php8", ".phtml", ".phar", ".phps",
 ];
 
-fn php_name(name: &[u8]) -> bool {
-    PHP_ENDINGS.iter().any(|ending| {
-        name.len() >= ending.len()
-            && name[name.len() - ending.len()..].eq_ignore_ascii_case(ending.as_bytes())
-    })
+/// Endings that an editor, or a copy made by hand, puts after a file name, besides `~`, `#` and a number.
+const COPY_ENDINGS: [&str; 6] = [".bak", ".old", ".orig", ".save", ".swp", ".dist"];
+
+/// Whether a PHP server runs a file of this name, or the name is that of a copy of one (`db.php~`, `config.php.bak`): an
+/// ending of [`PHP_ENDINGS`], with any number of copy endings after it.
+fn php_name(mut name: &[u8]) -> bool {
+    loop {
+        if PHP_ENDINGS
+            .iter()
+            .any(|ending| without_ending(name, ending).is_some())
+        {
+            return true;
+        }
+        let Some(original) = copied_name(name) else {
+            return false;
+        };
+        name = original;
+    }
+}
+
+/// `name` without `ending`, in any case.
+fn without_ending<'a>(name: &'a [u8], ending: &str) -> Option<&'a [u8]> {
+    let (rest, last) = name.split_at_checked(name.len().checked_sub(ending.len())?)?;
+    last.eq_ignore_ascii_case(ending.as_bytes()).then_some(rest)
+}
+
+/// The name that `name` is a copy of, by its last ending.
+fn copied_name(name: &[u8]) -> Option<&[u8]> {
+    if let [original @ .., b'~' | b'#'] = name {
+        return Some(original);
+    }
+    COPY_ENDINGS
+        .iter()
+        .find_map(|ending| without_ending(name, ending))
+        .or_else(|| {
+            let dot = name.iter().rposition(|&c| c == b'.')?;
+            let number = &name[dot + 1..];
+            (!number.is_empty() && number.iter().all(u8::is_ascii_digit)).then(|| &name[..dot])
+        })
 }
 
 /// A path the folder may answer for, cut into its segments.
@@ -133,7 +167,7 @@ fn servable(segment: &[u8], first: bool) -> bool {
 /// The segments of `path` (the decoded path of the request, dot segments resolved), or `None`
 /// when the folder never serves it: not an absolute path, over [`MAX_PATH`] or [`MAX_SEGMENTS`],
 /// a `.` or `..` segment that the request path should have lost already, a hidden or kept name,
-/// a control byte or backslash, or a last name a PHP server runs. An empty segment (a doubled or
+/// a control byte or backslash, or a last name a PHP server runs or a copy of one. An empty segment (a doubled or
 /// a final slash) is not a name.
 pub(super) fn plan(path: &[u8]) -> Option<Target<'_>> {
     if path.len() > MAX_PATH {
@@ -289,22 +323,55 @@ mod tests {
     #[test]
     fn a_last_name_that_a_php_server_runs_is_refused_in_any_case_and_a_directory_is_not_a_name() {
         for name in [
-            "x.php", "x.PHP", "x.pHp", "x.php3", "x.php4", "x.php5", "x.php6", "x.php7", "x.php8",
-            "x.phtml", "x.PHTML", "x.phar", "x.phps", "a.b.php",
+            "x.php",
+            "x.PHP",
+            "x.pHp",
+            "x.php3",
+            "x.php4",
+            "x.php5",
+            "x.php6",
+            "x.php7",
+            "x.php8",
+            "x.phtml",
+            "x.PHTML",
+            "x.phar",
+            "x.phps",
+            "a.b.php",
+            "db.php~",
+            "db.PHP.bak",
+            "config.php.bak.1",
+            "config.php.1",
+            "x.php.OLD",
+            "x.php.orig",
+            "x.php3.save",
+            "x.php.swp",
+            "x.phtml.dist",
+            "#x.php#",
         ] {
             assert_eq!(names(&format!("/{name}")), None, "{name}");
             assert_eq!(names(&format!("/a/{name}")), None, "{name}");
         }
         for name in [
             "x.php9",
-            "x.php.txt",
             "x.phpx",
             "x.ph",
             "phpx",
             "php",
             "x.html",
             "x.pharm",
-            "x.php~",
+            "x.phpunit.js",
+            "index.php.html",
+            "style.php.css",
+            "main.php.js",
+            "x.phar.asc",
+            "x.phar.sha256",
+            "composer.phar.sig",
+            "report.php-8.pdf",
+            "x.php.txt",
+            "x.php-old",
+            "x.php_",
+            "db.phpbak",
+            "x.php.v2",
         ] {
             assert!(names(&format!("/{name}")).is_some(), "{name}");
         }

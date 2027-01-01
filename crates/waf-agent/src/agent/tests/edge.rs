@@ -178,8 +178,7 @@ fn switching_the_last_part_off_is_answered_with_a_status_with_no_features_at_the
 }
 
 #[test]
-fn a_bundle_with_a_main_host_that_is_not_one_of_the_hosts_is_refused_and_the_previous_one_serves_on()
- {
+fn a_main_host_that_is_not_one_of_the_hosts_keeps_the_app_on_its_previous_settings() {
     let (a, proxy, _dir) = agent_with_keys();
     let good = app_with(
         SHOP,
@@ -193,21 +192,16 @@ fn a_bundle_with_a_main_host_that_is_not_one_of_the_hosts_is_refused_and_the_pre
         18080,
         &format!(",{}", tls_with_main("other.example.com")),
     );
-    assert_eq!(
-        apply(&a, &bundle_of(&[bad]), 2),
-        Err(BundleError::Apply("invalid TLS site settings".into()))
-    );
-    assert_eq!(proxy.applied.lock().unwrap().len(), 1);
-    assert_eq!(a.generation().0, 1);
-    assert_eq!(
-        a.edge_statuses(false).len(),
-        1,
-        "the first bundle's part still runs"
-    );
+    apply(&a, &bundle_of(&[bad]), 2).unwrap();
+    assert!(app_refused(&a, SHOP));
+    let tls = proxy.tls.lock().unwrap();
+    assert_eq!(tls.len(), 2);
+    let hosts = |n: usize| tls[n][0].as_ref().map(|t| t.canonical_host.clone());
+    assert_eq!(hosts(1), hosts(0), "the site of the first bundle serves on");
 }
 
 #[test]
-fn a_prefix_or_a_size_the_proxy_cannot_take_refuses_the_bundle() {
+fn a_prefix_or_a_size_the_proxy_cannot_take_keeps_that_app_out() {
     let (a, proxy, _ready) = agent();
     for extra in [
         r#","proxy_config":{"strip_path_prefix":"/a/../b"}"#,
@@ -216,13 +210,10 @@ fn a_prefix_or_a_size_the_proxy_cannot_take_refuses_the_bundle() {
         r#","compression":{"enabled":true,"min_bytes":-1}"#,
         r#","compression":{"enabled":true,"min_bytes":1048577}"#,
     ] {
-        assert_eq!(
-            apply(&a, &bundle_of(&[app_with("p1", 18080, extra)]), 1),
-            Err(BundleError::Apply("invalid app route in WAF bundle".into())),
-            "{extra}"
-        );
+        apply(&a, &bundle_of(&[app_with("p1", 18080, extra)]), 1).unwrap();
+        assert!(app_refused(&a, "p1"), "{extra}");
     }
-    assert!(proxy.applied.lock().unwrap().is_empty());
+    assert!(proxy.applied.lock().unwrap().iter().all(Vec::is_empty));
     // The edges of the range pass: no size at all, and one megabyte.
     for extra in [
         r#","compression":{"enabled":true,"min_bytes":0}"#,
@@ -346,7 +337,7 @@ fn the_path_prefix_cases_of_the_control_plane_get_the_same_answer() {
         let refused = case.get("message").is_some();
         assert_eq!(strip_path_prefix_fault(prefix).is_some(), refused, "{name}");
 
-        // The same through a bundle: the route is refused whole, or the bundle goes in.
+        // The same through a bundle: the app is reported as refused, or takes the entry.
         let app = serde_json::json!({
             "app_id": "p1", "listen_host": "127.0.0.1", "listen_port": 18080,
             "upstream": "http://127.0.0.1:9000", "mode": "monitor",
@@ -354,11 +345,8 @@ fn the_path_prefix_cases_of_the_control_plane_get_the_same_answer() {
         });
         let bundle = format!(r#"{{"apps":[{app}]}}"#);
         let generation = i64::try_from(i).unwrap() + 1;
-        assert_eq!(
-            apply(&a, &bundle, generation).is_err(),
-            refused,
-            "{name}: as a bundle"
-        );
+        apply(&a, &bundle, generation).unwrap();
+        assert_eq!(app_refused(&a, "p1"), refused, "{name}: as a bundle");
     }
 }
 

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::custom_rules_v2::{FormValue, ParsedBody};
 use crate::field_names::unescape_form_leniently;
 use crate::rule_memory::{RULE_MEMORY, Room, memory_of};
+use wafio_domain::charset::{body_declares_iso2022, strip_designations};
 use wafio_domain::json_text::{self, Value};
 use wafio_domain::text_helpers::eq_ignore_case;
 
@@ -17,7 +18,6 @@ use wafio_domain::text_helpers::eq_ignore_case;
 pub const BODY_PARSE_LIMIT_BYTES: usize = 64 * 1024;
 /// A JSON body is read up to this.
 pub const JSON_PARSE_LIMIT_BYTES: usize = 1 << 20;
-pub const MULTIPART_PART_LIMIT: usize = 64;
 pub const PART_VALUE_LIMIT_BYTES: usize = 64 * 1024;
 pub const FILE_PREVIEW_LIMIT_BYTES: usize = 4 * 1024;
 /// Of the joined texts of the targets rules name, a request keeps this many and this much.
@@ -61,6 +61,8 @@ struct Source {
     by_name: OnceLock<Vec<u8>>,
     texts: [OnceLock<(TextKey, Vec<u8>)>; KEPT_TEXTS],
     text_bytes: AtomicUsize,
+    /// The parts of a multipart body as the strict reader alone has them.
+    strict: OnceLock<Option<RuleBody>>,
     /// What a script engine made of the document.
     converted: OnceLock<Box<dyn Any + Send + Sync>>,
     /// A script was not given the document, though it asked for it.
@@ -135,6 +137,17 @@ impl RuleBody {
 
     pub fn is_parsed(&self) -> bool {
         self.0.parsed.get().is_some()
+    }
+
+    /// A multipart body as the strict reader alone has it; None when its readers agree.
+    pub(crate) fn strict(&self) -> Option<RuleBody> {
+        if self.0.json {
+            return None;
+        }
+        self.0
+            .strict
+            .get_or_init(|| self.get().strict.as_deref().map(|p| p.clone().into()))
+            .clone()
     }
 
     /// How long [`RuleBody::get`] took the one time it parsed.
@@ -356,10 +369,15 @@ fn read_body(content_type: &[u8], raw: &[u8], over: bool) -> ParsedBody {
     if raw.is_empty() {
         return p;
     }
+    // A multipart body gives its parts both ways itself.
+    let iso2022 = body_declares_iso2022(content_type, raw);
     if is_json(&p.content_type) {
         read_json_body(raw, over, &mut p);
+        if iso2022 {
+            p.json.iter_mut().for_each(strip_json_escapes);
+        }
     } else if p.content_type == "application/x-www-form-urlencoded" {
-        read_form_body(raw, &mut p);
+        read_form_body(raw, iso2022, &mut p);
     } else if p.content_type.starts_with("multipart/") {
         let f = MULTIPART_PARSE_HOOK
             .get()
@@ -367,6 +385,25 @@ fn read_body(content_type: &[u8], raw: &[u8], over: bool) -> ParsedBody {
         f(content_type, raw, &mut p);
     }
     p
+}
+
+/// Takes the escape sequences of an ISO 2022 charset out of a text, as the application's decoder does.
+fn strip_escapes(text: &mut Vec<u8>) {
+    if let Cow::Owned(plain) = strip_designations(text) {
+        *text = plain;
+    }
+}
+
+fn strip_json_escapes(value: &mut Value) {
+    match value {
+        Value::String(s) => strip_escapes(s),
+        Value::Array(all) => all.iter_mut().for_each(strip_json_escapes),
+        Value::Object(members) => members.iter_mut().for_each(|(name, v)| {
+            strip_escapes(name);
+            strip_json_escapes(v);
+        }),
+        _ => {}
+    }
 }
 
 fn media_type_of(ct: &[u8]) -> String {
@@ -463,8 +500,12 @@ fn is_json_lines(raw: &[u8]) -> bool {
         .all(|line| is_blank(line) || json_text::is_valid_json(line))
 }
 
-fn read_form_body(raw: &[u8], p: &mut ParsedBody) {
-    p.form_pairs = read_form_pairs(raw);
+fn read_form_body(raw: &[u8], iso2022: bool, p: &mut ParsedBody) {
+    p.form_pairs = if iso2022 {
+        read_form_pairs_without_escapes(raw)
+    } else {
+        read_form_pairs(raw)
+    };
     for kv in &p.form_pairs {
         let k = String::from_utf8_lossy(&kv.name).into_owned();
         let v = String::from_utf8_lossy(&kv.value).into_owned();
@@ -478,6 +519,16 @@ fn read_form_body(raw: &[u8], p: &mut ParsedBody) {
             }
         }
     }
+}
+
+/// [`read_form_pairs`] as an application that decodes them with an ISO 2022 charset has them.
+pub fn read_form_pairs_without_escapes(s: &[u8]) -> Vec<FormValue> {
+    let mut pairs = read_form_pairs(s);
+    for pair in &mut pairs {
+        strip_escapes(&mut pair.name);
+        strip_escapes(&mut pair.value);
+    }
+    pairs
 }
 
 /// Every '&'-separated pair, leniently unescaped.
@@ -1043,6 +1094,27 @@ mod tests {
         assert_eq!(last("json:/a"), "y");
         assert_eq!(last("param:a"), "y");
         assert_eq!(last("json:/b"), "k\n2");
+    }
+
+    #[test]
+    fn a_declared_iso_2022_body_is_read_without_its_escapes() {
+        let read = |media: &str, body: &[u8]| {
+            let content_type = format!("{media}; charset=iso-2022-jp");
+            parse_body_for_rules(content_type.as_bytes(), body)
+        };
+        let form = read("application/x-www-form-urlencoded", b"q=UN%1B%28BION");
+        assert_eq!(form.form_pairs[0].value, b"UNION");
+        assert_eq!(form.form["q"], "UNION");
+        let json = read("application/json", br#"{"q":["UN\u001b(BION"]}"#);
+        let Some(Value::Object(members)) = &json.json else {
+            panic!("no document")
+        };
+        assert_eq!(
+            members[0].1,
+            Value::Array(vec![Value::String(b"UNION".to_vec())])
+        );
+        let undeclared = parse_body_for_rules(b"application/x-www-form-urlencoded", b"q=%1B%28B");
+        assert_eq!(undeclared.form_pairs[0].value, b"\x1b(B");
     }
 
     #[test]

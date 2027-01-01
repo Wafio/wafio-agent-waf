@@ -1,23 +1,26 @@
 //! The base executor built at start and the per-app executors built from a bundle's rules_json
 //! (`AnalyzeConfig`).
 
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::Arc;
 
 use wafio_agent_io::ip_jail::JailTracker;
 use wafio_agent_pages::challenge::ChallengeSettings;
+use wafio_agent_pages::good_bots::{GoodBots, PublishedRanges};
 use wafio_application::blocklist;
 use wafio_application::deps::engine::bot_protection_from_rules;
 use wafio_application::ratelimit;
-use wafio_application::{
-    AnalyzeConfig, DisabledGeoLookup, GeoLookup, cache_base_semantic_config, default_malware_engine,
-};
+use wafio_application::{AnalyzeConfig, cache_base_semantic_config, default_malware_engine};
 use wafio_engine_api::{
-    ParamBaseline, SsrfConfig, engine, parse_ssrf_blocklist_lines, read_ssrf_blocklist_file,
+    ParamBaseline, SsrfBlocklist, SsrfConfig, engine, parse_ssrf_blocklist_lines,
 };
 use wafio_engine_rules::LoadResult;
 use wafio_engine_rules::bot_defaults::{
     default_bad_bot_ua_blocklist, default_ja3_blocklist, default_ja4_blocklist,
 };
+use wafio_geo::{MmdbCountryLookup, ReloadableCountryLookup};
 use wafio_proxy::AppAnalysisSetup;
 
 /// The executor built at start: the base every bundle executor copies.
@@ -28,6 +31,8 @@ pub struct BaseExecutor {
     pub challenge: Option<ChallengeSettings>,
     /// Shared by every executor built from this one.
     pub jail: Option<Arc<JailTracker>>,
+    /// The country database of `config`, to load a newer file into.
+    pub countries: Arc<MmdbCountryLookup>,
 }
 
 /// The concrete stores behind an executor (the cleaner and unblock commands need them).
@@ -69,7 +74,10 @@ fn challenge_of(rules_json: &[u8], load: &LoadResult) -> Option<ChallengeSetting
         .rev()
         .find(|(k, _)| k.as_slice() == b"challenge")?;
     let raw = encode(&block.1);
-    ChallengeSettings::from_rules_json(&raw)
+    let mut settings = ChallengeSettings::from_rules_json(&raw)?;
+    // Read by the rules loader, which keeps a value it does not know from refusing the block.
+    settings.page_status = load.challenge.as_ref()?.page_status;
+    Some(settings)
 }
 
 /// Compact JSON of a parsed value (only re-read by JSON decoders, so whitespace and
@@ -127,15 +135,63 @@ fn apply_rules(cfg: &mut AnalyzeConfig, load: &LoadResult) {
 }
 
 /// Opens the MaxMind country database when one is configured and
-/// it opens, else `DisabledGeoLookup` (country rules never match; the failure is logged).
-fn open_geo_lookup(country_db: &str) -> Arc<dyn GeoLookup> {
-    if !country_db.is_empty() {
-        match wafio_geo::open_country_lookup(country_db) {
-            Ok(l) => return l,
-            Err(e) => tracing::info!("agent geo db open failed ({country_db}): {e}"),
-        }
+/// it opens, else a lookup without one (country rules never match; the failure is logged).
+fn open_geo_lookup(country_db: &str) -> MmdbCountryLookup {
+    let countries = MmdbCountryLookup::closed();
+    if let Err(e) = countries.reload(country_db) {
+        tracing::info!("agent geo db open failed ({country_db}): {e}");
     }
-    Arc::new(DisabledGeoLookup)
+    countries
+}
+
+/// The largest SSRF blocklist file that is read.
+const SSRF_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// The list of a file the rules name. Only a regular file is read: it is opened without waiting,
+/// and no more than the limit is taken from it.
+fn read_ssrf_file(path: &Path) -> std::io::Result<SsrfBlocklist> {
+    let regular = |m: std::fs::Metadata| {
+        if m.is_file() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("not a regular file"))
+        }
+    };
+    // Asked before the open too: opening a device can act on it.
+    regular(std::fs::metadata(path)?)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    regular(file.metadata()?)?;
+    let mut data = Vec::new();
+    file.take(SSRF_FILE_LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > SSRF_FILE_LIMIT {
+        return Err(std::io::Error::other("larger than 16 MB"));
+    }
+    let lines: Vec<&[u8]> = data.split(|&c| c == b'\n').collect();
+    Ok(parse_ssrf_blocklist_lines(&lines))
+}
+
+/// The SSRF settings of a rules document: the lines it holds, else the file it names. None when it
+/// has neither or the file cannot be read, and the application then runs without a list of its own.
+fn ssrf_config_of(load: &LoadResult) -> Option<Arc<SsrfConfig>> {
+    let spec = load.ssrf_blocklist.as_ref()?;
+    let list = if !spec.ssrf_blocklist.is_empty() {
+        parse_ssrf_blocklist_lines(&spec.ssrf_blocklist)
+    } else if !spec.ssrf_blocklist_path.is_empty() {
+        let path = &spec.ssrf_blocklist_path;
+        read_ssrf_file(Path::new(path))
+            .inspect_err(|e| {
+                tracing::warn!("SSRF blocklist {path:?} not read, going on without it: {e}")
+            })
+            .ok()?
+    } else {
+        return None;
+    };
+    Some(Arc::new(SsrfConfig {
+        blocklist: Some(Arc::new(list)),
+    }))
 }
 
 /// The startup executor of `wafio-waf-agent` (rules path never set → the builtin rules,
@@ -147,48 +203,39 @@ pub fn startup_executor(
 ) -> Result<BaseExecutor, String> {
     let rules = wafio_engine_rules::builtin_rules_json();
     let load = wafio_engine_rules::load_rules_json(rules).map_err(|e| e.to_string())?;
+    let countries = Arc::new(open_geo_lookup(geo_country_db));
     let mut cfg = AnalyzeConfig {
         param_anomaly: Some(stores.param_anomaly.clone()),
         block_store: Some(stores.block.clone()),
         rate_limit_store: Some(stores.rate.clone()),
-        geo_lookup: Some(open_geo_lookup(geo_country_db)),
+        geo_lookup: Some(countries.clone()),
         project_id: "agent-local".into(),
         // One engine shared by every app.
         malware_hash_engine: Some(default_malware_engine()),
         ..Default::default()
     };
     apply_rules(&mut cfg, &load);
-    if let Some(spec) = &load.ssrf_blocklist {
-        let bl = if !spec.ssrf_blocklist.is_empty() {
-            Some(parse_ssrf_blocklist_lines(&spec.ssrf_blocklist))
-        } else if !spec.ssrf_blocklist_path.is_empty() {
-            read_ssrf_blocklist_file(std::path::Path::new(&spec.ssrf_blocklist_path)).ok()
-        } else {
-            None
-        };
-        cfg.ssrf_config = bl.map(|bl| {
-            Arc::new(SsrfConfig {
-                blocklist: Some(Arc::new(bl)),
-            })
-        });
-    }
+    cfg.ssrf_config = ssrf_config_of(&load);
     cache_base_semantic_config(&mut cfg);
     Ok(BaseExecutor {
         config: cfg,
         challenge: challenge_of(rules, &load),
         jail,
+        countries,
     })
 }
 
 /// An executor for `rules_json` on top of the startup
 /// executor `base` (shared GeoIP lookup), keeping the stores of `prior` (same app or the
-/// shared executor of the previous bundle) so limits survive a bundle reload. Returns the
-/// stores it uses so the caller can clean and unblock them.
+/// shared executor of the previous bundle) so limits survive a bundle reload. `published` holds
+/// the good bot addresses of the same bundle. Returns the stores it uses so the caller can clean
+/// and unblock them.
 pub fn executor_for_rules(
     base: &BaseExecutor,
     rules_json: &[u8],
     project_id: &str,
     prior: Option<&Stores>,
+    published: &PublishedRanges,
 ) -> Result<(AppAnalysisSetup, Stores), String> {
     match wafio_engine_rules::check_rules_json(rules_json) {
         Ok(ignored) => ignored.iter().for_each(|l| tracing::info!("{l}")),
@@ -204,24 +251,7 @@ pub fn executor_for_rules(
     cfg.block_store = Some(stores.block.clone());
     cfg.rate_limit_store = Some(stores.rate.clone());
     cfg.param_anomaly = Some(stores.param_anomaly.clone());
-    cfg.ssrf_config = None;
-    if let Some(spec) = &load.ssrf_blocklist {
-        let bl = if !spec.ssrf_blocklist.is_empty() {
-            Some(parse_ssrf_blocklist_lines(&spec.ssrf_blocklist))
-        } else if !spec.ssrf_blocklist_path.is_empty() {
-            Some(
-                read_ssrf_blocklist_file(std::path::Path::new(&spec.ssrf_blocklist_path))
-                    .map_err(|_| "failed to load SSRF blocklist".to_string())?,
-            )
-        } else {
-            None
-        };
-        cfg.ssrf_config = bl.map(|bl| {
-            Arc::new(SsrfConfig {
-                blocklist: Some(Arc::new(bl)),
-            })
-        });
-    }
+    cfg.ssrf_config = ssrf_config_of(&load);
     cfg.custom_gui_rules.clear();
     cfg.custom_script_rules.clear();
     cfg.custom_tuning_rules.clear();
@@ -234,7 +264,16 @@ pub fn executor_for_rules(
         .and_then(|s| crate::siem::sender_from_options(&s.webhook_url));
     let exec = AppAnalysisSetup {
         analyze: cfg,
+        regex_reads: Default::default(),
         challenge: challenge_of(rules_json, &load),
+        // Without bot settings too: Google's published ranges do not come from them.
+        good_bots: GoodBots::new(
+            load.bot_protection
+                .as_ref()
+                .map_or(&[][..], |b| &b.good_bots),
+            published,
+        ),
+        own_bot_lists: load.bot_protection.as_ref().map(bot_protection_from_rules),
         jail: base.jail.clone(),
         siem,
     };
@@ -273,14 +312,85 @@ mod tests {
         assert_eq!(old, new);
     }
 
-    /// No database → `DisabledGeoLookup` (country rules never match); an
+    #[test]
+    fn the_status_of_the_check_page_reaches_the_challenge_settings() {
+        let doc = br#"{"challenge":{"enabled":true,"page_status":403}}"#;
+        let load = wafio_engine_rules::load_rules_json(doc).unwrap();
+        assert_eq!(challenge_of(doc, &load).unwrap().page_status, 403);
+    }
+
+    /// A User-Agent list with a pattern that does not compile is not used at all, until a rules document
+    /// without that pattern arrives.
+    #[test]
+    fn a_wrong_user_agent_pattern_leaves_its_list_unused_until_it_is_removed() {
+        let base = startup_executor(&Stores::new(), "", None).unwrap();
+        let action = |list: &str| {
+            let rules = format!(
+                r#"{{"bot_protection":{{"enabled":true,"mode":"block","ua_blocklist":{list}}}}}"#
+            );
+            let (exec, _) =
+                executor_for_rules(&base, rules.as_bytes(), "p", None, &Default::default())
+                    .unwrap();
+            let req = IncomingRequest {
+                method: b"GET".to_vec(),
+                uri: b"/".to_vec(),
+                remote_address: b"203.0.113.4".to_vec(),
+                user_agent: b"acmebot/1.0".to_vec(),
+                ..Default::default()
+            };
+            wafio_application::analyze(&req, &exec.analyze).action
+        };
+        assert_ne!(action(r#"["acmebot","(unclosed"]"#), "block");
+        assert_eq!(action(r#"["acmebot"]"#), "block");
+    }
+
+    /// A list file that cannot be read leaves the application running without the list; only a
+    /// regular file of at most 16 MB is read.
+    #[test]
+    fn an_ssrf_list_file_that_cannot_be_read_does_not_refuse_the_application() {
+        let dir = crate::test_dir::TestDir::new(&format!("wafio-ssrf-{}", std::process::id()));
+        let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        std::fs::write(file("list"), "# own hosts\nmeta.test\r\n.corp.test\n").unwrap();
+        std::fs::File::create(file("large"))
+            .unwrap()
+            .set_len(17 * 1024 * 1024)
+            .unwrap();
+        nix::unistd::mkfifo(file("fifo").as_str(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let base = startup_executor(&Stores::new(), "", None).unwrap();
+        for (path, listed) in [
+            (file("list"), true),
+            (file("missing"), false),
+            (file(""), false),
+            (file("large"), false),
+            (file("fifo"), false),
+            ("/dev/zero".into(), false),
+        ] {
+            let rules = format!(r#"{{"ssrf":{{"ssrf_blocklist_path":"{path}"}}}}"#);
+            let (exec, _) =
+                executor_for_rules(&base, rules.as_bytes(), "p", None, &Default::default())
+                    .expect(&path);
+            let list = exec
+                .analyze
+                .ssrf_config
+                .as_ref()
+                .and_then(|c| c.blocklist.as_ref());
+            assert_eq!(list.is_some(), listed, "{path}");
+            if let Some(list) = list {
+                assert!(list.hosts.contains(&b"meta.test"[..]), "{list:?}");
+                assert_eq!(list.suffixes, [b".corp.test"]);
+            }
+        }
+    }
+
+    /// No database → country rules never match; an
     /// unreadable one → the same, with a log line.
     #[test]
     fn missing_country_database_means_no_country_rules() {
         let rules = br#"{"geo":{"block_countries":["US"]}}"#;
         for db in ["", "/nonexistent/country.mmdb"] {
             let base = startup_executor(&Stores::new(), db, None).unwrap();
-            let (exec, _) = executor_for_rules(&base, rules, "p", None).unwrap();
+            let (exec, _) =
+                executor_for_rules(&base, rules, "p", None, &Default::default()).unwrap();
             assert_eq!(verdict(&exec, "8.8.8.8"), "allow", "db {db:?}");
         }
     }
@@ -292,7 +402,7 @@ mod tests {
     fn known_malware_upload_is_blocked_through_the_built_executor() {
         let base = startup_executor(&Stores::new(), "", None).unwrap();
         let rules = br#"{"content_scan":{"enabled":true,"mode":"block","scan_multipart":true}}"#;
-        let (exec, _) = executor_for_rules(&base, rules, "p", None).unwrap();
+        let (exec, _) = executor_for_rules(&base, rules, "p", None, &Default::default()).unwrap();
         let eicar = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         let upload = |content: &[u8]| {
             let mut body = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.com\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
@@ -319,7 +429,8 @@ mod tests {
     #[test]
     fn script_rules_run_in_the_agent() {
         let base = startup_executor(&Stores::new(), "", None).unwrap();
-        let (mut exec, _) = executor_for_rules(&base, b"{}", "p", None).unwrap();
+        let (mut exec, _) =
+            executor_for_rules(&base, b"{}", "p", None, &Default::default()).unwrap();
         let rule = |id: &str, script: &str| wafio_engine_rules::CustomScriptRule {
             id: id.into(),
             enabled: true,
@@ -354,13 +465,27 @@ mod tests {
         let Ok(db) = std::env::var("WAFIO_TEST_GEO_COUNTRY_DB") else {
             return;
         };
-        let base = startup_executor(&Stores::new(), &db, None).unwrap();
-        let (block, _) =
-            executor_for_rules(&base, br#"{"geo":{"block_countries":["US"]}}"#, "p", None).unwrap();
+        // The file comes after the start, as it does with a first download.
+        let base = startup_executor(&Stores::new(), "", None).unwrap();
+        base.countries.reload(&db).unwrap();
+        let (block, _) = executor_for_rules(
+            &base,
+            br#"{"geo":{"block_countries":["US"]}}"#,
+            "p",
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(verdict(&block, "8.8.8.8"), "block");
         assert_eq!(verdict(&block, "1.1.1.1"), "allow");
-        let (allow, _) =
-            executor_for_rules(&base, br#"{"geo":{"allow_countries":["US"]}}"#, "p", None).unwrap();
+        let (allow, _) = executor_for_rules(
+            &base,
+            br#"{"geo":{"allow_countries":["US"]}}"#,
+            "p",
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(verdict(&allow, "8.8.8.8"), "allow");
         assert_eq!(verdict(&allow, "1.1.1.1"), "block");
     }

@@ -5,21 +5,19 @@
 use sha2::{Digest, Sha256};
 use wafio_bytetext::norm::NFKD;
 use wafio_bytetext::strings::{eq_ignore_case, to_lowercase, to_uppercase, trim_whitespace};
-use wafio_bytetext::unicode::{
-    CC, CF, ME, MN, Z, in_any_table, is_space, to_lowercase as code_point_lower,
-    to_uppercase as code_point_upper,
-};
+use wafio_bytetext::unicode::{CC, CF, ME, MN, Z, in_any_table, is_space};
 use wafio_bytetext::utf8::{decode_code_point, push_code_point};
 use wafio_domain::{
     ANALYZE_METHOD_POLICY, AnalysisResult, BODY_SCAN_SKIPPED_DECOMPRESS_BUDGET, IncomingRequest,
 };
 
+use crate::analyze::Pass;
 use crate::analyze::{AnalyzeConfig, first_header_value, geo_client_ip, raw_query_of_uri};
 use crate::deps::engine::{
     FormKeyMatcher, PathExceptionConfig, allows_method, login_scope_key, unescape_form_leniently,
 };
 use crate::geo::{parse_ip, to_ipv4};
-use wafio_domain::multipart::{MultipartParser, ReadError, split_media_type};
+use wafio_domain::multipart::{form_boundaries, read_parts};
 
 const LOGIN_BODY_MAX_BYTES: usize = 128 << 10;
 const LOGIN_MAX_OCCURRENCES: usize = 64;
@@ -28,9 +26,76 @@ const LOGIN_VALUE_MAX_BYTES: usize = 4 << 10;
 const LOGIN_JSON_MAX_DEPTH: usize = 64;
 const LOGIN_KEY_MAX_BYTES: usize = 128;
 
+/// The names a login form gives its password field, and its account field.
+const PASSWORD_FIELDS: [&str; 5] = ["password", "passwd", "pwd", "pass", "user.password"];
+const ACCOUNT_FIELDS: [&str; 15] = [
+    "username",
+    "email",
+    "user.email",
+    "user.username",
+    "user.login",
+    "user",
+    "login",
+    "log",
+    "userid",
+    "user_id",
+    "user_login",
+    "account",
+    "phone",
+    "nik",
+    "identifier",
+];
+
+/// Whether the request holds a value in a password field.
+pub(crate) fn holds_password(req: &IncomingRequest) -> bool {
+    // Reading the fields parses the body once for each name. A body that cannot hold one of
+    // them, spelled as it is, escaped or in wide characters, is not parsed.
+    let may_name = |b: &[u8]| {
+        b.iter().any(|&c| matches!(c, b'%' | b'\\' | 0))
+            || b.windows(3)
+                .any(|w| w.eq_ignore_ascii_case(b"pas") || w.eq_ignore_ascii_case(b"pwd"))
+    };
+    (may_name(&req.body) || may_name(&req.uri))
+        && PASSWORD_FIELDS
+            .iter()
+            .any(|f| !read_identifier_values(req, f).keys.is_empty())
+}
+
+/// What stands for the account of a login post where only the number of different accounts counts:
+/// every value of `field` (the one the path's login protection names) and of the usual fields, hashed
+/// together with their names, so that a change in any of them makes another name. Empty when none of
+/// them has a value.
+pub(crate) fn account_mark(req: &IncomingRequest, field: &str) -> Vec<u8> {
+    let own = (!field.is_empty() && !ACCOUNT_FIELDS.contains(&field)).then_some(field);
+    let (mut hash, mut named, mut cut_short) = (Sha256::new(), false, false);
+    for name in own.into_iter().chain(ACCOUNT_FIELDS) {
+        let mut ids = LoginIdentifiers {
+            every: true,
+            ..Default::default()
+        };
+        gather_identifiers(req, name, &mut ids);
+        cut_short |= ids.incomplete;
+        for value in ids.raws.iter().filter(|v| !v.is_empty()) {
+            named = true;
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value);
+        }
+    }
+    if !named {
+        return Vec::new();
+    }
+    // Not every value was read: the body itself tells two such posts apart.
+    if cut_short {
+        hash.update(&req.body);
+    }
+    hash.finalize().to_vec()
+}
+
 /// Path-wide threshold for ambiguous or unread attempts.
 fn path_wide_attempt_threshold(max_attempts: i64) -> i64 {
-    (10 * max_attempts).max(50)
+    max_attempts.saturating_mul(10).max(50)
 }
 
 /// Every governing protection counts the attempt; the first one over its limit gives the block verdict.
@@ -38,6 +103,7 @@ pub(crate) fn evaluate_login_protection(
     req: &IncomingRequest,
     excs: &[&PathExceptionConfig],
     cfg: &AnalyzeConfig,
+    pass: &mut Pass,
 ) -> Option<AnalysisResult> {
     let store = cfg.rate_limit_store.as_ref()?;
     if excs.is_empty() {
@@ -46,7 +112,7 @@ pub(crate) fn evaluate_login_protection(
     let mut reads: Vec<(String, LoginIdentifiers)> = Vec::new();
     let mut verdict = None;
     for exc in excs {
-        if let Some(res) = enforce_login_protection(req, exc, cfg, store.as_ref(), &mut reads)
+        if let Some(res) = enforce_login_protection(req, exc, cfg, store.as_ref(), &mut reads, pass)
             && verdict.is_none()
         {
             verdict = Some(res);
@@ -61,6 +127,7 @@ fn enforce_login_protection(
     cfg: &AnalyzeConfig,
     store: &dyn crate::ratelimit::RateLimitStore,
     reads: &mut Vec<(String, LoginIdentifiers)>,
+    pass: &mut Pass,
 ) -> Option<AnalysisResult> {
     let lp = exc
         .login_protection
@@ -73,6 +140,8 @@ fn enforce_login_protection(
 
     // Without an identifier field the client IP is the default bucket.
     let mut by_ip = lp.by_ip || (!lp.by_user_agent && lp.identifier_field.is_empty());
+    // A further reading of the body adds the accounts it names, and nothing for naming none.
+    let found = |ids: &LoginIdentifiers| !pass.extra || !ids.keys.is_empty();
     let mut path_wide = false;
     let mut account: Vec<u8> = Vec::new();
     if !lp.identifier_field.is_empty() {
@@ -86,6 +155,8 @@ fn enforce_login_protection(
         };
         if ids.keys.is_empty() && !ids.incomplete && is_bodiless_safe_method(req) {
             return None; // not an attempt: the login page, a CORS preflight
+        } else if !found(&ids) {
+            return None;
         } else if ids.keys.len() > 1 {
             (by_ip, path_wide) = (true, true);
         } else if ids.incomplete {
@@ -105,10 +176,24 @@ fn enforce_login_protection(
         }
     }
 
-    // Every bucket is incremented (no short-circuit).
     let bucket = |suffix: &str| [scope.as_bytes(), b"\x00", suffix.as_bytes()].concat();
+    // A locked address is answered at once: what it sends makes no further counters.
+    if by_ip && store.locked_out(&bucket("ip"), &client_network_key(req)) {
+        return Some(login_block(exc, &["ip"]));
+    }
+    // A request is one attempt in each bucket, however many readings of its body name it.
+    let mut counts = |suffix: &str, key: &[u8]| {
+        let id = (bucket(suffix), key.to_vec());
+        let new = !pass.counted.contains(&id);
+        if new {
+            pass.counted.push(id);
+        }
+        new
+    };
+    // Every bucket is incremented (no short-circuit).
     let mut tripped: Vec<&str> = Vec::new();
     if !account.is_empty()
+        && counts("f", &account)
         && !store.allow_login(
             &bucket("f"),
             &account,
@@ -120,6 +205,7 @@ fn enforce_login_protection(
         tripped.push("identifier");
     }
     if by_ip
+        && counts("ip", &client_network_key(req))
         && !store.allow_login(
             &bucket("ip"),
             &client_network_key(req),
@@ -131,6 +217,7 @@ fn enforce_login_protection(
         tripped.push("ip");
     }
     if path_wide
+        && counts("u", b"")
         && !store.allow_login(
             &bucket("u"),
             b"",
@@ -148,6 +235,7 @@ fn enforce_login_protection(
             &req.user_agent
         };
         if !ua.is_empty()
+            && counts("ua", ua)
             && !store.allow_login(
                 &bucket("ua"),
                 ua,
@@ -159,10 +247,11 @@ fn enforce_login_protection(
             tripped.push("user_agent");
         }
     }
-    if tripped.is_empty() {
-        return None;
-    }
-    Some(AnalysisResult {
+    (!tripped.is_empty()).then(|| login_block(exc, &tripped))
+}
+
+fn login_block(exc: &PathExceptionConfig, tripped: &[&str]) -> AnalysisResult {
+    AnalysisResult {
         action: "block".into(),
         message: b"Login attempt limit exceeded".to_vec(),
         categories: vec!["LoginProtection".into()],
@@ -170,11 +259,11 @@ fn enforce_login_protection(
         match_source: [b"path:".as_slice(), exc.path.as_bytes()].concat(),
         match_detail: format!("login_protection:{}", tripped.join(",")).into_bytes(),
         ..Default::default()
-    })
+    }
 }
 
 /// The IPv4 address, or the /64 of an IPv6 client.
-fn client_network_key(req: &IncomingRequest) -> Vec<u8> {
+pub(crate) fn client_network_key(req: &IncomingRequest) -> Vec<u8> {
     let s = geo_client_ip(req);
     let Some(ip) = parse_ip(&s) else { return s };
     if let Some(v4) = to_ipv4(&ip) {
@@ -209,6 +298,8 @@ struct LoginIdentifiers {
     occurrences: usize,
     incomplete: bool,
     load_skipped: bool,
+    /// Read on after a second account is named.
+    every: bool,
 }
 
 impl LoginIdentifiers {
@@ -235,19 +326,24 @@ impl LoginIdentifiers {
 
     /// Reading on can no longer change how the attempt counts.
     fn done(&self) -> bool {
-        self.keys.len() > 1 || self.occurrences > LOGIN_MAX_OCCURRENCES
+        (!self.every && self.keys.len() > 1) || self.occurrences > LOGIN_MAX_OCCURRENCES
     }
 }
 
-/// The identifier's values from the query, the body (form, JSON, multipart whatever the Content-Type says)
-/// and a same-named header.
+/// The identifier's values from the query, the body (form, JSON whatever the Content-Type says, in UTF-8,
+/// UTF-16 or UTF-32; multipart) and a same-named header.
 fn read_identifier_values(req: &IncomingRequest, field_name: &str) -> LoginIdentifiers {
-    let field = field_name.as_bytes();
     let mut c = LoginIdentifiers::default();
+    gather_identifiers(req, field_name, &mut c);
+    c
+}
+
+fn gather_identifiers(req: &IncomingRequest, field_name: &str, c: &mut LoginIdentifiers) {
+    let field = field_name.as_bytes();
     let m = FormKeyMatcher::new(field_name);
     let q = raw_query_of_uri(&req.uri);
     if !q.is_empty() {
-        gather_form_identifiers(q, &m, &mut c);
+        gather_form_identifiers(q, &m, c);
     }
     let mut body: &[u8] = &req.body;
     if req.body_scan_skipped == BODY_SCAN_SKIPPED_DECOMPRESS_BUDGET {
@@ -269,20 +365,19 @@ fn read_identifier_values(req: &IncomingRequest, field_name: &str) -> LoginIdent
     {
         body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
         if to_lowercase(trim_whitespace(&req.content_type)).starts_with(b"multipart/") {
-            gather_multipart_identifiers(&req.content_type, body, &m, &mut c);
+            gather_multipart_identifiers(&req.content_type, body, field, &m, c);
         } else {
-            let b = trim_left_ws(body);
-            if b.first() == Some(&b'{') {
-                gather_json_identifiers(b, field, &mut c);
-            }
-            gather_form_identifiers(body, &m, &mut c);
+            gather_untyped_identifiers(body, field, &m, c);
+        }
+        // Read beside the bytes as sent, so that neither reading hides the other.
+        if let Some(text) = wide_text(body) {
+            gather_untyped_identifiers(&text, field, &m, c);
         }
     }
     let v = first_header_value(&req.headers, field);
     if !v.is_empty() {
         c.add(v);
     }
-    c
 }
 
 fn trim_left_ws(b: &[u8]) -> &[u8] {
@@ -298,6 +393,53 @@ fn cut(s: &[u8], sep: u8) -> (&[u8], &[u8]) {
         Some(i) => (&s[..i], &s[i + 1..]),
         None => (s, b""),
     }
+}
+
+/// A body read by what it holds: a JSON document when it starts like one, and a form.
+fn gather_untyped_identifiers(
+    body: &[u8],
+    field: &[u8],
+    m: &FormKeyMatcher,
+    c: &mut LoginIdentifiers,
+) {
+    let b = trim_left_ws(body);
+    if b.first() == Some(&b'{') {
+        gather_json_identifiers(b, field, c);
+    }
+    gather_form_identifiers(body, m, c);
+}
+
+/// The text of a body in UTF-16 or UTF-32, told by its byte order mark or by where the zero bytes of
+/// its first character are.
+fn wide_text(b: &[u8]) -> Option<Vec<u8>> {
+    let (width, big, mark) = match b {
+        [0, 0, 0xFE, 0xFF, ..] => (4, true, 4),
+        [0xFF, 0xFE, 0, 0, ..] => (4, false, 4),
+        [0xFE, 0xFF, ..] => (2, true, 2),
+        [0xFF, 0xFE, ..] => (2, false, 2),
+        [0, 0, 0, ..] => (4, true, 0),
+        [_, 0, 0, 0, ..] => (4, false, 0),
+        [0, _, ..] => (2, true, 0),
+        [_, 0, ..] => (2, false, 0),
+        _ => return None,
+    };
+    let units = b[mark..].chunks_exact(width).map(|u| {
+        let join = |n: u32, &x: &u8| (n << 8) | u32::from(x);
+        if big {
+            u.iter().fold(0, join)
+        } else {
+            u.iter().rev().fold(0, join)
+        }
+    });
+    let lost = char::REPLACEMENT_CHARACTER;
+    let text: String = if width == 4 {
+        units.map(|u| char::from_u32(u).unwrap_or(lost)).collect()
+    } else {
+        char::decode_utf16(units.map(|u| u as u16))
+            .map(|c| c.unwrap_or(lost))
+            .collect()
+    };
+    Some(text.into_bytes())
 }
 
 // ── urlencoded ───────────────────────────────────────────────────────────────
@@ -625,54 +767,45 @@ fn parse_json_number(raw: &[u8]) -> Option<f64> {
 
 // ── multipart ────────────────────────────────────────────────────────────────
 
-/// The non-file parts named like the identifier; malformed or more than LOGIN_MULTIPART_MAX_PARTS parts =
-/// incomplete.
+/// The field parts named like the identifier, as sent and decoded; malformed or more than
+/// LOGIN_MULTIPART_MAX_PARTS parts = incomplete.
 fn gather_multipart_identifiers(
     content_type: &[u8],
     body: &[u8],
+    field: &[u8],
     m: &FormKeyMatcher,
     c: &mut LoginIdentifiers,
 ) {
-    let boundary = match split_media_type(content_type) {
-        Some((_, params)) => params.get(&b"boundary"[..]).cloned().unwrap_or_default(),
-        None => Vec::new(),
-    };
-    if boundary.is_empty() {
+    let boundaries = form_boundaries(content_type);
+    // An application that does not go by the type reads what lies outside the parts: the whole body
+    // when no reading of the boundary finds a delimiter line.
+    let mut delimited = false;
+    for boundary in &boundaries {
+        if let Some((before, after)) = outside_parts(body, &boundary.value) {
+            delimited = true;
+            gather_untyped_identifiers(before, field, m, c);
+            gather_untyped_identifiers(after, field, m, c);
+        }
+    }
+    if !delimited {
+        gather_untyped_identifiers(body, field, m, c);
+    }
+    if boundaries.is_empty() {
         c.incomplete = true;
         return;
     }
-    let mut mr = MultipartParser::new(body, &boundary);
-    let mut n = 0;
-    while !c.done() {
-        if n == LOGIN_MULTIPART_MAX_PARTS {
-            c.incomplete = true;
+    let form = read_parts(body, &boundaries);
+    c.incomplete |= form.malformed || form.parts.len() > LOGIN_MULTIPART_MAX_PARTS;
+    for part in form.parts.iter().take(LOGIN_MULTIPART_MAX_PARTS) {
+        if c.done() {
             return;
         }
-        n += 1;
-        let mut part = match mr.next_decoded_part() {
-            Ok(p) => p,
-            Err(ReadError::Eof) => return,
-            Err(_) => {
-                c.incomplete = true;
-                return;
+        if (part.is_field || part.may_be_field()) && part.names.iter().any(|n| m.matches(n, false))
+        {
+            for v in part.values() {
+                c.add(&v[..v.len().min(LOGIN_VALUE_MAX_BYTES)]);
             }
-        };
-        let name = part.form_field_name();
-        if !name.is_empty() && part.client_file_name().is_empty() && m.matches(&name, false) {
-            // Reads the part up to LOGIN_VALUE_MAX_BYTES, errors ignored.
-            let mut v = vec![0u8; LOGIN_VALUE_MAX_BYTES];
-            let mut got = 0;
-            while got < v.len() {
-                let (k, err) = mr.part_read(&mut v[got..]);
-                got += k;
-                if err.is_some() || k == 0 {
-                    break;
-                }
-            }
-            v.truncate(got);
-            c.add(&v);
         }
-        mr.part_close();
     }
 }
 
@@ -703,6 +836,19 @@ fn normalized_bucket_key(v: &[u8]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// What a multipart body holds before its first delimiter line and after its closing one; `None` when
+/// no line is a delimiter.
+fn outside_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let line = |mark: &[u8]| {
+        memchr::memmem::find_iter(body, mark).find(|&i| i == 0 || body[i - 1] == b'\n')
+    };
+    let delimiter = [b"--", boundary].concat();
+    let first = line(&delimiter)?;
+    let closing = [delimiter.as_slice(), b"--"].concat();
+    let end = line(&closing).map_or(body.len(), |i| i + closing.len());
+    Some((&body[..first], &body[end..]))
+}
+
 /// Unicode full case folding of one rune.
 // shortcut: simple folding through upper→lower plus the common full-folding
 // expansions; generate the complete case folding table if the conformance tests show a gap.
@@ -725,15 +871,41 @@ fn append_fold(out: &mut Vec<u8>, r: i32) {
     }
     // Cherokee folds to upper case.
     if (0xAB70..=0xABBF).contains(&r) || (0x13F8..=0x13FD).contains(&r) {
-        push_code_point(out, code_point_upper(r));
+        push_code_point(out, one_to_one(r, char::to_uppercase));
         return;
     }
-    push_code_point(out, code_point_lower(code_point_upper(r)));
+    let upper = one_to_one(r, char::to_uppercase);
+    push_code_point(out, one_to_one(upper, char::to_lowercase));
+}
+
+/// The case mapping of the toolchain's Unicode tables when it is to one character, else r.
+fn one_to_one<I: ExactSizeIterator<Item = char>>(r: i32, map: fn(char) -> I) -> i32 {
+    match char::from_u32(r as u32).map(map) {
+        Some(mut to) if to.len() == 1 => to.next().map_or(r, |c| c as i32),
+        _ => r,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_tables_fold_one_account_to_one_key() {
+        for (a, b) in [
+            ("\u{1CCD6}dmin", "admin"),
+            ("\u{10D50}", "\u{10D70}"),
+            ("\u{1C89}", "\u{1C8A}"),
+            ("\u{A7CB}", "\u{264}"),
+            ("\u{19B}", "\u{A7DC}"),
+        ] {
+            assert_eq!(
+                normalized_bucket_key(a.as_bytes()),
+                normalized_bucket_key(b.as_bytes()),
+                "{a:?} {b:?}"
+            );
+        }
+    }
 
     #[test]
     fn bucket_key() {
@@ -796,14 +968,30 @@ mod tests {
     #[test]
     fn multipart_identifier() {
         let m = FormKeyMatcher::new("user");
-        let body = b"--XX\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n--XX\r\nContent-Disposition: form-data; name=\"user\"; filename=\"a.txt\"\r\n\r\nfile\r\n--XX--\r\n";
+        let body = b"--XX\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n--XX\r\nContent-Disposition: form-data; name=\"user\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile\r\n--XX--\r\n";
         let mut c = LoginIdentifiers::default();
-        gather_multipart_identifiers(b"multipart/form-data; boundary=XX", body, &m, &mut c);
+        gather_multipart_identifiers(
+            b"multipart/form-data; boundary=XX",
+            body,
+            b"user",
+            &m,
+            &mut c,
+        );
         assert_eq!(c.keys, vec![b"alice".to_vec()]);
         assert!(!c.incomplete);
         let mut c = LoginIdentifiers::default();
-        gather_multipart_identifiers(b"multipart/form-data", body, &m, &mut c);
+        gather_multipart_identifiers(b"multipart/form-data", body, b"user", &m, &mut c);
         assert!(c.incomplete);
+        // A part some reader hands to the application as the field.
+        for body in [
+            &b"--XX--\r\n--XX\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n--XX--\r\n"[..],
+            b"--XX\r\nContent-Disposition: form-data; name=\"user\"; filename*=UTF-8''a\r\n\r\nalice\r\n--XX--\r\n",
+            b"--XX\r\nContent-Disposition: form-data; name=\"user\"; filename=\"a\"\r\n\r\nalice\r\n--XX--\r\n",
+        ] {
+            let mut c = LoginIdentifiers::default();
+            gather_multipart_identifiers(b"multipart/form-data; boundary=XX", body, b"user", &m, &mut c);
+            assert_eq!(c.keys, vec![b"alice".to_vec()]);
+        }
     }
 
     #[test]

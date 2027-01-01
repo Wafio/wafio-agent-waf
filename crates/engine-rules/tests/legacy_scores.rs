@@ -236,7 +236,14 @@ fn a_path_tuning_weaken_reads_as_log_through_the_same_merge() {
     let log_only: Vec<bool> = load
         .path_exceptions
         .iter()
-        .map(|e| merge_effect_into_plan(None, &e.tuning.as_ref().unwrap().effect).log_only)
+        .map(|e| {
+            merge_effect_into_plan(
+                None,
+                &e.tuning.as_ref().unwrap().effect,
+                &TuningTarget::default(),
+            )
+            .log_only
+        })
         .collect();
     assert_eq!(log_only, [true, true, false]);
 }

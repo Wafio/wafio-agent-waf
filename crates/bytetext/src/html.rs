@@ -12,30 +12,74 @@ const WINDOWS_1252_REPLACEMENTS: [CodePoint; 32] = [
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
 ];
 
-/// `ENTITIES[start..end]` are the names whose first byte is the index.
-static BY_FIRST: LazyLock<[(u16, u16); 256]> = LazyLock::new(|| {
-    let mut t = [(0u16, 0u16); 256];
-    let mut i = 0;
-    while i < ENTITIES.len() {
-        let b = ENTITIES[i].0[0] as usize;
-        let mut j = i;
-        while j < ENTITIES.len() && ENTITIES[j].0[0] as usize == b {
-            j += 1;
+type Entity = (&'static [u8], u32, u32);
+
+/// Entities sorted by name, and where those begin whose first two bytes, both ASCII, are `a` and `b`, at `a << 7 | b`.
+/// Every name has two bytes or more.
+struct Names {
+    entities: Vec<Entity>,
+    by_first_two: Box<[(u16, u16)]>,
+}
+
+impl Names {
+    fn of(entities: impl Iterator<Item = Entity>) -> Names {
+        let entities: Vec<Entity> = entities.collect();
+        let mut by_first_two = vec![(0u16, 0u16); 1 << 14].into_boxed_slice();
+        for (i, entity) in entities.iter().enumerate() {
+            let range = &mut by_first_two[usize::from(entity.0[0]) << 7 | usize::from(entity.0[1])];
+            if range.1 == 0 {
+                range.0 = i as u16;
+            }
+            range.1 = i as u16 + 1;
         }
-        t[b] = (i as u16, j as u16);
-        i = j;
+        Names {
+            entities,
+            by_first_two,
+        }
     }
-    t
-});
+
+    fn beginning(&self, s: &[u8]) -> &[Entity] {
+        let &[a @ 0..=127, b @ 0..=127, ..] = s else {
+            return &[];
+        };
+        let (lo, hi) = self.by_first_two[usize::from(a) << 7 | usize::from(b)];
+        &self.entities[usize::from(lo)..usize::from(hi)]
+    }
+}
+
+static NAMES: LazyLock<Names> = LazyLock::new(|| Names::of(ENTITIES.iter().copied()));
+
+/// The names that stand without ';' too: the old ones, a few under any two bytes.
+static SHORT_NAMES: LazyLock<Names> =
+    LazyLock::new(|| Names::of(ENTITIES.iter().copied().filter(|e| !e.0.ends_with(b";"))));
+
+/// The entities whose names begin with the two bytes `s` begins with.
+pub(crate) fn names_beginning(s: &[u8]) -> &'static [Entity] {
+    NAMES.beginning(s)
+}
+
+/// Of those, the ones that stand without ';'.
+pub(crate) fn short_names_beginning(s: &[u8]) -> &'static [Entity] {
+    SHORT_NAMES.beginning(s)
+}
+
+/// The runes of `name` among `entities`, which are sorted.
+pub(crate) fn find_entity(entities: &[Entity], name: &[u8]) -> Option<(CodePoint, CodePoint)> {
+    // Most ranges are short, and there a look at each name's length costs less than a search by halves.
+    let found = if entities.len() <= 24 {
+        entities.iter().find(|e| e.0 == name)
+    } else {
+        entities
+            .binary_search_by(|e| e.0.cmp(name))
+            .ok()
+            .map(|i| &entities[i])
+    };
+    found.map(|e| (e.1 as CodePoint, e.2 as CodePoint))
+}
 
 /// The runes of a named entity (name without '&', with ';' when it has one).
 pub fn lookup_entity(name: &[u8]) -> Option<(CodePoint, CodePoint)> {
-    let &b = name.first()?;
-    let (lo, hi) = BY_FIRST[b as usize];
-    let part = &ENTITIES[lo as usize..hi as usize];
-    part.binary_search_by(|e| e.0.cmp(name))
-        .ok()
-        .map(|i| (part[i].1 as CodePoint, part[i].2 as CodePoint))
+    find_entity(names_beginning(name), name)
 }
 
 /// What entity decoding does with `s`, which starts with '&': the number of bytes it
@@ -171,6 +215,16 @@ mod tests {
 
     fn u(s: &str) -> String {
         String::from_utf8(unescape(s.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn a_name_without_a_semicolon_is_found_among_the_short_ones() {
+        for e in ENTITIES.iter().filter(|e| !e.0.ends_with(b";")) {
+            let names = short_names_beginning(e.0);
+            assert!(find_entity(names, e.0).is_some());
+            // Few enough that a decoder looks at each.
+            assert!(names.len() <= 24, "{:?}", e.0);
+        }
     }
 
     #[test]

@@ -140,7 +140,7 @@ fn string_list<T>(v: &Value, name: &str, keep: impl Fn(&str) -> Option<T>) -> Ve
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` and nothing else, as Unix seconds.
-fn parse_end_time(s: &str) -> Option<i64> {
+pub(crate) fn parse_end_time(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() != 20
         || [

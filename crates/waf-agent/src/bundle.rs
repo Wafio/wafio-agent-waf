@@ -5,10 +5,15 @@
 
 use std::collections::HashMap;
 
+use wafio_agent_pages::good_bots::PublishedRanges;
 use wafio_engine_rules::json_decode::{self, DecodeTrace, JsonDecodeError, Value};
+use wafio_engine_rules::{GoodBotRanges, read_good_bot_ranges};
+use wafio_proxy::{MAX_CONNECTIONS, MIN_CONNECTIONS};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BundleApp {
+    /// The bytes of the entry as sent.
+    pub raw: Vec<u8>,
     pub app_id: String,
     pub listen_host: String,
     pub listen_port: i64,
@@ -121,8 +126,54 @@ pub struct Bundle {
     pub apps: Vec<BundleApp>,
     pub rules_json: Vec<u8>,
     pub good_bot_cidrs: Vec<String>,
+    /// The published IPv4 and IPv6 ranges of each crawler; empty from an older control plane.
+    pub googlebot_cidrs: Vec<String>,
+    pub bingbot_cidrs: Vec<String>,
+    /// The addresses of the ready good bots (`good_bot_ranges`, `good_bot_ranges_stale`); the good
+    /// bot list of each app of this bundle is made with them.
+    pub good_bot_ranges: PublishedRanges,
     pub unblock_entries: Vec<UnblockEntry>,
     pub management_only: bool,
+    /// The apps that do not run the settings the control plane sent for them. Only a cached
+    /// bundle carries the key; the agent fills it when it applies one.
+    pub held_apps: Vec<HeldApp>,
+    /// The connection limit of the whole agent as written; empty = absent, which is automatic.
+    /// Raw, so that a value that cannot be used does not refuse the bundle.
+    pub max_connections: Vec<u8>,
+}
+
+impl Bundle {
+    /// The number the bundle sets; `Ok(None)` = automatic. `Err` = a value that cannot be used.
+    pub fn connection_limit(&self) -> Result<Option<usize>, &'static str> {
+        if matches!(self.max_connections.as_slice(), b"" | b"null") {
+            return Ok(None);
+        }
+        std::str::from_utf8(&self.max_connections)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(n))
+            .map(Some)
+            .ok_or("max_connections is not a whole number from 1000 to 262144")
+    }
+}
+
+/// An app whose entry could not be taken.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HeldApp {
+    pub app_id: String,
+    /// The field and the cause, without values of the settings.
+    pub detail: String,
+    /// The app runs the entry of an earlier bundle; `false`: it is not served.
+    pub running_previous: bool,
+    /// An address of the entry could not be bound: the bundle is tried again.
+    #[serde(default)]
+    pub unbound: bool,
+    /// Only a listen address of the entry waits: the app runs the rest of it.
+    pub listen_only: bool,
+    /// The bundle to keep holds the entry as it was sent, so a restart tries it again.
+    #[serde(skip)]
+    pub as_sent: bool,
 }
 
 /// Source span of every node of a parsed document, by node address.
@@ -464,7 +515,7 @@ fn decode_unblock(
     )
 }
 
-const BUNDLE_FIELDS: [&str; 8] = [
+const BUNDLE_FIELDS: [&str; 14] = [
     "agent_id",
     "project_id",
     "generation",
@@ -473,6 +524,12 @@ const BUNDLE_FIELDS: [&str; 8] = [
     "good_bot_cidrs",
     "unblock_entries",
     "management_only",
+    "googlebot_cidrs",
+    "bingbot_cidrs",
+    "good_bot_ranges",
+    "good_bot_ranges_stale",
+    "held_apps",
+    "max_connections",
 ];
 
 /// Decodes a bundle from `raw`.
@@ -480,6 +537,7 @@ pub fn decode_bundle(raw: &[u8]) -> Result<Bundle, String> {
     let v = json_decode::parse(raw).map_err(|e| e.to_string())?;
     let sp = Spans::index(raw, &v).ok_or_else(|| "invalid JSON".to_string())?;
     let mut b = Bundle::default();
+    let (mut ranges, mut stale) = (GoodBotRanges::new(), Vec::new());
     json_decode::decode_value_into(&v, &mut b, |d, v, b| {
         json_decode::object(d, v, "agent.Bundle", "Bundle", &BUNDLE_FIELDS, |d, i, v| {
             match i {
@@ -487,6 +545,7 @@ pub fn decode_bundle(raw: &[u8]) -> Result<Bundle, String> {
                 1 => json_decode::string(d, v, &mut b.project_id),
                 2 => json_decode::int_as(d, v, &mut b.generation, "int64"),
                 3 => json_decode::slice(d, v, &mut b.apps, "[]agent.BundleApp", |d, v, a| {
+                    a.raw = sp.raw(v);
                     decode_app(d, &sp, v, a)
                 })?,
                 4 => b.rules_json = sp.raw(v),
@@ -498,18 +557,68 @@ pub fn decode_bundle(raw: &[u8]) -> Result<Bundle, String> {
                     "[]agent.UnblockEntry",
                     decode_unblock,
                 )?,
-                _ => json_decode::boolean(d, v, &mut b.management_only),
+                7 => json_decode::boolean(d, v, &mut b.management_only),
+                8 => json_decode::strings(d, v, &mut b.googlebot_cidrs)?,
+                9 => json_decode::strings(d, v, &mut b.bingbot_cidrs)?,
+                10 => {
+                    let (read, unread) = read_good_bot_ranges(v);
+                    if unread > 0 {
+                        tracing::warn!(
+                            "[waf-bundle] good_bot_ranges: {unread} values cannot be read and are ignored"
+                        );
+                    }
+                    ranges = read;
+                }
+                11 => json_decode::strings(d, v, &mut stale)?,
+                12 => b.held_apps = serde_json::from_slice(&sp.raw(v)).unwrap_or_default(),
+                _ => b.max_connections = sp.raw(v),
             }
             Ok(())
         })
     })
     .map_err(|e| e.to_string())?;
+    b.good_bot_ranges = PublishedRanges::new(&ranges, &stale);
     Ok(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_limit_that_cannot_be_used_is_automatic_and_does_not_refuse_the_bundle() {
+        let limit = |json: &str| {
+            let b = decode_bundle(json.as_bytes()).unwrap();
+            assert_eq!(b.apps.len(), 1, "{json}: the rest of the bundle is read");
+            b.connection_limit()
+        };
+        let with = |value: &str| {
+            limit(&format!(
+                r#"{{"apps":[{{"app_id":"a"}}],"max_connections":{value}}}"#
+            ))
+        };
+        assert_eq!(limit(r#"{"apps":[{"app_id":"a"}]}"#), Ok(None));
+        assert_eq!(with("null"), Ok(None));
+        assert_eq!(with("1000"), Ok(Some(1000)));
+        assert_eq!(with("12000"), Ok(Some(12_000)));
+        assert_eq!(with("262144"), Ok(Some(262_144)));
+        for bad in [
+            "999",
+            "262145",
+            "0",
+            "-1",
+            "1.5",
+            "12000.0",
+            "1.2e4",
+            r#""12000""#,
+            "true",
+            "[1]",
+            "{}",
+            "99999999999999999999999",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn raw_fields_keep_input_bytes() {
@@ -760,6 +869,82 @@ mod tests {
         ] {
             assert_eq!(decode_bundle(bad.as_bytes()).unwrap_err(), why, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_good_bot_ranges_come_with_the_bundle() {
+        use wafio_agent_pages::good_bots::GoodBots;
+        use wafio_engine_rules::GoodBot;
+
+        let decode = |raw: &str| decode_bundle(raw.as_bytes()).unwrap().good_bot_ranges;
+        let google = GoodBot {
+            name: "Google".into(),
+            known: "google".into(),
+            ..GoodBot::default()
+        };
+        let knows = |published: &PublishedRanges, ip: &str| {
+            GoodBots::new(std::slice::from_ref(&google), published)
+                .find(ip.parse().unwrap(), b"", true, |_| &[])
+                .is_some()
+        };
+        let first = decode(r#"{"good_bot_ranges":{"google":["192.0.2.0/24","nowhere"]}}"#);
+        assert!(knows(&first, "192.0.2.7") && !knows(&first, "198.51.100.7"));
+        // A later bundle makes lists of its own: the ones made before answer as before.
+        let second = decode(r#"{"good_bot_ranges":{"google":["198.51.100.0/24"]}}"#);
+        assert!(knows(&second, "198.51.100.7") && knows(&first, "192.0.2.7"));
+        for none in [
+            "{}",
+            r#"{"good_bot_ranges":null}"#,
+            r#"{"good_bot_ranges":[1]}"#,
+        ] {
+            assert_eq!(decode(none), PublishedRanges::default(), "{none}");
+        }
+        // Stale is read in either order, and its program still passes.
+        let raw = r#"{"good_bot_ranges_stale":["google","nothing"],"good_bot_ranges":{"google":["192.0.2.0/24"]}}"#;
+        let stale = decode(raw);
+        assert_ne!(stale, first);
+        assert!(knows(&stale, "192.0.2.7"));
+    }
+
+    /// The bundle for a list that the control plane never fetched: no addresses, and the name of
+    /// the program in the challenge allowlist.
+    #[test]
+    fn a_program_whose_list_never_came_passes_the_check_by_name_and_skips_nothing_else() {
+        use wafio_agent_pages::challenge::ChallengeSettings;
+        use wafio_agent_pages::challenge_handler::{
+            ChallengeReason, ChallengeRequest, challenge_if_required,
+        };
+        use wafio_agent_pages::good_bots::GoodBots;
+
+        let rules = r#"{"bot_protection":{"good_bots":[{"id":"d","name":"DuckDuckGo","known":"duckduckgo","skip":["score","challenge","rate_limits"]}]},"challenge":{"enabled":true,"type":"js_challenge","trigger":"always","secret_key":"k","good_bot_allowlist":["facebookexternalhit","Twitterbot","LinkedInBot","DuckDuckBot"]}}"#;
+        let raw = format!(r#"{{"rules_json":{rules}}}"#);
+        let b = decode_bundle(raw.as_bytes()).unwrap();
+        let ua = "DuckDuckBot/1.1";
+
+        // The entry matches nothing, so nothing says to skip a rate limit.
+        let loaded = wafio_engine_rules::load_rules_json(&b.rules_json).unwrap();
+        let list = loaded.bot_protection.unwrap().good_bots;
+        assert_eq!(list.len(), 1);
+        let client = "203.0.113.5".parse().unwrap();
+        let found = GoodBots::new(&list, &b.good_bot_ranges);
+        assert!(found.find(client, ua.as_bytes(), true, |_| &[]).is_none());
+
+        let doc: serde_json::Value = serde_json::from_slice(&b.rules_json).unwrap();
+        let settings =
+            ChallengeSettings::from_rules_json(doc["challenge"].to_string().as_bytes()).unwrap();
+        let checked = |ua: &str| {
+            let request = ChallengeRequest {
+                path: b"/",
+                request_target: b"/",
+                user_agent: ua.as_bytes(),
+                ..Default::default()
+            };
+            let reason = ChallengeReason::BotGate;
+            let now = 1_800_000_000;
+            challenge_if_required(&request, Some(&settings), b"203.0.113.5", reason, None, now)
+                .is_some()
+        };
+        assert!(!checked(ua) && checked("curl/8.0"));
     }
 
     #[test]

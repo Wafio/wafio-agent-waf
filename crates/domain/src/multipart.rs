@@ -3,9 +3,15 @@
 //! multipart reader and its parts, and a quoted-printable reader. Only what an in-memory body
 //! exercises is implemented; the error values are kinds, not message texts.
 
-use std::collections::BTreeMap;
+mod form;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 
 use crate::text_helpers::{REPLACEMENT_CODE_POINT, decode_code_point, eq_ignore_case, is_space};
+
+pub(crate) use form::decode_extended;
+pub use form::{Boundary, Form, FormPart, READINGS, form_boundaries, read_form, read_parts};
 
 /// A read error as far as callers distinguish it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,26 +373,24 @@ fn check_media_type_or_disposition(s: &[u8]) -> bool {
     !sub.is_empty() && rest.is_empty()
 }
 
-/// Parameters read by `plain_media_param`.
-const MAX_PLAIN_PARAMS: usize = 64;
-
-/// The value of the parameter `name` as it is written (`filename=`), whatever an extended form of it
-/// (`filename*=`) says: `split_media_type` lets the extended form replace the plain one, and a reader
-/// that ignores `*` (PHP reads only `filename`) takes the plain value.
-pub fn plain_media_param(v: &[u8], name: &[u8]) -> Option<Vec<u8>> {
-    let base_len = v.iter().position(|&c| c == b';').unwrap_or(v.len());
-    let mut v = &v[base_len..];
-    for _ in 0..MAX_PLAIN_PARAMS {
-        let (key, value, rest) = take_media_param(v);
+/// Whether some reader could take a part with this `Content-Disposition` for a file: the header does not parse, or
+/// it has a `filename` parameter in any form (`filename`, `filename*`, `filename*0`), whatever value
+/// `split_media_type` settles on.
+pub fn may_name_a_file(v: &[u8]) -> bool {
+    if split_media_type(v).is_none() {
+        return true;
+    }
+    let mut v = &v[v.iter().position(|&c| c == b';').unwrap_or(v.len())..];
+    loop {
+        let (key, _, rest) = take_media_param(v);
         if key.is_empty() {
-            return None;
+            return false;
         }
-        if key == name {
-            return Some(value);
+        if key == b"filename" || key.starts_with(b"filename*") {
+            return true;
         }
         v = rest;
     }
-    None
 }
 
 /// Splits a media type header: (lowercased media type, params), or None on error.
@@ -640,7 +644,7 @@ struct PartState {
 
 struct QpState {
     br: PeekReader,
-    line: Vec<u8>,
+    line: VecDeque<u8>,
     read_error: Option<ReadError>,
 }
 
@@ -688,6 +692,29 @@ impl BodyPart {
         }
         last_path_component(&f)
     }
+}
+
+/// Whether a multipart Content-Type names more than one boundary for its readers.
+pub fn names_two_boundaries(content_type: &[u8]) -> bool {
+    content_type
+        .trim_ascii_start()
+        .get(..10)
+        .is_some_and(|m| m.eq_ignore_ascii_case(b"multipart/"))
+        && form_boundaries(content_type)
+            .iter()
+            .filter(|b| b.is_shared())
+            .count()
+            > 1
+}
+
+/// Whether a part header of a multipart body is longer than what is read of one.
+pub fn names_long_part_header(content_type: &[u8], body: &[u8]) -> bool {
+    body.len() > form::HEADER_VALUE_BYTES
+        && content_type
+            .trim_ascii_start()
+            .get(..10)
+            .is_some_and(|m| m.eq_ignore_ascii_case(b"multipart/"))
+        && read_form(content_type, body).is_some_and(|f| f.long_header)
 }
 
 /// The last component of a `/`-separated path.
@@ -858,12 +885,12 @@ impl<'a> MultipartParser<'a> {
         res
     }
 
-    /// Drains the part (8 KiB reads).
+    /// Drains the part. The buffer is small because a body can hold thousands of parts.
     pub fn part_close(&mut self) {
         if self.part.is_none() {
             return;
         }
-        let mut buf = vec![0u8; 8192];
+        let mut buf = [0u8; 512];
         loop {
             let (_, err) = self.part_read(&mut buf);
             if err.is_some() {
@@ -912,6 +939,21 @@ impl<'a> MultipartParser<'a> {
         self.advance_to_part(true)
     }
 
+    /// The next part and where its bytes are in the body; false when the body ends inside it.
+    fn next_part_span(&mut self) -> Result<(BodyPart, Range<usize>, bool), ReadError> {
+        let part = self.next_undecoded_part()?;
+        let start = self.src.i - self.br.buffered();
+        let mut buf = [0u8; 4096];
+        let mut len = 0;
+        loop {
+            let (n, err) = self.part_read(&mut buf);
+            len += n;
+            if let Some(e) = err {
+                return Ok((part, start..start + len, e == ReadError::Eof));
+            }
+        }
+    }
+
     fn advance_to_part(&mut self, raw_part: bool) -> Result<BodyPart, ReadError> {
         self.part_close();
         self.part = None;
@@ -945,7 +987,7 @@ impl<'a> MultipartParser<'a> {
                     header.remove(&b"Content-Transfer-Encoding"[..]);
                     st.qp = Some(QpState {
                         br: PeekReader::new(),
-                        line: Vec::new(),
+                        line: VecDeque::new(),
                         read_error: None,
                     });
                 }
@@ -969,6 +1011,27 @@ impl<'a> MultipartParser<'a> {
                 continue;
             }
             return Err(ReadError::Other("multipart: unexpected line in Next()"));
+        }
+    }
+}
+
+/// A quoted-printable body unpacked as `next_decoded_part` reads it; None where that reading fails.
+pub fn decode_quoted_printable(data: &[u8]) -> Option<Vec<u8>> {
+    let mut q = QpState {
+        br: PeekReader::new(),
+        line: VecDeque::new(),
+        read_error: None,
+    };
+    let mut src = SliceReader { s: data, i: 0 };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let (n, error) = qp_read(&mut q, &mut src, &mut buf);
+        out.extend_from_slice(&buf[..n]);
+        match error {
+            None => {}
+            Some(ReadError::Eof) => return Some(out),
+            Some(_) => return None,
         }
     }
 }
@@ -1009,7 +1072,7 @@ fn qp_read(q: &mut QpState, src: &mut dyn ByteSource, p: &mut [u8]) -> (usize, O
             } else if has_lf {
                 line.extend_from_slice(if has_cr { b"\r\n" } else { b"\n" });
             }
-            q.line = line;
+            q.line = line.into();
             continue;
         }
         let mut b = q.line[0];
@@ -1049,7 +1112,7 @@ fn qp_read(q: &mut QpState, src: &mut dyn ByteSource, p: &mut [u8]) -> (usize, O
         }
         p[0] = b;
         p = &mut p[1..];
-        q.line.remove(0);
+        q.line.pop_front();
         n += 1;
     }
     (n, None)
@@ -1058,6 +1121,30 @@ fn qp_read(q: &mut QpState, src: &mut dyn ByteSource, p: &mut [u8]) -> (usize, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn may_name_a_file_cases() {
+        for (header, want) in [
+            (r#"form-data; name="a""#, false),
+            (r#"form-data; name="a";"#, false),
+            (r#"form-data; name="a"; filenames=x"#, false),
+            (r#"form-data; name="f"; filename="a.bin""#, true),
+            (r#"form-data; name="f"; filename="""#, true),
+            (
+                r#"form-data; name="f"; FileName=a; filename*=UTF-8''"#,
+                true,
+            ),
+            (r#"form-data; name="f"; filename*=iso-8859-1''a.bin"#, true),
+            (
+                r#"form-data; name="f"; filename*0=a; filename*1=.bin"#,
+                true,
+            ),
+            (r#"form-data; name="f"; filename="a.bin"; x"#, true),
+            (r#"form-data; name=a b"#, true),
+        ] {
+            assert_eq!(may_name_a_file(header.as_bytes()), want, "{header}");
+        }
+    }
 
     #[test]
     fn split_media_type_cases() {

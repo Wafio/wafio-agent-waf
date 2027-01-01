@@ -94,6 +94,11 @@ fn check_block_policy(r: &LoadResult) -> Result<(), JsonDecodeError> {
                 "block_policy.block_duration_sec must be 1–604800 (max 7 days)",
             ));
         }
+        if bp.count_window_sec != 0 && !(3600..=2_592_000).contains(&bp.count_window_sec) {
+            return Err(validation_error(
+                "block_policy.count_window_sec must be 0 or 3600–2592000 (max 30 days)",
+            ));
+        }
         for k in &bp.key_fields {
             let k = trim_whitespace_str(k);
             if !k.is_empty() && !is_allowed_block_key_name(k) {

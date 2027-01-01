@@ -24,6 +24,10 @@ pub struct BlockPolicyConfig {
     /// Where a block window applies: "waf" (or empty) = this agent only, "kernel" = also the host
     /// firewall (the host agent's XDP jail).
     pub target: String,
+    /// An IPv6 client counts by its /64, not by the full address.
+    pub ipv6_network: bool,
+    /// The count of blocks starts again this long after it began; 0 = never.
+    pub count_window_sec: i64,
 }
 
 impl BlockPolicyConfig {
@@ -68,6 +72,8 @@ pub struct SemanticPoliciesConfig {
     pub disable_semantic: bool,
     pub scan_all_headers: Option<bool>,
     pub on_uninspected: String,
+    /// What a compressed body that unpacks past the expansion ratio gets: "log" (absent) or "block".
+    pub on_decompress_limit: String,
     /// Whether a weak detection becomes a LOG decision. Absent means true; false lets it through unrecorded.
     pub record_weak_detections: Option<bool>,
 }
@@ -184,6 +190,10 @@ pub struct L7FloodConfig {
     pub allow_ips: Vec<String>,
     /// Set by the parser; None for a config built in code.
     pub compiled_allow_nets: Option<Vec<IpNetwork>>,
+    /// A second limit of the same window that counts by client address alone; 0 = none.
+    pub max_requests_per_address: i64,
+    /// An IPv6 client counts by its /64, not by the full address.
+    pub ipv6_network: bool,
 }
 
 impl L7FloodConfig {
@@ -210,6 +220,8 @@ pub struct GeoConfig {
     pub allow_countries: Vec<String>,
     pub block_ips: Vec<String>,
     pub allow_ips: Vec<String>,
+    /// With `allow_countries`: also refuse a public address the database has no country for.
+    pub block_unknown_country: bool,
     compiled: Option<GeoCompiled>,
 }
 
@@ -380,7 +392,7 @@ pub(super) fn decode_semantic_policies(
     v: &Value,
     sp: &mut SemanticPoliciesConfig,
 ) -> Result<(), JsonDecodeError> {
-    const F: [&str; 25] = [
+    const F: [&str; 26] = [
         "sql",
         "xss",
         "cmd",
@@ -406,6 +418,7 @@ pub(super) fn decode_semantic_policies(
         "prompt_injection",
         "anomaly",
         "record_weak_detections",
+        "on_decompress_limit",
     ];
     json_decode::object(
         d,
@@ -442,10 +455,11 @@ pub(super) fn decode_semantic_policies(
                 21 => decode_optional_policy(d, v, &mut sp.open_redirect)?,
                 22 => decode_optional_policy(d, v, &mut sp.prompt_injection)?,
                 23 => decode_optional_policy(d, v, &mut sp.anomaly)?,
-                _ => json_decode::optional(d, v, &mut sp.record_weak_detections, |d, v, b| {
+                24 => json_decode::optional(d, v, &mut sp.record_weak_detections, |d, v, b| {
                     json_decode::boolean(d, v, b);
                     Ok(())
                 })?,
+                _ => json_decode::string(d, v, &mut sp.on_decompress_limit),
             }
             Ok(())
         },

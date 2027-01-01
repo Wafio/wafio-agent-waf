@@ -52,22 +52,23 @@ impl SessionNames {
     }
 }
 
-/// `Authorization`, the userinfo of an absolute-form target, or a cookie whose name is a session
-/// name: one of the table above, or one of `names`. The test is by name only, so a session kept
-/// under a name that is in neither is not seen.
+/// `Authorization`, or a cookie whose name is a session name: one of the table above, or one of
+/// `names`. The test is by name only, so a session kept under a name that is in neither is not seen.
 pub(crate) fn is_signed_in(req: &InboundRequest, names: &SessionNames) -> bool {
-    req.userinfo.is_some()
-        || req
-            .lines
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(b"authorization"))
-        || req
-            .cookies
-            .iter()
-            .any(|(name, _)| session_cookie(name, names))
+    req.lines
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(b"authorization"))
+        || has_session_cookie(req, names)
 }
 
-fn session_cookie(name: &[u8], names: &SessionNames) -> bool {
+/// A cookie of the request has a session name.
+pub(crate) fn has_session_cookie(req: &InboundRequest, names: &SessionNames) -> bool {
+    req.cookies
+        .iter()
+        .any(|(name, _)| session_cookie(name, names))
+}
+
+pub(crate) fn session_cookie(name: &[u8], names: &SessionNames) -> bool {
     let lower = name.to_ascii_lowercase();
     names.contains(&lower)
         || SESSION_NAMES.iter().any(|(how, text)| {
@@ -103,13 +104,9 @@ mod tests {
     }
 
     #[test]
-    fn authorization_and_userinfo_sign_a_request_in() {
+    fn authorization_signs_a_request_in() {
         assert!(signed_in("Authorization: Basic eDp5\r\n"));
         assert!(signed_in("authorization: Bearer t\r\n"));
-        let absolute =
-            InboundRequest::from_head(b"GET http://u:p@a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n");
-        assert!(absolute.userinfo.is_some());
-        assert!(is_signed_in(&absolute, &SessionNames::default()));
     }
 
     /// The list written out once more here: a change to the table changes what compression and

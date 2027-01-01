@@ -1,15 +1,16 @@
 //! The WAF decision pipeline. The semantic engines inspect the request; the SIEM sender is not wired here.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
 use std::mem;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use wafio_bytetext::strings::{to_lowercase, trim_whitespace};
 use wafio_bytetext::url::decode_query_component;
+use wafio_domain::charset::{body_declares_iso2022, strip_designations};
 use wafio_domain::{ANALYZE_METHOD_ERROR, AnalysisResult, Headers, IncomingRequest};
 use wafio_engine_api::ParamBaseline;
 
@@ -21,8 +22,11 @@ use crate::ratelimit::RateLimitStore;
 use crate::script_rules::{ScriptRunner, merge_coverage_flags};
 use crate::uninspected::UnscannedContentFloor;
 
+mod exempt;
 mod inspect;
-use inspect::inspect_request;
+pub use inspect::{count_toward_flood, login_attempt};
+mod readings;
+pub(crate) use readings::Pass;
 
 /// Query-component unescape of `s` (`%` escapes and `+`); a malformed escape stays as text.
 pub fn decode_or_keep_url_escapes(s: &[u8]) -> Vec<u8> {
@@ -163,10 +167,33 @@ pub fn first_header_value<'a>(headers: &'a Headers, name: &[u8]) -> &'a [u8] {
     b""
 }
 
-/// The composite key of the request's key fields (AND).
-pub fn composite_block_key(req: &IncomingRequest, fields: &[String]) -> Vec<u8> {
+/// The client address a block key is made of.
+pub(crate) fn block_client(req: &IncomingRequest, ipv6_network: bool) -> Cow<'_, [u8]> {
+    if ipv6_network {
+        Cow::Owned(crate::login_protection::client_network_key(req))
+    } else {
+        Cow::Borrowed(req.remote_address.as_slice())
+    }
+}
+
+/// The /64 an IPv6 address is counted as with `ipv6_network`; anything else unchanged.
+pub fn client_network(address: &[u8]) -> Vec<u8> {
+    crate::login_protection::client_network_key(&IncomingRequest {
+        remote_address: address.to_vec(),
+        ..Default::default()
+    })
+}
+
+/// The composite key of the request's key fields (AND); the client address when none of them has a
+/// value. With `ipv6_network` an IPv6 client is its /64.
+pub fn composite_block_key(
+    req: &IncomingRequest,
+    fields: &[String],
+    ipv6_network: bool,
+) -> Vec<u8> {
+    let address = block_client(req, ipv6_network);
     if fields.is_empty() {
-        return req.remote_address.clone();
+        return address.into_owned();
     }
     let mut parts: Vec<&[u8]> = Vec::with_capacity(fields.len());
     for f in fields {
@@ -175,7 +202,7 @@ pub fn composite_block_key(req: &IncomingRequest, fields: &[String]) -> Vec<u8> 
             continue;
         }
         let v: &[u8] = match f {
-            b"remote_addr" => &req.remote_address,
+            b"remote_addr" => &address,
             b"user_agent" => &req.user_agent,
             b"host" => &req.host,
             b"request_id" => &req.request_id,
@@ -191,36 +218,35 @@ pub fn composite_block_key(req: &IncomingRequest, fields: &[String]) -> Vec<u8> 
         };
         parts.push(v);
     }
+    // A key of its own for each address: the LF keeps it apart from every key made of header values.
+    if parts.iter().all(|p| p.is_empty()) {
+        return [b"\n", &*address].concat();
+    }
     parts.join(BLOCK_POLICY_KEY_SEP)
 }
 
 /// Panics recovered on the inline path (request allowed unanalysed).
 pub static RECOVERED_ANALYZE_PANICS: AtomicU64 = AtomicU64::new(0);
 
-/// Runs the pipeline; a panic fails open (ALLOW).
+/// Runs the pipeline over every reading of the body; a panic fails open (ALLOW).
 pub fn analyze(req: &IncomingRequest, cfg: &AnalyzeConfig) -> AnalysisResult {
-    match catch_unwind(AssertUnwindSafe(|| {
-        let mut d = Defers::default();
-        let r = inspect_request(req, cfg, &mut d);
-        d.run(r)
-    })) {
-        Ok(r) => r,
-        Err(e) => {
-            RECOVERED_ANALYZE_PANICS.fetch_add(1, Ordering::Relaxed);
-            let msg = e
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            tracing::error!("[analyze] PANIC recovered (request allowed unanalysed): {msg}");
-            AnalysisResult {
-                action: "allow".into(),
-                analyze_method: ANALYZE_METHOD_ERROR.into(),
-                message: b"analysis error".to_vec(),
-                ..Default::default()
-            }
-        }
-    }
+    readings::judge(req, cfg).unwrap_or_else(|| AnalysisResult {
+        action: "allow".into(),
+        analyze_method: ANALYZE_METHOD_ERROR.into(),
+        message: b"analysis error".to_vec(),
+        ..Default::default()
+    })
+}
+
+/// Counts and logs a panic of one walk of the pipeline.
+fn log_panic(e: &(dyn Any + Send)) {
+    RECOVERED_ANALYZE_PANICS.fetch_add(1, Ordering::Relaxed);
+    let msg = e
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| e.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    tracing::error!("[analyze] PANIC recovered (request allowed unanalysed): {msg}");
 }
 
 /// The pipeline's deferred adjustments, run in reverse registration order (gui, unread body, regex budget,
@@ -304,10 +330,14 @@ impl Defers {
         }
         // These marks only log: what `on_uninspected: block` blocks is the floor's to say.
         let budgets = self.body_budgets.as_deref();
-        if self.regex_budget || budgets.is_some_and(|b| b.regex().exhausted()) {
+        let regex_spent = budgets.is_some_and(|b| {
+            let regex = b.regex();
+            regex.exhausted() || regex.exhausted_again()
+        });
+        if self.regex_budget || regex_spent {
             mark_rules_incomplete(&mut result, COVERAGE_FLAG_REGEX_BUDGET);
         }
-        if budgets.is_some_and(BodyBudgets::values_spent) {
+        if budgets.is_some_and(|b| b.values_spent() || b.values_spent_again()) {
             mark_rules_incomplete(&mut result, COVERAGE_FLAG_RULE_VALUE_LIMIT);
         }
         if body_unread {
@@ -344,7 +374,7 @@ fn set_taxonomy(out: &mut AnalysisResult, tax: AttackClassification) {
 }
 
 /// The block store only (no WAF).
-pub fn check_block_store(key: &[u8], store: &dyn BlockStore) -> Option<SystemTime> {
+pub fn check_block_store(key: &[u8], store: &dyn BlockStore) -> Option<Instant> {
     store.block_until(key)
 }
 
@@ -455,6 +485,7 @@ fn path_readings(req: &IncomingRequest) -> RequestPathReadings {
     if !req.forwarded_path.is_empty() {
         return RequestPathReadings {
             script: req.script_path.clone(),
+            runs: req.runs_script.clone(),
             ..readings_for_proxy_request(&req.forwarded_path)
         };
     }
@@ -474,7 +505,7 @@ fn run_script_rules_on_paths(
         Some(runner) => runner.run_script_rules(ctx, budget),
         None => wafio_engine_rules::run_script_rules(&cfg.custom_script_rules, ctx, budget),
     };
-    let on_each_reading = |ctx: &RequestRuleContext| {
+    let on_body = |ctx: &RequestRuleContext| {
         let read = run(ctx);
         if !ctx.has_trailing_data() {
             return read;
@@ -482,6 +513,21 @@ fn run_script_rules_on_paths(
         // Some frameworks ignore data after a document and some refuse the body: scripts decide on
         // the reading with nothing of such a body too.
         merge_script_readings(run(&ctx.without_body()), read)
+    };
+    let on_each_reading = |ctx: &RequestRuleContext| {
+        let mut read = on_body(ctx);
+        // Where the readers of a multipart body differ, a script decides on the strict parts too. A
+        // body no script or rule read is not parsed for this.
+        if ctx.has_read_body()
+            && let Some(strict) = ctx.strict_reading()
+        {
+            read = merge_script_readings(read, on_body(&strict));
+        }
+        match ctx.with_trailers() {
+            // Only the reading of the header lines can allow.
+            Some(trailed) => merge_script_readings(read, on_body(&trailed)),
+            None => read,
+        }
     };
     let sr = on_each_reading(ctx);
     if rp.alternate().is_none() && !rp.no_exemption {
@@ -518,18 +564,14 @@ fn path_extension(p: &[u8]) -> &[u8] {
     b""
 }
 
-/// The custom/tuning/script rule context; path is the forwarded path.
-fn rule_context_for_request(
-    req: &IncomingRequest,
-    fwd_path: &[u8],
-    cfg: &AnalyzeConfig,
-) -> RequestRuleContext {
+/// The values of `headers` as rules read them: one for each lower-cased name, and the others.
+fn header_values(req_headers: &Headers) -> (HeaderValues, HeaderValues) {
     // A later equal-fold name overwrites an earlier one.
-    let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+    let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(req_headers.len());
     let mut more_headers = Vec::new();
     // Searching `headers` for each name would take the square of the number of header lines.
-    let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req.headers.len());
-    for (k, vs) in &req.headers {
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(req_headers.len());
+    for (k, vs) in req_headers {
         if let Some((v, rest)) = vs.split_first() {
             let name = to_lowercase(k);
             more_headers.extend(rest.iter().map(|v| (name.clone(), v.clone())));
@@ -545,6 +587,24 @@ fn rule_context_for_request(
             }
         }
     }
+    (headers, more_headers)
+}
+
+/// The custom/tuning/script rule context; path is the forwarded path.
+fn rule_context_for_request(
+    req: &IncomingRequest,
+    fwd_path: &[u8],
+    cfg: &AnalyzeConfig,
+) -> RequestRuleContext {
+    let head = req.head_headers();
+    let (headers, more_headers) = header_values(&head);
+    let trailed = (!req.trailers.is_empty()).then(|| {
+        let mut all = head.into_owned();
+        for (name, value) in &req.trailers {
+            all.entry(name.clone()).or_default().push(value.clone());
+        }
+        Arc::new(header_values(&all))
+    });
     let header = |name: &[u8]| {
         headers
             .iter()
@@ -553,7 +613,10 @@ fn rule_context_for_request(
             .unwrap_or_default()
     };
     let body_len = req.body.len();
-    let body = req.body[..body_len.min(4096)].to_vec();
+    let mut body = req.body[..body_len.min(4096)].to_vec();
+    if body_declares_iso2022(&req.content_type, &body) {
+        body = strip_designations(&body).into_owned();
+    }
     let query = raw_query_of_uri(&req.uri);
     let uri = if query.is_empty() {
         fwd_path.to_vec()
@@ -570,6 +633,11 @@ fn rule_context_for_request(
         && let Ok(c) = lookup.country(&geo_client_ip(req))
     {
         country = c;
+    }
+    // The application decodes the query with the charset of the request too.
+    let query_pairs = Arc::new(OnceLock::new());
+    if body_declares_iso2022(&req.content_type, b"") {
+        let _ = query_pairs.set(wafio_engine_rules::read_form_pairs_without_escapes(query));
     }
     let body_size = (body_len as i64).max(req.body_size);
     let original_len = req.content_scan_body.as_ref().map_or(body_len, Vec::len);
@@ -589,6 +657,7 @@ fn rule_context_for_request(
         method: req.method.clone(),
         path: fwd_path.to_vec(),
         query: query.to_vec(),
+        query_pairs,
         ip: geo_client_ip(req),
         country,
         ua: req.user_agent.clone(),
@@ -598,6 +667,8 @@ fn rule_context_for_request(
         host,
         cookies,
         more_cookies,
+        trailed,
+        views: Default::default(),
         uri,
         path_extension: to_lowercase(ext.strip_prefix(b".").unwrap_or(ext)),
         body_size,

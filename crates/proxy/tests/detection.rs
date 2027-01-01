@@ -30,6 +30,13 @@ async fn attack_is_blocked_before_the_upstream_and_monitored_in_monitor_mode() {
         "{:?}",
         resp.headers
     );
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+    ] {
+        assert_eq!(resp.header(name), Some(value));
+    }
     let ev = h.last_event();
     assert_eq!((s(&ev.action), s(&ev.mode)), ("block", "block"));
     assert!(ev.score > 0 && !ev.categories.is_empty(), "{ev:?}");
@@ -103,7 +110,7 @@ async fn challenge_gate_serves_page_and_skips_api_clients() {
 /// Challenge replay and scope through the proxy: a challenge page served by a route (its app ID
 /// is the scope of the token) verifies on that route and mints a cookie; the same PoW token has
 /// no second outcome; the cookie passes the gate on its own app, a cookie minted for another app
-/// does not, and a verify form over 16 KiB is refused.
+/// does not, and a verify form over 40 KiB is refused.
 #[tokio::test]
 async fn challenge_round_trip_is_scoped_to_the_route_and_single_use() {
     use wafio_agent_pages::challenge::{
@@ -124,7 +131,7 @@ async fn challenge_round_trip_is_scoped_to_the_route_and_single_use() {
     let browser = b"GET /home HTTP/1.1\r\nHost: app.test\r\nAccept: text/html\r\nUser-Agent: Mozilla/5.0\r\n\r\n";
     let page = one(proxy, browser).await.text();
     let after = page
-        .split(r#"name="token" id="tk" value=""#)
+        .split(r#"name="token" value=""#)
         .nth(1)
         .expect("a token input");
     let token = after.split('"').next().unwrap().to_string();
@@ -146,7 +153,7 @@ async fn challenge_round_trip_is_scoped_to_the_route_and_single_use() {
     let cookie = set.split(';').next().unwrap().to_string();
     // The PoW token had its one outcome.
     let replay = one(proxy, &verify(&token, "")).await;
-    assert!(replay.header("set-cookie").is_none() && replay.text().contains("rawToken"));
+    assert!(replay.header("set-cookie").is_none() && replay.text().contains(r#"name="solution""#));
     // The cookie passes the gate of its own app (and reaches the upstream) ...
     let with = |c: &str| {
         format!(
@@ -158,16 +165,26 @@ async fn challenge_round_trip_is_scoped_to_the_route_and_single_use() {
     assert_eq!(up.count(), before + 1);
     // ... a cookie bound to another app is challenged again.
     let other = format!(
-        "_wafio_ch={}",
+        "_wafio_ch2={}",
         String::from_utf8(issue_challenge_cookie(SECRET_KEY, b"other-app", now())).unwrap()
     );
     let resp = one(proxy, with(&other).as_bytes()).await;
     assert_eq!(resp.header("x-wafio-mitigated"), Some("challenge"));
-    // The verify form is capped at 16 KiB.
+    // The script of the page loads its worker without passing the gate.
+    let before = up.count();
+    let worker = one(
+        proxy,
+        b"GET /_wafio/challenge/worker.js?v=7 HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(worker.status, 200);
+    assert!(worker.text().contains("function wafioCheck("));
+    assert_eq!(up.count(), before);
+    // The verify form is capped at 40 KiB.
     let big = post(
         "/_wafio/challenge/verify",
         "application/x-www-form-urlencoded",
-        format!("token={}", "a".repeat(16384)).as_bytes(),
+        format!("token={}", "a".repeat(40 << 10)).as_bytes(),
     );
     assert_eq!(one(proxy, &big).await.status, 413);
 }
@@ -383,7 +400,7 @@ async fn custom_rule_challenge_skips_the_on_bot_detect_trigger_only() {
                 "text/html",
                 CHROME,
                 &format!(
-                    "Cookie: _wafio_ch={}\r\n",
+                    "Cookie: _wafio_ch2={}\r\n",
                     String::from_utf8(issue_challenge_cookie(
                         SECRET_KEY,
                         b"a1",

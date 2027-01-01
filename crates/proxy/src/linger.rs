@@ -5,10 +5,10 @@
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use pingora::protocols::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
+use crate::client_stream::ClientStream;
 use crate::route::run_until_deadline;
 use crate::upstream::ms;
 
@@ -38,7 +38,7 @@ impl Drain {
 
 /// Writes `wire` (a `Connection: close` answer), then closes the way nginx's lingering close does:
 /// FIN first and a bounded drain.
-pub(crate) async fn finish_close(mut stream: Stream, wire: Vec<u8>, write_ms: i64) {
+pub(crate) async fn finish_close(mut stream: ClientStream, wire: Vec<u8>, write_ms: i64) {
     let send = async {
         stream.write_all(&wire).await?;
         stream.flush().await?;
@@ -50,6 +50,7 @@ pub(crate) async fn finish_close(mut stream: Stream, wire: Vec<u8>, write_ms: i6
     ) {
         return;
     }
+    stream.place().answered();
     let drain = async {
         let (mut sink, mut left) = ([0u8; 4096], 256 * 1024usize);
         while left > 0 {

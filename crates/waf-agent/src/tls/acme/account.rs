@@ -97,10 +97,13 @@ impl Accounts {
         let file = self.file.clone();
         let written = tokio::task::spawn_blocking(move || file.write(&credentials)).await;
         match written {
-            Ok(Ok(())) => tracing::info!("[acme] made an account at {}", self.directory),
+            Ok(Ok(())) => tracing::info!(
+                "[acme] made an account at {}",
+                wafio_bytetext::url::without_userinfo(&self.directory)
+            ),
             Ok(Err(e)) => tracing::info!(
                 "[acme] made an account at {} but cannot keep it: {e}",
-                self.directory
+                wafio_bytetext::url::without_userinfo(&self.directory)
             ),
             Err(_) => {}
         }

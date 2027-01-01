@@ -32,7 +32,7 @@ fn app_with_jail(
 ) -> (AppSpec, Receiver<(String, Duration)>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    let enforce: Enforce = Arc::new(move |ip: &str, ttl: Duration| {
+    let enforce: Enforce = Arc::new(move |ip: &str, ttl: Duration, _| {
         let _ = tx.lock().unwrap().send((ip.to_string(), ttl));
     });
     let mut setup = wafio_proxy::testing::analysis_setup(rules(target).as_bytes());

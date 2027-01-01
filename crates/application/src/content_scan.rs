@@ -1,13 +1,17 @@
 //! The upload scan (`scan_uploaded_files`, `render_scan_results`, the default malware engine handle). The
 //! hash database itself is crate `wafio-malware`; `deps::engine` re-exports these items.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use wafio_bytetext::strings::{eq_ignore_case, trim_whitespace};
 use wafio_domain::json_text::append_quoted_string;
-use wafio_domain::multipart::{MultipartParser, ReadError, first_header_value, split_media_type};
+use wafio_domain::multipart::{
+    Boundary, FormPart, decode_quoted_printable, form_boundaries, may_name_a_file, read_parts,
+    split_media_type,
+};
 use wafio_engine_rules::{ContentScanConfig, content_scan_reason_label};
 pub use wafio_malware::{HashMatcher, SnapshotStatus, Timestamp};
 
@@ -67,22 +71,25 @@ pub fn scan_uploaded_files(
     } else {
         cfg.max_scan_size_bytes
     };
-    let Some((media_type, params)) = split_media_type(content_type) else {
-        return incomplete("error", "invalid_content_type");
-    };
-    if media_type.starts_with(b"multipart/") {
+    let parsed = split_media_type(content_type);
+    let multipart = content_type
+        .trim_ascii_start()
+        .get(..10)
+        .is_some_and(|m| m.eq_ignore_ascii_case(b"multipart/"));
+    if multipart {
         if !cfg.scan_multipart {
             return (Vec::new(), None);
         }
-        let boundary = params
-            .get(&b"boundary"[..])
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if boundary.is_empty() {
+        // Every boundary an application can take from the header, one that does not parse too.
+        let boundaries = form_boundaries(content_type);
+        if boundaries.is_empty() {
             return incomplete("error", "missing_boundary");
         }
-        return scan_form_upload_parts(boundary, body, max_size, cfg, database);
+        return scan_form_upload_parts(&boundaries, body, max_size, cfg, database);
     }
+    let Some((media_type, _)) = parsed else {
+        return incomplete("error", "invalid_content_type");
+    };
     if !cfg.scan_raw_body {
         return (Vec::new(), None);
     }
@@ -103,111 +110,125 @@ pub fn scan_uploaded_files(
     (vec![file], matched)
 }
 
-/// Bytes copied and the first non-EOF read error. `chunk` is the read size (32 KiB scratch when hashing, 8
-/// KiB otherwise), which decides whether a read error arrives with the last bytes.
-fn copy_part(
-    mr: &mut MultipartParser<'_>,
-    limit: i64,
-    chunk: usize,
-    mut hasher: Option<&mut Sha256>,
-) -> (i64, bool) {
-    let mut buf = vec![0u8; chunk];
-    let mut left = limit;
-    let mut written = 0i64;
-    loop {
-        if left <= 0 {
-            return (written, false);
-        }
-        let want = chunk.min(usize::try_from(left).unwrap_or(usize::MAX));
-        let (n, err) = mr.part_read(&mut buf[..want]);
-        left -= n as i64;
-        written += n as i64;
-        if let Some(h) = hasher.as_deref_mut() {
-            h.update(&buf[..n]);
-        }
-        match err {
-            None => {}
-            Some(ReadError::Eof) => return (written, false),
-            Some(_) => return (written, true),
-        }
+/// `7bit`, `8bit` and `binary` say that the bytes of the part are sent as they are.
+fn is_unencoded(transfer_encoding: &[u8]) -> bool {
+    transfer_encoding.is_empty()
+        || [&b"7bit"[..], b"8bit", b"binary"]
+            .iter()
+            .any(|name| eq_ignore_case(transfer_encoding, name))
+}
+
+/// A base64 part unpacked, line breaks and blanks set aside; None when it is not base64.
+fn decode_base64(data: &[u8]) -> Option<Vec<u8>> {
+    let mut packed = data.to_vec();
+    packed.retain(|b| !b.is_ascii_whitespace());
+    let out = wafio_bytetext::transforms::base64_decode(&packed);
+    // It hands back its input when that does not decode, and what decodes gets shorter.
+    (packed.is_empty() || out.len() < packed.len()).then_some(out)
+}
+
+fn entry(status: &str, reason: &str) -> FileScanResult {
+    FileScanResult {
+        status: status.into(),
+        reason: reason.into(),
+        ..Default::default()
     }
 }
 
+/// What one group of parts has used of the limits of a scan.
+#[derive(Default)]
+struct Used {
+    parts: usize,
+    bytes: i64,
+    /// Where the last part starts, and how far the parts so far reach.
+    start: Option<usize>,
+    end: usize,
+    over: bool,
+}
+
 fn scan_form_upload_parts(
-    boundary: &[u8],
+    boundaries: &[Boundary],
     body: &[u8],
     max_size: i64,
     cfg: &ContentScanConfig,
     database: &HashMatcher,
 ) -> (Vec<FileScanResult>, Option<FileScanResult>) {
-    let mut mr = MultipartParser::new(body, boundary);
+    let form = read_parts(body, boundaries);
     let mut scanned: Vec<FileScanResult> = Vec::new();
-    // Bound parsing work as well as hashing, including non-file fields.
-    let mut remaining = max_size;
-    let mut parts = 0;
-    loop {
-        // NextRawPart: a quoted-printable part keeps its header and is reported unsupported.
-        let mut part = match mr.next_undecoded_part() {
-            Ok(p) => p,
-            Err(ReadError::Eof) => break,
-            Err(_) => {
-                scanned.push(FileScanResult {
-                    status: "error".into(),
-                    reason: "malformed_multipart".into(),
-                    ..Default::default()
-                });
-                return (scanned, None);
-            }
-        };
-        if parts >= 128 {
-            scanned.push(FileScanResult {
-                status: "not_scanned".into(),
-                reason: "part_limit".into(),
-                ..Default::default()
-            });
-            return (scanned, None);
-        }
-        parts += 1;
-        let mut file = FileScanResult {
-            field_name: content_scan_reason_label(&part.form_field_name()).to_vec(),
-            filename: content_scan_reason_label(&part.client_file_name()).to_vec(),
-            content_type: content_scan_reason_label(first_header_value(
-                &part.header,
-                b"Content-Type",
-            ))
-            .to_vec(),
-            ..Default::default()
-        };
-        if !first_header_value(&part.header, b"Content-Transfer-Encoding").is_empty() {
-            (file.status, file.reason) =
-                ("not_scanned".into(), "unsupported_transfer_encoding".into());
-            scanned.push(file);
-            return (scanned, None);
-        }
-        let is_file = !file.filename.is_empty() || !file.content_type.is_empty();
-        let mut hasher = Sha256::new();
-        let (written, read_err) = if is_file {
-            copy_part(&mut mr, remaining + 1, 32 * 1024, Some(&mut hasher))
-        } else {
-            copy_part(&mut mr, remaining + 1, 8 * 1024, None)
-        };
-        file.size = written;
-        if read_err {
-            (file.status, file.reason) = ("error".into(), "incomplete_part".into());
-            scanned.push(file);
-            return (scanned, None);
-        }
-        if written > remaining {
-            (file.status, file.reason) = ("not_scanned".into(), "size_limit".into());
-            scanned.push(file);
-            return (scanned, None);
-        }
-        remaining -= written;
-        if !is_file {
+    // The limits bound parsing work as well as hashing, non-file fields included. The strict reader's parts
+    // have them to themselves. Among what other readers take, a start and a byte count once: a reader that
+    // ends a part elsewhere reads the same bytes.
+    let mut groups = [Used::default(), Used::default()];
+    for part in &form.parts {
+        let used = &mut groups[usize::from(part.strict)];
+        if used.over {
             continue;
         }
-        file.sha256 = hasher.finalize().into();
-        lookup_content_hash(&mut file, cfg, database);
+        used.parts += usize::from(used.start != Some(part.offset));
+        used.start = Some(part.offset);
+        if used.parts > 128 {
+            used.over = true;
+            scanned.push(entry("not_scanned", "part_limit"));
+            continue;
+        }
+        let label = |v: &[u8]| content_scan_reason_label(v).to_vec();
+        let mut file = FileScanResult {
+            field_name: label(part.names.first().map_or(&b""[..], Vec::as_slice)),
+            filename: label(part.base_names().first().map_or(&b""[..], Vec::as_slice)),
+            content_type: label(part.content_type()),
+            ..Default::default()
+        };
+        // Every line counts: readers differ in which of two they take.
+        let named = |name: &[u8]| part.encodings.iter().any(|v| eq_ignore_case(v, name));
+        let quoted = named(b"quoted-printable");
+        let base64 = named(b"base64");
+        // A reader may ignore a name it does not know: such a part is looked up as sent and stays marked.
+        let unknown = !part.encodings.iter().all(|v| {
+            is_unencoded(v)
+                || eq_ignore_case(v, b"quoted-printable")
+                || eq_ignore_case(v, b"base64")
+        });
+        let is_file = !file.filename.is_empty()
+            || !file.content_type.is_empty()
+            || part.dispositions.iter().any(|v| may_name_a_file(v));
+        let end = part.offset + part.body.len();
+        let written = end.saturating_sub(part.offset.max(used.end)) as i64;
+        used.end = used.end.max(end);
+        let remaining = max_size - used.bytes;
+        file.size = (part.body.len() as i64).min(remaining + 1);
+        if written > remaining {
+            used.over = true;
+            (file.status, file.reason) = ("not_scanned".into(), "size_limit".into());
+            scanned.push(file);
+            continue;
+        }
+        used.bytes += written;
+        if is_file {
+            hash_part(&mut file, part, cfg, database);
+            if !file.is_malware {
+                let unread = quoted && decode_quoted_printable(part.body).is_none()
+                    || base64 && decode_base64(part.body).is_none();
+                if unread || unknown {
+                    (file.status, file.reason) =
+                        ("not_scanned".into(), "unsupported_transfer_encoding".into());
+                }
+            }
+        }
+        if part.truncated && !file.is_malware {
+            // The bytes so far are not the file: no digest is reported for them.
+            (file.sha256, file.sha256_hex) = Default::default();
+            (file.status, file.reason) = ("error".into(), "incomplete_part".into());
+            scanned.push(file);
+            continue;
+        }
+        if !is_file {
+            if unknown {
+                (file.status, file.reason) =
+                    ("not_scanned".into(), "unsupported_transfer_encoding".into());
+                scanned.push(file);
+            }
+            continue;
+        }
         let malware = file.is_malware;
         scanned.push(file);
         if malware {
@@ -215,7 +236,29 @@ fn scan_form_upload_parts(
             return (scanned, m);
         }
     }
+    if form.malformed && !form.parts.iter().any(|p| p.truncated) {
+        scanned.push(entry("error", "malformed_multipart"));
+    }
     (scanned, None)
+}
+
+/// Looks up the part as sent, then unpacked. A match on either counts; else the entry names the unpacked
+/// file. Nothing is unpacked for a part that matches as sent.
+fn hash_part(
+    file: &mut FileScanResult,
+    part: &FormPart<'_>,
+    cfg: &ContentScanConfig,
+    database: &HashMatcher,
+) {
+    let unpacked = std::iter::once_with(|| part.values().split_off(1)).flatten();
+    for data in std::iter::once(Cow::Borrowed(part.body)).chain(unpacked) {
+        file.sha256 = Sha256::digest(&data).into();
+        file.size = data.len() as i64;
+        lookup_content_hash(file, cfg, database);
+        if file.is_malware {
+            break;
+        }
+    }
 }
 
 fn hex_lower(b: &[u8]) -> String {
@@ -357,6 +400,8 @@ pub fn render_scan_results(files: &[FileScanResult]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AnalyzeConfig, analyze};
+    use wafio_domain::IncomingRequest;
     use wafio_engine_rules::standard_content_scan_config;
 
     const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
@@ -388,6 +433,47 @@ mod tests {
         let e = HashMatcher::new(10, 0.01);
         e.insert_hash(sum(payload), name.as_bytes());
         e
+    }
+
+    #[test]
+    fn a_file_is_reached_past_what_other_readers_make_of_the_fields_in_front() {
+        let e = engine(EICAR, "EICAR.Standard.Test");
+        let mut cfg = standard_content_scan_config();
+        let ct = format!("multipart/form-data; boundary={B}").into_bytes();
+        // Lines at which some readers end a part and others do not.
+        let tail = format!("z--{B}-\r--{B}\rz\n--{B}z\r\n--{B}x");
+        let body = |fields: usize, length: usize, params: usize| {
+            let field = format!(
+                "--{B}\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n{}{tail}\r\n",
+                "a".repeat(length)
+            );
+            let mut body = field.repeat(fields).into_bytes();
+            body.extend_from_slice(
+                format!(
+                    "--{B}\r\nContent-Disposition: form-data; name=\"f\"{}; filename=\"e.com\"\r\n\r\n",
+                    "; a=1".repeat(params)
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(EICAR);
+            body.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+            body
+        };
+        let found = |body: &[u8], cfg: &ContentScanConfig| {
+            scan_uploaded_files(&ct, body, cfg, Some(&e)).1.is_some()
+        };
+        assert!(found(&body(100, 1, 0), &cfg));
+        assert!(found(&body(0, 0, 64), &cfg));
+        // Many more places where only some readers start a part than a scan takes parts.
+        let mut many = format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\na{}\r\n",
+            format!("\r--{B}\rContent-Disposition: form-data; name=\"x\"\r\rv").repeat(200)
+        )
+        .into_bytes();
+        many.extend_from_slice(&body(0, 0, 0));
+        assert!(found(&many, &cfg));
+        cfg.max_scan_size_bytes = 3_000;
+        assert!(found(&body(1, 2_000, 0), &cfg));
     }
 
     // TestExtractAndScanUploads_MultipartCleanAndMalware
@@ -597,12 +683,12 @@ mod tests {
         let cfg = standard_content_scan_config();
         let ct = format!("multipart/form-data; boundary={B}").into_bytes();
         let body = format!(
-            "--{B}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\nContent-Transfer-Encoding: base64\r\n\r\neA==\r\n--{B}--\r\n"
+            "--{B}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\neA==\r\n--{B}--\r\n"
         );
         let (files, _) = scan_uploaded_files(&ct, body.as_bytes(), &cfg, Some(&e));
         assert_eq!(
             (files[0].reason.as_str(), files[0].size),
-            ("unsupported_transfer_encoding", 0)
+            ("unsupported_transfer_encoding", 4)
         );
         let body =
             format!("--{B}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nvalue-without-end");
@@ -614,16 +700,14 @@ mod tests {
         );
     }
 
-    // NextRawPart: a quoted-printable part is not decoded, it is reported like any other
-    // transfer encoding (the part is never hashed).
     #[test]
-    fn quoted_printable_part_is_unsupported() {
+    fn a_clean_part_with_another_transfer_encoding_stays_not_scanned() {
         let e = engine(b"qp-payload", "fixture");
         let cfg = standard_content_scan_config();
         let ct = format!("multipart/form-data; boundary={B}").into_bytes();
-        for cte in ["quoted-printable", "Quoted-Printable", "base64", "7bit"] {
+        for cte in ["x-uuencode", "gzip", "base64, binary"] {
             let body = format!(
-                "--{B}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Transfer-Encoding: {cte}\r\n\r\nqp-payload\r\n--{B}--\r\n"
+                "--{B}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Transfer-Encoding: {cte}\r\n\r\nclean-payload\r\n--{B}--\r\n"
             );
             let (files, m) = scan_uploaded_files(&ct, body.as_bytes(), &cfg, Some(&e));
             assert!(m.is_none() && files.len() == 1, "{cte}: {files:?}");
@@ -631,14 +715,13 @@ mod tests {
                 (
                     files[0].status.as_str(),
                     files[0].reason.as_str(),
-                    files[0].size
+                    files[0].filename.as_slice()
                 ),
-                ("not_scanned", "unsupported_transfer_encoding", 0),
-                "{cte}"
-            );
-            assert_eq!(
-                (files[0].filename.as_slice(), files[0].sha256_hex.as_str()),
-                (&b"a.bin"[..], ""),
+                (
+                    "not_scanned",
+                    "unsupported_transfer_encoding",
+                    &b"a.bin"[..]
+                ),
                 "{cte}"
             );
         }
@@ -668,6 +751,98 @@ mod tests {
         let (files, _) = scan_uploaded_files(&ct, &body, &standard_content_scan_config(), Some(&e));
         let got = String::from_utf8(render_scan_results(&files)).unwrap();
         assert!(got.contains(r#""source":"fixture","updated_at":"2020-01-02T10:00:00.5+07:00","items":1,"stale":true,"degraded":false}"#), "{got}");
+    }
+
+    // Uploads as clients and tools write them, under both `on_incomplete` settings.
+    #[test]
+    fn upload_rows_under_both_on_incomplete_settings() {
+        const CD: &str = r#"Content-Disposition: form-data; name="f"; filename="a.bin""#;
+        const CT: &str = "\r\nContent-Type: application/octet-stream";
+        const TE: &str = "\r\nContent-Transfer-Encoding: ";
+        const LISTED: &[u8] = b"known-hash-fixture";
+        const CLEAN: &[u8] = b"fine";
+        // LISTED and CLEAN in base64.
+        const LISTED64: &[u8] = b"a25vd24taGFzaC1maXh0dXJl";
+        const CLEAN64: &[u8] = b"ZmluZQ==";
+        let file = |extra: &str| format!("{CD}{CT}{extra}");
+        let encoded = |te: &str| file(&format!("{TE}{te}"));
+        let disposition =
+            |rest: &str| format!("Content-Disposition: form-data; name=\"f\"; {rest}");
+        let field = |te: &str| {
+            format!(
+                "Content-Disposition: form-data; name=\"t\"\r\nContent-Type: text/plain; charset=UTF-8{TE}{te}"
+            )
+        };
+        let appended = [LISTED, b"\0"].concat();
+        // (name, parts, action with on_incomplete log, action with block)
+        type Row<'a> = (&'a str, Vec<(String, &'a [u8])>, &'a str, &'a str);
+        #[rustfmt::skip]
+        let rows: Vec<Row<'_>> = vec![
+            ("clean file", vec![(file(""), CLEAN)], "allow", "allow"),
+            ("listed file", vec![(file(""), LISTED)], "block", "block"),
+            ("listed, binary", vec![(encoded("binary"), LISTED)], "block", "block"),
+            ("listed, 8BIT", vec![(encoded("8BIT"), LISTED)], "block", "block"),
+            ("clean, binary", vec![(encoded("binary"), CLEAN)], "allow", "allow"),
+            ("clean, 8bit", vec![(encoded("8bit"), CLEAN)], "allow", "allow"),
+            ("clean, 7bit", vec![(encoded("7bit"), CLEAN)], "allow", "allow"),
+            ("8bit field, listed", vec![(field("8bit"), b"v"), (file(""), LISTED)], "block", "block"),
+            ("clean, base64", vec![(encoded("base64"), CLEAN64)], "allow", "allow"),
+            ("listed, base64", vec![(encoded("BASE64"), LISTED64)], "block", "block"),
+            ("listed, base64 in lines", vec![(encoded("base64"), b"a25vd24taGFz\r\naC1maXh0dXJl")], "block", "block"),
+            ("listed, quoted-printable", vec![(encoded("quoted-printable"), b"=6Bnown-hash=\r\n-fixture")], "block", "block"),
+            ("listed as sent, base64 named", vec![(encoded("base64"), LISTED)], "block", "block"),
+            ("listed, base64 among two", vec![(encoded("binary\r\nContent-Transfer-Encoding: base64"), LISTED64)], "block", "block"),
+            ("not base64", vec![(encoded("base64"), b"fine!")], "log", "block"),
+            ("not quoted-printable", vec![(encoded("quoted-printable"), b"a\x01")], "log", "block"),
+            ("other encoding", vec![(encoded("x-uuencode"), CLEAN)], "log", "block"),
+            ("listed, other encoding", vec![(encoded("x-uuencode"), LISTED)], "block", "block"),
+            ("listed, misspelt encoding", vec![(encoded("bas64"), LISTED)], "block", "block"),
+            ("two encodings, one other", vec![(encoded("binary\r\nContent-Transfer-Encoding: x-uuencode"), CLEAN)], "log", "block"),
+            ("other encoding, then listed", vec![(encoded("x-uuencode"), CLEAN), (file(""), LISTED)], "block", "block"),
+            ("quoted-printable field, clean", vec![(field("quoted-printable"), b"v"), (file(""), CLEAN)], "allow", "allow"),
+            ("bad disposition", vec![(disposition(r#"filename="a.bin"; x"#), LISTED)], "block", "block"),
+            ("bad disposition, typed", vec![(disposition(r#"filename="a.bin"; x"#) + CT, LISTED)], "block", "block"),
+            ("empty filename* after filename", vec![(disposition(r#"filename="a.bin"; filename*=UTF-8''"#), LISTED)], "block", "block"),
+            ("filename* alone, other charset", vec![(disposition("filename*=iso-8859-1''a.bin"), LISTED)], "block", "block"),
+            ("backslashes in the name", vec![(disposition(r#"name="a\\"; x="; filename=b.bin; y=""#), LISTED)], "block", "block"),
+            ("blank before the colon", vec![(file("").replace("Disposition:", "Disposition :").replace(CT, ""), LISTED)], "block", "block"),
+            ("listed, base64 with a parameter", vec![(encoded("base64; x=y"), LISTED64)], "block", "block"),
+            ("listed, one byte appended", vec![(file(""), &appended)], "allow", "allow"),
+        ];
+        let database = Arc::new(engine(LISTED, "fixture"));
+        let mut wrong = Vec::new();
+        for (name, parts, log, block) in rows {
+            let mut body = Vec::new();
+            for (head, data) in &parts {
+                body.extend_from_slice(format!("--{B}\r\n{head}\r\n\r\n").as_bytes());
+                body.extend_from_slice(data);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{B}--\r\n").as_bytes());
+            let request = IncomingRequest {
+                method: "POST".into(),
+                uri: "/up".into(),
+                content_type: format!("multipart/form-data; boundary={B}").into_bytes(),
+                body,
+                ..Default::default()
+            };
+            for (on_incomplete, want) in [("log", log), ("block", block)] {
+                let mut scan = standard_content_scan_config();
+                scan.on_incomplete = on_incomplete.into();
+                let cfg = AnalyzeConfig {
+                    content_scan: Some(scan),
+                    malware_hash_engine: Some(database.clone()),
+                    ..Default::default()
+                };
+                let got = analyze(&request, &cfg).action;
+                if got != want {
+                    wrong.push(format!(
+                        "{name}, on_incomplete {on_incomplete}: {got}, want {want}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

@@ -242,22 +242,23 @@ async fn an_upload_is_in_memory_once() {
     assert_eq!(finish(&mut c[0], odd, 0).await, 200);
     REFUSED.store(0, SeqCst);
 
-    // Twelve bodies of 64 MiB, 5 MiB of each here: claimed whole they would take 768 MiB. The
-    // claims of all of them stay under 256 MiB, the other bodies take what arrived, and every one
-    // goes through.
-    let (whole, sent) = (64 * MIB, 5 * MIB);
-    let (mut open, held) = arriving(addr, 12, whole, sent).await;
+    // Twelve bodies of 64 MiB and no files: each is longer than the share of a client, so they take
+    // the room one after another.
+    let (whole, sent) = (64 * MIB, PIECE);
+    let (open, held) = arriving(addr, 12, whole, sent).await;
     eprintln!("12 arriving bodies: {} MiB", held >> 20);
-    assert!(held < 256 * MIB + 12 * 9 * MIB, "{held} bytes held");
-    for i in [0, 11] {
-        assert_eq!(finish(&mut open[i], whole, sent).await, 200, "body {i}");
+    assert!(held < 100 * MIB, "{held} bytes held");
+    let done = open
+        .into_iter()
+        .map(|mut c| tokio::spawn(async move { finish(&mut c, whole, sent).await }));
+    for done in done.collect::<Vec<_>>() {
+        assert_eq!(done.await.unwrap(), 200);
     }
+    // What they held is free again.
+    settled().await;
+    let (mut open, _) = arriving(addr, 1, whole, sent).await;
+    assert_eq!(finish(&mut open[0], whole, sent).await, 200);
     drop(open);
-    // What the cut uploads had claimed is free again: four bodies are claimed whole.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (_open, held) = arriving(addr, 4, whole, sent).await;
-    assert!(held >= 4 * whole, "{held} bytes held after the cut uploads");
-    drop(_open);
 
     uploads_in_files_together_take_no_more_than_their_inspection_budget(&piece).await;
 }

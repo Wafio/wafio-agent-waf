@@ -50,8 +50,8 @@ impl ScriptResult {
 }
 
 /// The outcome for a body with data after its document: `empty`, read with nothing of the body,
-/// unless the reading of the document restricts more. What did not finish on the document only
-/// logs.
+/// unless the reading of the document restricts more. An allow needs both readings. What did not
+/// finish on the document only logs.
 pub fn merge_script_readings(empty: ScriptResult, document: ScriptResult) -> ScriptResult {
     let rank = |action: &str| match action {
         "block" => 3,
@@ -60,7 +60,9 @@ pub fn merge_script_readings(empty: ScriptResult, document: ScriptResult) -> Scr
         _ => 0,
     };
     let mut out = empty;
-    if rank(&document.action) > rank(&out.action) {
+    if rank(&document.action) > rank(&out.action)
+        || (out.action == "allow" && document.action != "allow")
+    {
         out.action = document.action;
         out.rule_id = document.rule_id;
     }

@@ -299,6 +299,10 @@ async fn agent_talks_to_the_control_plane() {
             "path_upstreams",
             "body_spool",
             "rule_each_value",
+            "fingerprint_headers",
+            "crawler_addresses",
+            "rule_long_text",
+            "policy_choices",
             "tls_certificates",
             "no_semantic_engine"
         ],
@@ -322,6 +326,15 @@ async fn agent_talks_to_the_control_plane() {
     let info: serde_json::Value = serde_json::from_slice(&hb.host_info_json).unwrap();
     assert_eq!(info["agent_kind"], "waf");
     assert_eq!(info["siem_delivery"]["delivered"], 0);
+    let connections = &info["connection_limit"];
+    // No number from the control plane yet: automatic, bounded by the open files of the test.
+    let number = |key: &str| connections[key].as_u64().unwrap();
+    assert!(number("automatic") >= 2000, "{connections}");
+    assert!(
+        (1..=number("automatic")).contains(&number("limit")),
+        "{connections}"
+    );
+    assert_eq!(connections["closed_total"], 0);
     assert_eq!(hb.analyze_panics_total, Some(0));
     assert_eq!(hb.analyze_latency_samples, Some(0));
     assert_eq!(
@@ -776,7 +789,7 @@ async fn a_long_body_goes_to_a_file_of_the_cache_directory() {
             "{reply}"
         );
         let log = std::fs::read_to_string(agent.dir.join("agent.log")).unwrap();
-        assert!(log.contains("request body kept in memory"), "{log}");
+        assert!(log.contains("request body not in a file"), "{log}");
     })
     .await
     .unwrap();

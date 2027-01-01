@@ -654,6 +654,16 @@ pub(crate) async fn serve(
             return Some(Done::Respond(response));
         }
         Body::Bytes(bytes) => bytes,
+        Body::Whole(file, len, _) if !response.room.grow(&shared.answers, len) => {
+            crate::metrics::count_static(response.status, 0);
+            response.declare_length(len as u64);
+            return Some(Done::File(Box::new(FileAnswer {
+                head: response,
+                file: Arc::new(file),
+                offset,
+                len: len as u64,
+            })));
+        }
         Body::Whole(file, len, slot) => {
             // Made here, not on a disk thread: see `LOOKUP_READ_MAX`.
             let buf = Vec::with_capacity(len);

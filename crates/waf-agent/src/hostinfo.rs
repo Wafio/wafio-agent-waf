@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+use wafio_proxy::ConnectionReport;
+
 pub use wafio_agent_io::AGENT_VERSION;
 
 #[derive(Clone, Debug, Default)]
@@ -148,11 +150,7 @@ fn detect_virtualization() -> String {
             }
         }
     }
-    // The service manager's notify socket must not reach the child: systemd-detect-virt reports its
-    // exit status there, and the manager would read it as the agent's own state change.
-    if let Ok(out) = std::process::Command::new("systemd-detect-virt")
-        .env_remove("NOTIFY_SOCKET")
-        .output()
+    if let Ok(out) = virt_command("systemd-detect-virt").output()
         && out.status.success()
     {
         let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -426,8 +424,9 @@ fn primary_ip() -> (String, String) {
     (String::new(), String::new())
 }
 
-/// The host info JSON of the WAF heartbeat: the host block plus `siem_delivery`.
-pub fn heartbeat_host_info() -> Vec<u8> {
+/// The host info JSON of the WAF heartbeat: the host block plus `siem_delivery` and
+/// `connection_limit`.
+pub fn heartbeat_host_info(connections: ConnectionReport) -> Vec<u8> {
     static STATIC: OnceLock<Static> = OnceLock::new();
     let st = STATIC.get_or_init(collect_static);
     let now = std::time::SystemTime::now()
@@ -478,12 +477,38 @@ pub fn heartbeat_host_info() -> Vec<u8> {
     o.s("service_name", &st.service_name, true);
     o.s("service_user", &st.service_user, true);
     o.raw("siem_delivery", &crate::siem::delivery_counts().to_json());
+    o.raw("connection_limit", &connection_limit_json(connections));
     o.done()
+}
+
+fn connection_limit_json(c: ConnectionReport) -> String {
+    format!(
+        r#"{{"limit":{},"automatic":{},"memory_bytes":{},"closed_total":{},"full_at":{}}}"#,
+        c.limit, c.automatic, c.memory_bytes, c.closed_total, c.full_at
+    )
+}
+
+/// `program` with nothing of the agent's environment but `PATH`. That environment can hold its key,
+/// and the service manager's notify socket, where systemd-detect-virt reports its exit status: the
+/// manager would read it as the agent's own state change.
+fn virt_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+    command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_virtualisation_probe_gets_no_environment_but_path() {
+        let out = virt_command("/usr/bin/env").output().unwrap();
+        let vars = String::from_utf8_lossy(&out.stdout);
+        assert!(vars.lines().all(|v| v.starts_with("PATH=")), "{vars}");
+    }
 
     #[test]
     fn number_parsers() {
@@ -510,11 +535,12 @@ mod tests {
             let v4: std::net::Ipv4Addr = ip.parse().unwrap();
             assert!(!v4.is_loopback() && ifc != "lo", "{ip} {ifc}");
         }
-        let v: serde_json::Value = serde_json::from_slice(&heartbeat_host_info()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&heartbeat_host_info(ConnectionReport::default())).unwrap();
         assert!(v["disk_total_bytes"].as_u64().unwrap() > 0);
         assert_eq!(v.get("primary_ip").is_some(), !ip.is_empty());
         // Field order: timezone, disk, primary address, selinux.
-        let raw = String::from_utf8(heartbeat_host_info()).unwrap();
+        let raw = String::from_utf8(heartbeat_host_info(ConnectionReport::default())).unwrap();
         let at = |k: &str| raw.find(&format!("\"{k}\"")).unwrap_or(usize::MAX);
         assert!(
             at("disk_total_bytes") < at("disk_free_bytes")
@@ -527,10 +553,26 @@ mod tests {
 
     #[test]
     fn heartbeat_info_is_json_with_wire_keys() {
-        let raw = heartbeat_host_info();
+        let raw = heartbeat_host_info(ConnectionReport {
+            limit: 8000,
+            automatic: 8000,
+            memory_bytes: 2_077_000_000,
+            closed_total: 3,
+            full_at: 1_767_000_000,
+        });
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["agent_kind"], "waf");
         assert_eq!(v["siem_delivery"]["accepted"], 0);
+        assert_eq!(
+            v["connection_limit"],
+            serde_json::json!({
+                "limit": 8000,
+                "automatic": 8000,
+                "memory_bytes": 2_077_000_000u64,
+                "closed_total": 3,
+                "full_at": 1_767_000_000u64,
+            })
+        );
         assert!(
             v.get("hostname").is_some()
                 && v.get("cpu_count").is_some()

@@ -3,17 +3,22 @@
 //! [`WEAK_MARKER`] is a weak open-redirect detection. Text that holds [`PANIC_MARKER`] makes a scan of a request
 //! panic, to test the fail-open path of the callers. That is enough to drive the plumbing around an engine
 //! (verdicts, modes, log-only engines, weak detections, decision events, WebSocket closes). What real detection
-//! finds is tested where the real engine lives.
+//! finds is tested where the real engine lives. The stand-ins for the bot score and the browser check are
+//! steered the same way, see [`FakeBotModel`] and [`FakeBrowserCheck`].
 
 #![forbid(unsafe_code)]
+
+mod bot;
+
+pub use bot::*;
 
 use std::sync::Arc;
 
 use wafio_domain::IncomingRequest;
 use wafio_engine_api::{
-    BotSeeds, Engine, EngineCounters, EngineInfo, FrameCoverage, FrameField, Held, ParamBaseline,
-    REASON_SEMANTIC_OPEN_REDIRECT, REASON_SEMANTIC_SQL, REASON_SEMANTIC_XSS, ScanOutcome,
-    ScanRequest, SemanticConfig, SemanticScanResult, Tier,
+    BotModel, BotSeeds, BrowserCheck, Engine, EngineCounters, EngineInfo, FrameCoverage,
+    FrameField, Held, ParamBaseline, REASON_SEMANTIC_OPEN_REDIRECT, REASON_SEMANTIC_SQL,
+    REASON_SEMANTIC_XSS, ScanOutcome, ScanRequest, SemanticConfig, SemanticScanResult, Tier,
 };
 
 /// Text that this engine takes for an SQL injection.
@@ -26,6 +31,12 @@ pub const WEAK_MARKER: &str = "wafio-test-weak";
 
 /// Text that makes `scan_request` panic.
 pub const PANIC_MARKER: &str = "wafio-test-panic";
+
+/// Text with which `scan_request` reports a regex that went unread, as the request says.
+pub const REPORT_MARKER: &str = "wafio-test-report";
+
+/// Text with which `scan_request` reports a body of binary bytes.
+pub const BINARY_MARKER: &str = "wafio-test-binary";
 
 /// What each marker is: the marker, the reason of the finding, the key of the detector and the tier.
 const FINDINGS: [(&str, &str, &str, Tier); 3] = [
@@ -89,6 +100,8 @@ impl Engine for FakeEngine {
         if place(scan, PANIC_MARKER).is_some() {
             panic!("fake engine panic");
         }
+        out.coverage.regex_budget = scan.regex_incomplete && place(scan, REPORT_MARKER).is_some();
+        out.coverage.binary_text = place(scan, BINARY_MARKER).is_some();
         for (marker, reason, key, tier) in FINDINGS {
             if scan.config.is_disabled(key) {
                 continue;
@@ -163,6 +176,14 @@ impl Engine for FakeEngine {
 
     fn new_param_baseline(&self) -> Arc<dyn ParamBaseline> {
         Arc::new(EmptyBaseline)
+    }
+
+    fn new_bot_model(&self) -> Option<Arc<dyn BotModel>> {
+        Some(Arc::new(FakeBotModel::default()))
+    }
+
+    fn new_browser_check(&self) -> Arc<dyn BrowserCheck> {
+        Arc::new(FakeBrowserCheck)
     }
 }
 

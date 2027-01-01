@@ -1,13 +1,16 @@
 //! The path a request is forwarded under (the request target is parsed as a URI and its path
 //! normalized, below) and the readings path exceptions match on.
 
+use crate::config::strip_path_parameters;
+
 /// The readings of one request's path that path rules match on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestPathReadings {
     /// The decoded, normalized path the upstream receives.
     pub forwarded: Vec<u8>,
-    /// The decoded but unresolved path of a non-proxy request ("" when equal to Forwarded
-    /// or for a proxy request).
+    /// The other way an application may read the path, "" when there is none: the decoded but
+    /// unresolved path of a non-proxy request, or the path of a proxy request without its path
+    /// parameters (`/admin` for `/;v=1/admin`), as servlet containers read it.
     pub unresolved: Vec<u8>,
     /// The script a FastCGI upstream runs for a proxy request whose path does not say it: the
     /// index file of a folder (`/blog/index.php` for `/blog/`), or the script the path goes on
@@ -15,15 +18,17 @@ pub struct RequestPathReadings {
     /// applies when it matches this path too: what is closed under its own name must not open
     /// under another. An exemption is for the path the client asked for and does not look at it.
     pub script: Vec<u8>,
+    /// `IncomingRequest::runs_script`.
+    pub runs: Option<Vec<u8>>,
     /// The raw path had an invalid percent escape: no exemption applies.
     pub no_exemption: bool,
 }
 
 impl RequestPathReadings {
-    /// The second path that custom rules are evaluated on, if there is one: the unresolved path
-    /// of a non-proxy request or the script of a proxy request, which never come together.
+    /// The second path that custom rules are evaluated on, if there is one: the script of a proxy
+    /// request, or the other way to read the path. No server that runs a script by its file drops parameters.
     pub fn alternate(&self) -> Option<&[u8]> {
-        [&self.unresolved, &self.script]
+        [&self.script, &self.unresolved]
             .into_iter()
             .find(|p| !p.is_empty())
             .map(Vec::as_slice)
@@ -37,10 +42,14 @@ pub fn decode_forwarded_path(raw_uri: &[u8]) -> (Vec<u8>, bool) {
 }
 
 pub fn readings_for_proxy_request(forwarded: &[u8]) -> RequestPathReadings {
-    RequestPathReadings {
+    let mut rp = RequestPathReadings {
         forwarded: forwarded.to_vec(),
         ..Default::default()
+    };
+    if forwarded.contains(&b';') {
+        rp.unresolved = resolve_decoded(&strip_path_parameters(forwarded));
     }
+    rp
 }
 
 /// The readings of a raw request-target.
@@ -126,20 +135,16 @@ fn original_path_after_uri_parse(host: &[u8], uri: &[u8]) -> Option<Vec<u8>> {
     }
     let mut host = host.to_vec();
     let mut uri = uri.to_vec();
-    if host.is_empty() || contains(&uri, b"://") {
+    // A target that starts with `/` is a path, whatever follows.
+    if !uri.starts_with(b"/") && (host.is_empty() || contains(&uri, b"://")) {
         let (scheme, new_host, new_uri) = split_host_and_uri(&host, &uri);
-        if !scheme.is_empty() && !is_valid_scheme(&scheme) {
+        if !is_valid_scheme(&scheme) {
             return None;
         }
         host = new_host;
         uri = new_uri;
     }
-    if let Some(n) = host.iter().rposition(|&c| c == b'@') {
-        if !is_valid_userinfo(&host[..n]) {
-            return None;
-        }
-        host = host[n + 1..].to_vec();
-    }
+    // Userinfo fails here: `@` is not a byte of a host.
     check_host_syntax(&host)?;
     let q = uri.iter().position(|&c| c == b'?');
     let f = uri.iter().position(|&c| c == b'#');
@@ -198,32 +203,6 @@ fn is_valid_scheme(s: &[u8]) -> bool {
     s[1..]
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-}
-
-fn is_valid_userinfo(u: &[u8]) -> bool {
-    u.iter().all(|&c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-                    | b'@'
-            )
-    })
 }
 
 fn is_valid_port_suffix(p: &[u8]) -> bool {
@@ -468,9 +447,14 @@ pub fn resolve_dot_segments(src: &[u8]) -> Vec<u8> {
         dst.push(b'/');
     }
     decode_query_arg_keep_plus(&mut dst, src);
+    resolve_decoded(&dst)
+}
+
+/// [`resolve_dot_segments`] for a path that is decoded and starts with `/`.
+fn resolve_decoded(path: &[u8]) -> Vec<u8> {
     // remove duplicate slashes
-    let mut b = Vec::with_capacity(dst.len());
-    for &c in &dst {
+    let mut b = Vec::with_capacity(path.len());
+    for &c in path {
         if c == b'/' && b.last() == Some(&b'/') {
             continue;
         }

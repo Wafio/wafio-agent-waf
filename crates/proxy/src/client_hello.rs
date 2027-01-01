@@ -280,22 +280,23 @@ fn feed(hash: &mut Sha256, values: impl Iterator<Item = u16>) {
     }
 }
 
-/// The first 12 hex digits of the SHA-256 of `values` (comma separated hex), followed when `tail`
-/// is not empty by `_` and its big-endian pairs the same way. All zeros for no values, so an empty
-/// list reads as empty and not as the hash of nothing.
+/// The first 12 hex digits of the SHA-256 of `values` (comma separated hex), followed by `_` and the
+/// big-endian pairs of `tail` the same way, GREASE left out, when any are left. All zeros for no
+/// values, so an empty list reads as empty and not as the hash of nothing.
 fn hash12(values: &[u16], tail: &[u8]) -> [u8; 12] {
     if values.is_empty() {
         return [b'0'; 12];
     }
     let mut hash = Sha256::new();
     feed(&mut hash, values.iter().copied());
-    if !tail.is_empty() {
+    let mut tail = tail
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .filter(|v| !is_grease(*v))
+        .peekable();
+    if tail.peek().is_some() {
         hash.update(b"_");
-        feed(
-            &mut hash,
-            tail.chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]])),
-        );
+        feed(&mut hash, tail);
     }
     let digest = hash.finalize();
     let mut out = [0u8; 12];
@@ -459,7 +460,10 @@ mod tests {
         let mut ciphers = vec![0x0a0a];
         ciphers.extend(SPEC_CIPHERS);
         ciphers.push(0xfafa);
-        let mut extensions = spec_extensions(&[0x2a2a, 0x0304, 0x0303], &SPEC_SIGNATURE_ALGORITHMS);
+        let mut algorithms = vec![0x0a0a];
+        algorithms.extend(SPEC_SIGNATURE_ALGORITHMS);
+        algorithms.push(0xfafa);
+        let mut extensions = spec_extensions(&[0x2a2a, 0x0304, 0x0303], &algorithms);
         extensions.insert(0, ext(0x1a1a, b"\0"));
         extensions.push(ext(0xdada, b""));
         assert_eq!(
@@ -468,6 +472,43 @@ mod tests {
         );
         assert!(is_grease(0x0a0a) && is_grease(0xfafa) && is_grease(0x7a7a));
         assert!(!is_grease(0x0a1a) && !is_grease(0x1301) && !is_grease(0x0a0b));
+    }
+
+    #[test]
+    fn signature_algorithms_that_are_all_grease_count_as_none() {
+        let rec = record(
+            0x0303,
+            &SPEC_CIPHERS,
+            Some(&spec_extensions(&[0x0304, 0x0303], &[0x4a4a])),
+        );
+        assert_eq!(ja4_of(&rec), "t13d1516h2_8daaf6152771_6d807ffa2a79");
+    }
+
+    // Two hellos recorded from Chrome 159: a page request (h2) and a WebSocket (http/1.1). Chrome
+    // draws the reserved value among its signature algorithms anew for each connection.
+    #[test]
+    fn a_recorded_chrome_hello_has_one_value_per_protocol() {
+        let recorded = include_str!("../tests/data/chrome-159-hellos.hex");
+        let values = [
+            "t13d1517h2_8daaf6152771_cb7bf5808d99",
+            "t13d1517h1_8daaf6152771_c4a234726a38",
+        ];
+        assert_eq!(recorded.lines().count(), values.len());
+        for (line, expected) in recorded.lines().zip(values) {
+            let mut rec: Vec<u8> = (0..line.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+                .collect();
+            // The reserved value stands before 0x0904 in Chrome's list.
+            let at = rec
+                .windows(4)
+                .position(|w| is_grease(u16::from_be_bytes([w[0], w[1]])) && w[2..] == [0x09, 0x04])
+                .unwrap();
+            for drawn in (0x0au8..=0xfa).step_by(16) {
+                rec[at..at + 2].fill(drawn);
+                assert_eq!(ja4_of(&rec), expected, "{drawn:02x}{drawn:02x}");
+            }
+        }
     }
 
     #[test]

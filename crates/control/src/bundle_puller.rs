@@ -32,6 +32,12 @@ pub trait BundleSink: Send + Sync + 'static {
     /// here too.
     fn apply(&self, bundle_json: &[u8], generation: i64) -> Result<(), BundleError>;
 
+    /// What the cache keeps for the bundle `apply` has just taken, when that is not the bundle as
+    /// sent. Default: as sent.
+    fn to_keep(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Full decode check of a cached bundle before it counts as usable. Default: accept.
     fn check(&self, _bundle_json: &[u8]) -> Result<(), String> {
         Ok(())

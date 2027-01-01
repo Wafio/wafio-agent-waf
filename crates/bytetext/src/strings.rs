@@ -74,18 +74,16 @@ pub fn to_lowercase(s: &[u8]) -> Vec<u8> {
     map_ascii_fast(s, |c| c.to_ascii_lowercase(), unicode::to_lowercase)
 }
 
-/// Lower-cases `s` with a one-pass ASCII path, borrowing `s` when it has no upper-case letter.
+/// Lower-cases `s`, borrowing it when it is ASCII without an upper-case letter.
 pub fn to_lowercase_cow(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let mut upper = false;
-    for &c in s {
-        if c >= 0x80 {
-            return std::borrow::Cow::Owned(to_lowercase(s));
-        }
-        if c.is_ascii_uppercase() {
-            upper = true;
-        }
+    if !s.is_ascii() {
+        return std::borrow::Cow::Owned(to_lowercase(s));
     }
-    if !upper {
+    // A fold, unlike a loop that can leave early, is compiled to vector code.
+    if !s
+        .iter()
+        .fold(false, |upper, c| upper | c.is_ascii_uppercase())
+    {
         return std::borrow::Cow::Borrowed(s);
     }
     std::borrow::Cow::Owned(s.to_ascii_lowercase())
@@ -618,53 +616,6 @@ pub fn join<S: AsRef<[u8]>>(elems: &[S], sep: &[u8]) -> Vec<u8> {
     out
 }
 
-/// At each position the earliest (old, new) pair whose `old` matches wins; no match copies
-/// one byte. Empty `old` strings are not supported.
-#[derive(Clone, Debug)]
-pub struct MultiReplacer {
-    pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    first: [bool; 256],
-}
-
-impl MultiReplacer {
-    pub fn new(oldnew: &[&[u8]]) -> MultiReplacer {
-        assert!(
-            oldnew.len().is_multiple_of(2),
-            "strings.NewReplacer: odd argument count"
-        );
-        let mut first = [false; 256];
-        let mut pairs = Vec::new();
-        for p in oldnew.chunks(2) {
-            assert!(
-                !p[0].is_empty(),
-                "bytetext MultiReplacer: empty old string unsupported"
-            );
-            first[p[0][0] as usize] = true;
-            pairs.push((p[0].to_vec(), p[1].to_vec()));
-        }
-        MultiReplacer { pairs, first }
-    }
-
-    pub fn replace(&self, s: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(s.len());
-        let mut i = 0;
-        'outer: while i < s.len() {
-            if self.first[s[i] as usize] {
-                for (old, new) in &self.pairs {
-                    if s[i..].starts_with(old) {
-                        out.extend_from_slice(new);
-                        i += old.len();
-                        continue 'outer;
-                    }
-                }
-            }
-            out.push(s[i]);
-            i += 1;
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +629,23 @@ mod tests {
         assert_eq!(to_uppercase("ſ".as_bytes()), b"S");
         assert_eq!(to_lowercase(b"\xff"), "\u{FFFD}".as_bytes()); // non-ASCII path
         assert_eq!(to_lowercase("\u{FFFD}".as_bytes()), "\u{FFFD}".as_bytes());
+    }
+
+    #[test]
+    fn lower_case_borrows_a_text_that_has_it() {
+        use std::borrow::Cow;
+        for s in ["", "a1 &;{", "the quick brown fox"] {
+            assert!(matches!(to_lowercase_cow(s.as_bytes()), Cow::Borrowed(_)));
+        }
+        let long = [b'a'; 100];
+        for at in 0..long.len() {
+            let mut s = long;
+            s[at] = b'Z';
+            assert_eq!(*to_lowercase_cow(&s), *to_lowercase(&s), "{at}");
+            assert!(matches!(to_lowercase_cow(&s), Cow::Owned(_)), "{at}");
+            s[at] = 0xC3;
+            assert_eq!(*to_lowercase_cow(&s), *to_lowercase(&s), "{at}");
+        }
     }
 
     #[test]
@@ -746,13 +714,5 @@ mod tests {
         assert_eq!(split("a€".as_bytes(), b""), vec![&b"a"[..], "€".as_bytes()]);
         assert_eq!(splitn(b"a,b,c", b",", 2), vec![&b"a"[..], b"b,c"]);
         assert_eq!(replace_invalid_utf8(b"a\xff\xfeb\xff", b"?"), b"a?b?");
-    }
-
-    #[test]
-    fn replacer_priority() {
-        let r = MultiReplacer::new(&[b"/*", b"", b"*/", b"", b"--", b"", b"#", b""]);
-        assert_eq!(r.replace(b"a/*b*/c--d#e/*/"), b"abcde/");
-        let r = MultiReplacer::new(&[b"a", b"1", b"ab", b"2"]);
-        assert_eq!(r.replace(b"ab"), b"1b");
     }
 }

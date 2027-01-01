@@ -8,6 +8,9 @@ use std::time::{Duration, SystemTime};
 use wafio_bytetext::strings;
 use wafio_domain::Headers;
 
+use crate::config::Route;
+use crate::request::InboundRequest;
+
 /// One WAF decision. Field names and types follow `wafio_control::DecisionEvent` so the
 /// binary moves them over one to one; `mode` is a JSON-only field (never on the wire).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,6 +47,19 @@ pub struct DecisionEvent {
     /// The HTTP status the client received (0 = not recorded: a WebSocket handshake event emitted
     /// before the upstream is dialled).
     pub status: i64,
+    /// The points of the bot score; 0 without one.
+    pub bot_score: i64,
+    /// The signs of the bot score and of the browser check, separated by commas.
+    pub bot_signs: Vec<u8>,
+    /// The name of the good bot entry that matched; empty = none.
+    pub good_bot: Vec<u8>,
+    /// The ID on the block or check page that answered; empty = none.
+    pub request_id: Vec<u8>,
+    /// A cookie of the request has the name of a session cookie.
+    pub signed_in: bool,
+    /// The refused fields of the body, and the engines that refuse them; empty when that is not known.
+    pub tuning_components: Vec<String>,
+    pub tuning_engines: Vec<String>,
 }
 
 /// The coverage string of a decision event: the verdict's gap flags, then `engine_disabled:<key>` for every detector the
@@ -115,6 +131,9 @@ pub struct Verdict {
     pub match_source: Vec<u8>,
     pub match_exact: bool,
     pub match_value: Option<Vec<u8>>,
+    /// The refused fields of the body, and the engines that refuse them; empty when that is not known.
+    pub tuning_components: Vec<String>,
+    pub tuning_engines: Vec<String>,
 }
 
 pub(crate) fn emit_decision_event(
@@ -126,9 +145,20 @@ pub(crate) fn emit_decision_event(
     latency: Duration,
     status: u16,
 ) {
+    sink(decision_event(app_id, mode, req, v, latency, status));
+}
+
+pub(crate) fn decision_event(
+    app_id: &str,
+    mode: &str,
+    req: &AnalysisRequest,
+    v: &Verdict,
+    latency: Duration,
+    status: u16,
+) -> DecisionEvent {
     let ct = first_header_value(&req.headers, b"Content-Type");
     let request_body = capture_request_body(req);
-    sink(DecisionEvent {
+    DecisionEvent {
         app_id: app_id.as_bytes().to_vec(),
         host: req.host.clone(),
         method: req.method.clone(),
@@ -156,17 +186,34 @@ pub(crate) fn emit_decision_event(
         query_params: capture_query_string(&req.uri),
         coverage: req.coverage.as_bytes().to_vec(),
         status: i64::from(status),
-    });
+        tuning_components: v.tuning_components.clone(),
+        tuning_engines: v.tuning_engines.clone(),
+        ..Default::default()
+    }
 }
 
-pub(crate) fn emit_upstream_error_event(
-    sink: &DecisionSink,
+/// The headers of a request as events record them: without those that carry a secret of the
+/// app's good bot entries, trailer lines included.
+pub(crate) fn recorded_headers(route: &Route, req: &InboundRequest) -> Headers {
+    let mut headers = req.inspected_headers();
+    let secrets = route.analysis.good_bots.secret_headers();
+    if !secrets.is_empty() {
+        headers.retain(|name, _| {
+            !secrets
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s.as_bytes()))
+        });
+    }
+    headers
+}
+
+pub(crate) fn upstream_error_event(
     app_id: &str,
     mode: &str,
     req: &AnalysisRequest,
     latency: Duration,
-) {
-    sink(DecisionEvent {
+) -> DecisionEvent {
+    DecisionEvent {
         app_id: app_id.as_bytes().to_vec(),
         host: req.host.clone(),
         method: req.method.clone(),
@@ -178,7 +225,7 @@ pub(crate) fn emit_upstream_error_event(
         event_time_unix: now_unix(),
         status: 502,
         ..Default::default()
-    });
+    }
 }
 
 /// The first value of the first key equal to `name` ignoring case (Unicode lowercasing; header

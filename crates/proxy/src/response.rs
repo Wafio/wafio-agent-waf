@@ -6,6 +6,7 @@ use pingora::http::ResponseHeader;
 use pingora::protocols::http::ServerSession;
 use wafio_agent_pages::challenge_handler::PageResponse;
 
+use crate::answer_room::Room;
 use crate::request::title_case_header_key;
 
 /// The `Server` header value when the response has none.
@@ -33,12 +34,14 @@ pub struct OutboundResponse {
     declared_length: Option<(i64, Box<[u8]>)>,
     /// The status message of an upstream answer: written back as the upstream said it, the
     /// standard text only when it said none.
-    reason: Option<Vec<u8>>,
+    reason: Option<Box<[u8]>>,
     /// The body follows as chunks (a streamed answer to an HTTP/1.1 client), so `wire` writes
     /// `Transfer-Encoding: chunked`.
     pub chunked: bool,
     /// Shared, so the response cache keeps a copy while the answer goes out without copying it.
     pub body: Bytes,
+    /// What the body has of the shared room for answers.
+    pub room: Room,
 }
 
 /// 1xx, 204 and 304 carry no body: their `Content-Length` is never set from the body.
@@ -73,7 +76,7 @@ impl OutboundResponse {
     pub fn with_reason<R: AsRef<[u8]>>(mut self, reason: Option<R>) -> OutboundResponse {
         self.reason = reason
             .filter(|r| !r.as_ref().is_empty())
-            .map(|r| r.as_ref().to_vec());
+            .map(|r| r.as_ref().into());
         self
     }
 
@@ -142,6 +145,11 @@ impl OutboundResponse {
         ));
     }
 
+    /// The body follows with no length up front, as a chunked upstream answer's does.
+    pub(crate) fn declare_unframed(&mut self) {
+        self.declared_length = Some((-1, Box::default()));
+    }
+
     /// Whether the body has no length up front (chunked, or ended by the upstream closing), which
     /// is the only kind that may never end.
     pub fn body_unframed(&self) -> bool {
@@ -152,6 +160,14 @@ impl OutboundResponse {
     pub fn body_longer_than(&self, limit: usize) -> bool {
         !skips_content_length(self.status)
             && matches!(self.declared_length, Some((n, _)) if usize::try_from(n).is_ok_and(|n| n > limit))
+    }
+
+    /// The length a body that follows has, by its head; 0 for none.
+    pub fn declared_body(&self) -> usize {
+        match self.declared_length {
+            Some((n, _)) if !skips_content_length(self.status) => usize::try_from(n).unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// Whether the upstream sent the body chunked.
@@ -379,7 +395,22 @@ impl OutboundResponse {
     /// `Connection` to every response (`prepare_response_header`) and puts `Date` after the other
     /// lines.
     pub fn wire(&self, req_http10: bool, no_body: bool, close: bool, now_unix: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256 + self.body.len());
+        let body = if no_body { &[][..] } else { &self.body };
+        let mut out = Vec::with_capacity(512 + body.len());
+        self.head_wire(&mut out, req_http10, no_body, close, now_unix);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// [`OutboundResponse::wire`] without the body.
+    pub fn head_wire(
+        &self,
+        out: &mut Vec<u8>,
+        req_http10: bool,
+        no_body: bool,
+        close: bool,
+        now_unix: u64,
+    ) {
         let proto = if self.http10 { "HTTP/1.0" } else { "HTTP/1.1" };
         out.extend_from_slice(format!("{proto} {} ", self.status).as_bytes());
         out.extend_from_slice(
@@ -452,10 +483,6 @@ impl OutboundResponse {
             line(b"Connection", b"close");
         }
         out.extend_from_slice(b"\r\n");
-        if !no_body {
-            out.extend_from_slice(&self.body);
-        }
-        out
     }
 }
 

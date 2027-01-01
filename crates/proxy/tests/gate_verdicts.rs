@@ -214,3 +214,97 @@ closed path, block mode: status=403 mitigated=None action=block method=custom_ru
 closed path, monitor mode: status=200 mitigated=None action=monitor method=custom_rule mode=monitor cats=["CustomRule"] detail="custom_gui_rule:closed /closed" source="" event_status=200
 closed path, other path: status=200 mitigated=None action=allow method=semantic mode=block cats=[] detail="" source="" event_status=200
 "####;
+
+#[tokio::test]
+async fn an_app_can_keep_detection_details_off_its_block_page() {
+    wafio_engine_fake::install();
+    let up = http_upstream().await;
+    let proxy = Proxy::new(ProxyOptions::new(Arc::new(|_| {})));
+    let u = format!("http://{}", up.addr);
+    let ports = [free_port(), free_port()];
+    let mut off = app("off", ports[1], &u);
+    off.proxy_config = br#"{"block_details":false}"#.to_vec();
+    proxy.apply(vec![app("on", ports[0], &u), off]).unwrap();
+    let mut pages = Vec::new();
+    for port in ports {
+        let reply = one(format!("127.0.0.1:{port}").parse().unwrap(), &get(SQLI)).await;
+        assert_eq!(reply.status, 403);
+        pages.push(reply.text());
+    }
+    assert!(pages[0].contains("class=\"detail\""), "{}", pages[0]);
+    assert!(!pages[1].contains("class=\"detail\""), "{}", pages[1]);
+    // The page of a path with a broken escape names no category, with the setting on or off.
+    for port in ports {
+        let reply = one(format!("127.0.0.1:{port}").parse().unwrap(), &get("/a%zzb")).await;
+        assert_eq!(reply.status, 400);
+        let page = reply.text();
+        assert!(!page.contains("ProtocolAttack"), "{page}");
+        assert!(!page.contains("invalid_path_encoding"), "{page}");
+        assert!(page.contains("Request Blocked"), "{page}");
+        assert!(!page.contains("Suspended"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn a_monitoring_app_can_have_the_browser_check_only_record() {
+    let up = http_upstream().await;
+    let u = format!("http://{}", up.addr);
+    let challenged = |id: &str, port: u16, mode: &str, keys: &str| {
+        let mut a = app(id, port, &u);
+        a.mode = mode.into();
+        a.analysis = analysis_setup(&format!(
+            r#"{{"challenge":{{"enabled":true,"allow_local_ips":false,"secret_key":"{SECRET_KEY}"{keys}}}}}"#
+        ));
+        a
+    };
+    let ports = [free_port(), free_port(), free_port()];
+    wafio_engine_fake::install();
+    let (h, _) = Harness::serve(vec![
+        challenged("follows", ports[0], "monitor", r#","follow_mode":true"#),
+        challenged("unsaid", ports[1], "monitor", ""),
+        challenged("blocks", ports[2], "block", r#","follow_mode":true"#),
+    ]);
+    let request =
+        b"GET / HTTP/1.1\r\nHost: app.test\r\nAccept: text/html\r\nUser-Agent: Mozilla/5.0\r\n\r\n";
+    let mut got = Vec::new();
+    for port in ports {
+        let reply = one(format!("127.0.0.1:{port}").parse().unwrap(), request).await;
+        got.push(reply.header("x-wafio-mitigated") == Some("challenge"));
+    }
+    assert_eq!(got, [false, true, true]);
+    assert_eq!(up.accepts(), 1);
+    let events = h.events();
+    let followed = events.iter().find(|e| s(&e.app_id) == "follows").unwrap();
+    assert_eq!(
+        (s(&followed.action), s(&followed.analyze_method)),
+        ("log", "challenge_gate")
+    );
+    assert_eq!(followed.categories, vec![b"BotChallenge".to_vec()]);
+    assert!(s(&followed.match_detail).contains("monitor_mode"));
+
+    // The check's own endpoint answers in both modes.
+    let post =
+        b"POST /_wafio/challenge/verify HTTP/1.1\r\nHost: app.test\r\nContent-Length: 0\r\n\r\n";
+    let reply = one(format!("127.0.0.1:{}", ports[0]).parse().unwrap(), post).await;
+    assert_eq!(up.accepts(), 1, "{}", reply.status);
+}
+
+#[tokio::test]
+async fn the_reason_of_a_blocked_path_is_in_the_decision_record() {
+    wafio_engine_fake::install();
+    let up = http_upstream().await;
+    let port = free_port();
+    let mut a = app("closed", port, &format!("http://{}", up.addr));
+    a.analysis = analysis_setup(
+        r#"{"path_exceptions":[{"path":"/admin","match":"prefix","block":{"message":"closed for the audit"}}]}"#,
+    );
+    let (h, addr) = Harness::serve(vec![a]);
+    let reply = one(addr, &get("/admin")).await;
+    assert_eq!(reply.status, 403);
+    assert!(reply.text().contains("closed for the audit"));
+    let e = h.last_event();
+    assert_eq!(
+        (s(&e.action), s(&e.match_detail)),
+        ("block", "closed for the audit")
+    );
+}

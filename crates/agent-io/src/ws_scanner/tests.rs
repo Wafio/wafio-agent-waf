@@ -176,13 +176,13 @@ fn scan_runs_one_run_at_a_time() {
     let f = Fake::new(Vec::new(), WsFieldCoverage::default());
     let r = scan_printable_runs(
         &f,
-        b"short ATTACK\nthis run has ATTACK in it\nclean run here ok",
+        b"short ATTACK\0this run has ATTACK in it\0clean run here ok",
     );
     assert_eq!(r.tier, Tier::Strong);
     // "short ATTACK" is exactly 12 bytes: kept; shorter runs are skipped
     assert_eq!(f.scanned.borrow().len(), 3);
     let f = Fake::new(Vec::new(), WsFieldCoverage::default());
-    scan_printable_runs(&f, b"ATTACK 1\n");
+    scan_printable_runs(&f, b"ATTACK 1\0");
     assert!(f.scanned.borrow().is_empty());
 }
 
@@ -290,7 +290,7 @@ fn random_binary_is_never_a_text_document() {
         if let Some(t) = &v.text {
             assert!(t.len() <= MAX_TEXT);
             assert!(
-                t.split(|&c| c == b'\n')
+                t.split(|&c| c == 0)
                     .all(|r| r.len() >= PRINTABLE_RUN_MIN_LENGTH)
             );
         }
@@ -314,16 +314,67 @@ fn text_doc_view_caps_raw_and_decoded() {
 
 #[test]
 fn printable_runs_limit_and_min_run() {
-    let b = b"\x00abcdefghijkl\x00short\x00ABCDEFGHIJKLMNOP\x01";
+    let two: &[u8] = b"\x00abcdefghijkl\x00short\x00ABCDEFGHIJKLMNOP\x01";
+    let joined: &[u8] = b"abcdefghijkl\0ABCDEFGHIJKLMNOP";
+    let short_after: &[u8] = b"abcdefghijkl\x00short";
+    for (b, limit, want, cut) in [
+        (two, 1000, joined, false),
+        (two, joined.len(), joined, false),
+        (two, joined.len() - 1, &joined[..joined.len() - 1], true),
+        (two, 5, &b"abcde"[..], true),
+        (two, 12, &b"abcdefghijkl"[..], true),
+        (short_after, 12, &b"abcdefghijkl"[..], false),
+        (b"tail run of text", 100, &b"tail run of text"[..], false),
+    ] {
+        assert_eq!(
+            collect_printable_runs(b, limit),
+            (want.to_vec(), cut),
+            "{b:?} {limit}"
+        );
+    }
+}
+
+/// A binary frame whose text runs are the scan input: `text` between bytes that are not text.
+fn run_frame(text: &[u8]) -> Vec<u8> {
+    let mut b = [0x01u8, 0xff].repeat(200);
+    b.extend_from_slice(text);
+    b.extend([0x00u8, 0xfe].repeat(200));
+    b
+}
+
+#[test]
+fn a_line_break_does_not_split_a_run() {
+    let words = ["1'", "UNION", "SELECT", "secret", "FROM", "users--"];
+    for brk in ["\n", "\r", "\r\n", "\x0b", "\x0c"] {
+        let text = words.join(brk);
+        let v = build_scan_input(MESSAGE_KIND_BINARY, &run_frame(text.as_bytes()), MAX_TEXT);
+        assert!(v.runs && !v.cut, "{brk:?}");
+        let f = Fake::new(Vec::new(), WsFieldCoverage::default());
+        scan_printable_runs(&f, v.text.as_deref().unwrap());
+        assert_eq!(*f.scanned.borrow(), vec![text.into_bytes()], "{brk:?}");
+    }
+    // A line that is long enough is still read on its own too.
+    let f = Fake::new(Vec::new(), WsFieldCoverage::default());
+    scan_printable_runs(&f, b"first line of text\r\nsecond line of text");
     assert_eq!(
-        collect_printable_runs(b, 1000),
-        b"abcdefghijkl\nABCDEFGHIJKLMNOP".to_vec()
+        *f.scanned.borrow(),
+        vec![
+            b"first line of text\r\nsecond line of text".to_vec(),
+            b"first line of text".to_vec(),
+            b"second line of text".to_vec(),
+        ]
     );
-    assert_eq!(collect_printable_runs(b, 5), b"abcde".to_vec());
-    assert_eq!(
-        collect_printable_runs(b"tail run of text", 100),
-        b"tail run of text".to_vec()
-    );
+}
+
+#[test]
+fn runs_past_the_size_cap_are_marked_cut() {
+    let mut text = vec![b'a'; 500];
+    text.extend_from_slice(b"\x00the rest of the text");
+    let v = build_scan_input(MESSAGE_KIND_BINARY, &run_frame(&text), 400);
+    assert!(v.runs && v.cut && !v.oversize, "{v:?}");
+    let f = Fake::new(Vec::new(), WsFieldCoverage::default());
+    let r = scan_printable_runs(&f, b"a LONG run of text");
+    assert_eq!(r.incomplete, "value_truncated");
 }
 
 #[test]
@@ -357,7 +408,7 @@ fn a_held_detection_is_reported_beside_the_best_and_never_in_it() {
     assert_eq!(r.tier, Tier::Clean);
     assert_eq!(r.held_reason, "SEMANTIC_SQL");
 
-    let r = scan_printable_runs(&only, b"printable HELD run\nx");
+    let r = scan_printable_runs(&only, b"printable HELD run\0x");
     assert_eq!(
         (r.tier, r.held_reason.as_str()),
         (Tier::Clean, "SEMANTIC_SQL")

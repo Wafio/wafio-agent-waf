@@ -1,8 +1,8 @@
-//! Temporary files for request bodies too long to keep in memory while they arrive. A file has no
-//! name, so nothing is left when the agent stops, and its bytes count against a limit that all
-//! bodies share. For inspection a body is read back into memory, under a second limit. All file
-//! work runs on blocking threads. Files only save memory: where one cannot be written, the body
-//! stays in memory.
+//! Temporary files for bytes too many to keep in memory: request bodies while they arrive, and
+//! long FastCGI replies that wait for their client. A file has no name, so nothing is left when the
+//! agent stops, and its bytes count against a limit that all of them share. For inspection a body is read back into memory, under a second limit. All file
+//! work runs on blocking threads. Where a file cannot be written, the body stays in memory if the
+//! room that all bodies share has space for it.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use nix::libc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wafio_agent_io::fastcgi_client::BodyPieces;
+use wafio_agent_io::shared_room::{Lease, PACE_TIME, SharedRoom};
 
 use crate::static_files::DiskGate;
 
@@ -31,7 +32,10 @@ const SPOOL_DEADLINE: Duration = Duration::from_secs(60);
 /// The bytes of one read back for inspection.
 const LOAD_PIECE: usize = 4 << 20;
 
-/// Where the request bodies go that are too long for memory, and the limits of that.
+/// The replies that hold their full share of memory at once, see [`Spool::reply_room`].
+const REPLIES_IN_MEMORY: usize = 8;
+
+/// Where the request bodies and FastCGI replies go that are too long for memory, and the limits.
 #[derive(Clone, Debug)]
 pub struct BodySpool {
     /// A directory only the agent can read.
@@ -42,8 +46,10 @@ pub struct BodySpool {
     /// The bytes of longer bodies with a declared length that stay in memory all the same, all
     /// together. One alone, up to this size, never touches the disk; many at once mostly do.
     pub resident_bytes: usize,
-    /// The bytes all the files together may take.
+    /// The bytes all the files together may take. Those of replies take at most half.
     pub disk_bytes: u64,
+    /// The most one reply takes in its file.
+    pub reply_bytes: u64,
     /// The bytes the file system keeps free, or 5 % of it where that is less.
     pub disk_margin: u64,
     /// The bytes of bodies in files that are in memory for inspection at once. A longer body is
@@ -60,6 +66,7 @@ impl BodySpool {
             memory_per_body: 64 << 10,
             resident_bytes: 80 << 20,
             disk_bytes: 4 << 30,
+            reply_bytes: 1 << 30,
             disk_margin: 1 << 30,
             inspect_bytes: 128 << 20,
             free_space,
@@ -88,6 +95,13 @@ pub(crate) struct Spool {
     settings: BodySpool,
     /// The bytes of the files that are open.
     used: AtomicU64,
+    /// Those of them that hold replies.
+    replies: AtomicU64,
+    /// Those of them that hold request bodies, by client.
+    bodies: Arc<SharedRoom>,
+    /// When a piece last found no room on the disk, whoever sent it.
+    refused: Mutex<Option<Instant>>,
+    reply_room: Arc<Semaphore>,
     /// One permit for each KiB of `resident_bytes`.
     resident: Arc<Semaphore>,
     /// One permit for each KiB of `inspect_bytes`.
@@ -114,7 +128,7 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refused::Full => f.write_str("no room left for request body files"),
+            Refused::Full => f.write_str("no room left for body files"),
             Refused::NoMemory => f.write_str("no memory"),
             Refused::Failed(e) => write!(f, "{e}"),
         }
@@ -140,11 +154,11 @@ pub(crate) fn once_a_minute(last: &Mutex<Option<Instant>>) -> bool {
     due
 }
 
-/// The log line of a body that stays in memory for a [`Refused`].
+/// The log line of a body that no file takes for a [`Refused`].
 pub(crate) fn warn_kept(why: &Refused) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if once_a_minute(&LAST) {
-        tracing::warn!("[inline-proxy] request body kept in memory: {why}");
+        tracing::warn!("[inline-proxy] request body not in a file: {why}");
     }
 }
 
@@ -163,25 +177,23 @@ impl Spool {
             .clamp(1, u32::MAX >> 4);
         let resident_kib = (settings.resident_bytes >> 10).min(Semaphore::MAX_PERMITS);
         Arc::new(Spool {
-            settings,
             used: AtomicU64::new(0),
+            replies: AtomicU64::new(0),
+            bodies: SharedRoom::new(settings.disk_bytes as usize),
+            refused: Mutex::default(),
+            reply_room: Arc::new(Semaphore::new(REPLIES_IN_MEMORY)),
             resident: Arc::new(Semaphore::new(resident_kib)),
             inspect: Arc::new(Semaphore::new(inspect_kib as usize)),
             inspect_kib,
             buffers: Mutex::default(),
             gate: DiskGate::new(DiskGate::default_slots(), SPOOL_DEADLINE),
             closes: Arc::new(Semaphore::new(DiskGate::default_slots())),
+            settings,
         })
     }
 
     pub fn memory_per_body(&self) -> usize {
         self.settings.memory_per_body
-    }
-
-    /// Whether a body of `len` bytes is one that the shared room could keep in memory now.
-    pub fn may_keep(&self, len: usize) -> bool {
-        len > self.settings.memory_per_body
-            && len.div_ceil(1024) <= self.resident.available_permits()
     }
 
     /// Room to keep a body of `len` bytes in memory, when the shared room still has it. Nothing
@@ -219,14 +231,45 @@ impl Spool {
         Ok(data)
     }
 
-    /// An empty body file; nothing is made on disk until the first [`SpoolFile::append`].
-    pub fn file(self: &Arc<Self>) -> SpoolFile {
+    /// An empty file for a body of `client`; nothing is made on disk until the first
+    /// [`SpoolFile::append`].
+    pub fn body_file(self: &Arc<Self>, client: Arc<[u8]>) -> SpoolFile {
+        let mut file = self.file();
+        file.share = Some(Lease::new(self.bodies.clone(), client));
+        file
+    }
+
+    /// Whether the bodies of `client` soon get no more room in files.
+    pub fn is_scarce(&self, client: &[u8]) -> bool {
+        let refused = *self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.is_some_and(|at| at.elapsed() < 2 * PACE_TIME) || self.bodies.is_scarce(client)
+    }
+
+    fn note_refused(&self) {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn file(self: &Arc<Self>) -> SpoolFile {
         SpoolFile {
             spool: self.clone(),
             file: None,
             len: 0,
             taken: 0,
+            share: None,
+            reply: false,
         }
+    }
+
+    /// [`Spool::file`] for a reply, which has the limits of replies too.
+    pub fn reply_file(self: &Arc<Self>) -> SpoolFile {
+        let mut file = self.file();
+        file.reply = true;
+        file
+    }
+
+    /// Room for one more reply to hold its full share of memory.
+    pub fn reply_room(&self) -> Option<OwnedSemaphorePermit> {
+        self.reply_room.clone().try_acquire_owned().ok()
     }
 
     async fn run<T: Send + 'static>(
@@ -247,6 +290,9 @@ pub(crate) struct SpoolFile {
     len: usize,
     /// What this file has counted against the limit.
     taken: u64,
+    /// The same for a request body, as the share of its client.
+    share: Option<Lease>,
+    reply: bool,
 }
 
 impl SpoolFile {
@@ -258,7 +304,21 @@ impl SpoolFile {
     pub async fn append(&mut self, buf: &mut Vec<u8>) -> Result<(), Refused> {
         let n = buf.len() as u64;
         self.taken += n;
-        if self.spool.used.fetch_add(n, Ordering::Relaxed) + n > self.spool.settings.disk_bytes {
+        let used = self.spool.used.fetch_add(n, Ordering::Relaxed) + n;
+        let limits = &self.spool.settings;
+        if self.reply {
+            let replies = self.spool.replies.fetch_add(n, Ordering::Relaxed) + n;
+            if self.len as u64 + n > limits.reply_bytes || replies > limits.disk_bytes / 2 {
+                return Err(Refused::Full);
+            }
+        }
+        let taken = self.taken as usize;
+        let within_share = self.share.as_mut().is_none_or(|share| share.take(taken));
+        if !within_share {
+            return Err(Refused::Full);
+        }
+        if used > limits.disk_bytes {
+            self.spool.note_refused();
             return Err(Refused::Full);
         }
         let (spool, file, at) = (self.spool.clone(), self.file.clone(), self.len as u64);
@@ -269,6 +329,9 @@ impl SpoolFile {
             .spool
             .run(move || write_at(&spool.settings, file, at, &theirs))
             .await;
+        if !matches!(written, Ok(Ok(_))) {
+            self.spool.note_refused();
+        }
         *buf = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
         self.file = Some(written??);
         self.len += buf.len();
@@ -283,27 +346,37 @@ impl SpoolFile {
     }
 
     /// The bytes from `at` on, one [`PIECE`] at the most.
-    async fn read(&self, at: usize) -> Result<Vec<u8>, Refused> {
+    pub async fn read(&self, at: usize) -> Result<Vec<u8>, Refused> {
         let (file, n) = (self.file()?, PIECE.min(self.len.saturating_sub(at)));
-        let read = move || {
-            let mut piece = vec![0; n];
-            file.read_exact_at(&mut piece, at as u64).map(|()| piece)
-        };
+        // Made here: the threads that read files are many and mostly idle, and the allocator holds
+        // what one of them made, and another freed, until that one allocates again.
+        let mut piece = vec![0; n];
+        let read = move || file.read_exact_at(&mut piece, at as u64).map(|()| piece);
         Ok(self.spool.run(read).await??)
     }
 
     /// The whole body in memory, once the budget for inspection has room for it. The room is
     /// taken for as long as the returned permit lives.
     async fn load(&self) -> Result<(Vec<u8>, OwnedSemaphorePermit), Refused> {
-        let mut permit = self
-            .spool
+        self.load_in(self.inspect_room().await).await
+    }
+
+    /// The room that [`SpoolFile::load`] waits for.
+    async fn inspect_room(&self) -> OwnedSemaphorePermit {
+        self.spool
             .inspect
             .clone()
             .acquire_many_owned(self.spool.inspect_kib_of(self.len))
             .await
-            .expect("never closed");
-        let data = self.spool.buffer(self.len, &mut permit)?;
-        Ok((self.read_into(data).await?, permit))
+            .expect("never closed")
+    }
+
+    async fn load_in(
+        &self,
+        mut room: OwnedSemaphorePermit,
+    ) -> Result<(Vec<u8>, OwnedSemaphorePermit), Refused> {
+        let data = self.spool.buffer(self.len, &mut room)?;
+        Ok((self.read_into(data).await?, room))
     }
 
     /// What was written, back in memory, in a vector with room for `more` bytes after it.
@@ -350,6 +423,9 @@ impl SpoolFile {
 
 impl Drop for SpoolFile {
     fn drop(&mut self) {
+        if self.reply {
+            self.spool.replies.fetch_sub(self.taken, Ordering::Relaxed);
+        }
         if self.spool.used.fetch_sub(self.taken, Ordering::Relaxed) == self.taken {
             // A body that did not give its buffer back may have left another one here.
             self.spool
@@ -447,11 +523,23 @@ impl Payload {
         self.len() == 0
     }
 
-    pub async fn into_memory(self) -> Result<Loaded, Refused> {
+    /// Waits for the room that a body in a file takes in memory.
+    pub async fn inspect_room(&self) -> Option<OwnedSemaphorePermit> {
+        match self {
+            Payload::Memory(_) => None,
+            Payload::File(file) => Some(file.inspect_room().await),
+        }
+    }
+
+    /// The body in memory, in the `room` that [`Payload::inspect_room`] gave.
+    pub async fn into_memory(self, room: Option<OwnedSemaphorePermit>) -> Result<Loaded, Refused> {
         match self {
             Payload::Memory(data) => Ok((data, None, None)),
             Payload::File(file) => {
-                let (data, permit) = file.load().await?;
+                let (data, permit) = match room {
+                    Some(room) => file.load_in(room).await?,
+                    None => file.load().await?,
+                };
                 Ok((data, Some(file), Some(permit)))
             }
         }
@@ -554,6 +642,20 @@ mod tests {
         assert!(matches!(refused, Err(Refused::Full)), "{refused:?}");
         drop((first, second));
         written(&spool, &pattern(250_000)).await;
+    }
+
+    #[tokio::test]
+    async fn replies_take_at_most_half_of_the_limit_between_them() {
+        let dir = Dir::new("replies");
+        let spool = dir.spool(|s| s.disk_bytes = 500_000);
+        let mut first = spool.reply_file();
+        first.append(&mut pattern(150_000)).await.unwrap();
+        let mut second = spool.reply_file();
+        let refused = second.append(&mut pattern(100_001)).await;
+        assert!(matches!(refused, Err(Refused::Full)), "{refused:?}");
+        drop(second);
+        // The body of a request has the other half.
+        written(&spool, &pattern(350_000)).await;
     }
 
     #[tokio::test]
@@ -690,7 +792,9 @@ mod tests {
         let wait = Duration::from_millis(100);
         assert!(tokio::time::timeout(wait, b.load()).await.is_err());
         drop(held);
-        drop(tokio::time::timeout(wait, b.load()).await.unwrap().unwrap());
+        // It has its room at once; the disk may take its time.
+        let read = tokio::time::timeout(Duration::from_secs(10), b.load()).await;
+        drop(read.unwrap().unwrap());
         assert_eq!(big.load().await.unwrap().0.len(), 300 << 10);
     }
 

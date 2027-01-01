@@ -253,7 +253,7 @@ fn looked(lines: &[String]) -> Loaded {
                 .map(|l| (b"Cache-Control".to_vec(), l.as_bytes().to_vec()))
                 .collect(),
         },
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         size: 0,
     }
 }
@@ -403,7 +403,7 @@ fn a_file_that_is_damaged_in_any_way_is_never_read_as_an_answer() {
                 match format::read(&scratch, expect, &key, Vec::new()) {
                     Ok(read) => {
                         assert_eq!(bytes, good, "a damaged file was taken for an answer");
-                        assert_eq!((read.body.as_slice(), read.times), (&body[..], TIMES));
+                        assert_eq!((&read.body[..], read.times), (&body[..], TIMES));
                         assert_eq!(read.head, head);
                     }
                     Err(_) => assert!(bytes != good || expect != size, "a good file was refused"),

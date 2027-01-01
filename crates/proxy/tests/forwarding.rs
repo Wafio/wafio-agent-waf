@@ -48,6 +48,92 @@ async fn forwards_the_request_and_the_answer() {
     );
 }
 
+/// The values of every line an application may read as `name`.
+fn spellings<'a>(seen: &'a Seen, name: &str) -> Vec<&'a str> {
+    seen.headers
+        .iter()
+        .filter(|(n, _)| n.to_ascii_lowercase().replace(['_', '.'], "-") == name)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// A header rule covers a name in every spelling an application folds into it.
+#[tokio::test]
+async fn a_header_rule_covers_every_line_and_spelling_of_its_name() {
+    let up = http_upstream().await;
+    let mut a = app("a1", free_port(), &format!("http://{}", up.addr));
+    a.proxy_config = br#"{"req_headers":{"add":{"X-Tenant":"agent","User-Agent":"op","Cookie":"s=op"},"remove":["X-Debug"]}}"#.to_vec();
+    let (_h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+    for (sent, name, want) in [
+        ("X-Tenant: e\r\n", "x-tenant", &["agent"][..]),
+        ("X-Tenant: e1\r\nX-Tenant: e2\r\n", "x-tenant", &["agent"]),
+        ("X_Tenant: e\r\n", "x-tenant", &["agent"]),
+        ("x-tenant: e1\r\nX_TENANT: e2\r\n", "x-tenant", &["agent"]),
+        ("X.Tenant: e\r\n", "x-tenant", &["agent"]),
+        ("X-Debug: 1\r\nX-Debug: 2\r\nX_Debug: 3\r\n", "x-debug", &[]),
+        ("User_Agent: e\r\n", "user-agent", &["op"]),
+        (
+            "Cookie: c=1\r\nCookie: d=2\r\n",
+            "cookie",
+            &["c=1; d=2; s=op"],
+        ),
+        ("", "cookie", &["s=op"]),
+        (
+            "X-Other_Name: kept\r\nX-Tenants: kept\r\n",
+            "x-other-name",
+            &["kept"],
+        ),
+    ] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: app.test\r\n{sent}\r\n");
+        assert_eq!(one(proxy, raw.as_bytes()).await.status, 200);
+        assert_eq!(spellings(&up.last(), name), want, "{sent:?}");
+    }
+}
+
+/// "remove Cookie" takes all of the visitor's cookies, also beside a `Cookie` that is set.
+#[tokio::test]
+async fn a_rule_that_removes_cookie_takes_every_cookie() {
+    for (rules, want) in [
+        (r#"{"remove":["cookie"]}"#, &[][..]),
+        (
+            r#"{"remove":["Cookie"],"add":{"Cookie":"s=op"}}"#,
+            &["s=op"],
+        ),
+    ] {
+        let up = http_upstream().await;
+        let mut a = app("a1", free_port(), &format!("http://{}", up.addr));
+        a.proxy_config = format!(r#"{{"req_headers":{rules}}}"#).into_bytes();
+        let (_h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+        let raw = b"GET / HTTP/1.1\r\nHost: app.test\r\nCookie: c=1\r\nCookie: d=2\r\n\r\n";
+        assert_eq!(one(proxy, raw).await.status, 200);
+        assert_eq!(spellings(&up.last(), "cookie"), want, "{rules}");
+    }
+}
+
+/// The forwarding headers the agent writes leave one line of their name.
+#[tokio::test]
+async fn the_agents_forwarding_headers_leave_one_line_in_any_spelling() {
+    let up = http_upstream().await;
+    let a = app("a1", free_port(), &format!("http://{}", up.addr));
+    let (_h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+    for (sent, name, want) in [
+        (
+            "X-Forwarded-Host: e1\r\nX-Forwarded-Host: e2\r\n",
+            "x-forwarded-host",
+            "app.test",
+        ),
+        ("X_Forwarded_Host: e\r\n", "x-forwarded-host", "app.test"),
+        ("X.Forwarded.Host: e\r\n", "x-forwarded-host", "app.test"),
+        ("X_Forwarded_Proto: e\r\n", "x-forwarded-proto", "http"),
+        ("X.Forwarded.For: e\r\n", "x-forwarded-for", "127.0.0.1"),
+        ("X.Real_IP: e\r\n", "x-real-ip", "127.0.0.1"),
+    ] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: app.test\r\n{sent}\r\n");
+        assert_eq!(one(proxy, raw.as_bytes()).await.status, 200);
+        assert_eq!(spellings(&up.last(), name), [want], "{sent:?}");
+    }
+}
+
 /// The underscore spellings of the client IP headers and `Proxy` (httpoxy) never reach an HTTP
 /// upstream, where a backend that treats `_` like `-` would read the client's own address. The
 /// operator's `request_headers` still apply after the agent's values.
@@ -552,78 +638,242 @@ async fn header_map_after_the_body_read() {
     assert_eq!(ev(&h, "Transfer-Encoding"), None);
 }
 
-/// `Trailer` is held apart from the header lines: names normalised and joined with `, `, the
-/// last line wins, an empty one clears it; the upstream request leaves out every line the names
-/// list and carries `Trailer` after the others; the header map has it as one header.
+/// `Trailer` removes no header line, whoever added it, and is not forwarded: the upstream gets the
+/// body with its length and no trailer section.
 #[tokio::test]
-async fn the_trailer_header_is_normalised_and_excludes_the_lines_it_names() {
+async fn a_trailer_header_removes_no_line_and_is_not_forwarded() {
     let up = http_upstream().await;
     let port = free_port();
-    let (h, proxy) =
-        Harness::serve_with_fake_engine(vec![app("a1", port, &format!("http://{}", up.addr))]);
-    let ev = |h: &Harness, k: &str| {
-        h.last_event()
-            .request_headers
-            .get(k.as_bytes())
-            .map(|v| String::from_utf8_lossy(v).into_owned())
-    };
+    let mut a = app("a1", port, &format!("http://{}", up.addr));
+    a.proxy_config = br#"{"req_headers":{"add":{"X-External":"1"}}}"#.to_vec();
+    let (h, proxy) = Harness::serve_with_fake_engine(vec![a]);
     let send = |tail: &str| {
         format!("POST /t HTTP/1.1\r\nHost: app.test\r\nContent-Length: 3\r\n{tail}\r\nabc")
             .into_bytes()
     };
-    let r = one(
-        proxy,
-        &send("Trailer: x-a, C, ontent-Length\r\nX-A: 1\r\nX-B: 2\r\nC: 3\r\n"),
-    )
-    .await;
+    let r = one(proxy, &send("Trailer: x-a, X-External\r\nX-A: 1\r\n")).await;
     assert_eq!(r.status, 200);
-    assert_eq!(ev(&h, "Trailer").as_deref(), Some("X-A, C, Ontent-Length"));
-    // The analysed headers still carry the named lines (only the upstream write leaves them out).
-    assert_eq!(ev(&h, "X-A").as_deref(), Some("1"));
     let seen = up.last();
-    assert_eq!(seen.header("trailer"), Some("X-A, C, Ontent-Length"));
-    assert_eq!(seen.header("x-a"), None);
-    assert_eq!(seen.header("c"), None);
-    assert_eq!(seen.header("x-b"), Some("2"));
-    // The last `Trailer` line wins; an empty one clears the list.
-    assert_eq!(
-        one(
-            proxy,
-            &send("Trailer: X-A\r\nTrailer: X-B\r\nX-A: 1\r\nX-B: 2\r\n")
+    assert_eq!(seen.header("x-external"), Some("1"));
+    assert_eq!(seen.header("x-a"), Some("1"));
+    assert_eq!(seen.header("trailer"), None);
+    // The analysed headers still carry `Trailer`.
+    let trailer = h.last_event().request_headers.get(&b"Trailer"[..]).cloned();
+    assert_eq!(trailer.as_deref(), Some(&b"X-A, X-External"[..]));
+    // A name the agent refuses is still a bad request.
+    assert_eq!(one(proxy, &send("Trailer: X-A,,X-B\r\n")).await.status, 400);
+}
+
+/// The trailer of a chunked body is inspected like a header and is not sent on as one.
+#[tokio::test]
+async fn a_body_trailer_is_inspected_and_not_forwarded() {
+    let up = http_upstream().await;
+    let (fcgi, fake) = fake_fcgi().await;
+    let (port, php) = (free_port(), free_port());
+    let (h, proxy) = Harness::serve_with_fake_engine(vec![
+        app("a1", port, &format!("http://{}", up.addr)),
+        fcgi_app(php, format!("fcgi://{fcgi}"), "", ""),
+    ]);
+    let send = |trailer: &str| {
+        format!(
+            "POST /t HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n{trailer}\r\n"
         )
-        .await
-        .status,
-        200
-    );
-    assert_eq!(ev(&h, "Trailer").as_deref(), Some("X-B"));
+        .into_bytes()
+    };
+    assert_eq!(one(proxy, &send("X-Other: t\r\n")).await.status, 200);
     let seen = up.last();
-    assert_eq!((seen.header("x-a"), seen.header("x-b")), (Some("1"), None));
     assert_eq!(
-        one(proxy, &send("Trailer: X-A\r\nTrailer:\r\nX-A: 1\r\n"))
+        (seen.header("x-other"), seen.body.as_slice()),
+        (None, &b"abc"[..])
+    );
+    let kept = h.last_event().request_headers.get(&b"X-Other"[..]).cloned();
+    assert_eq!(kept.as_deref(), Some(&b"t"[..]));
+    let php = format!("127.0.0.1:{php}").parse().unwrap();
+    assert_eq!(one(php, &send("X-Other: t\r\n")).await.status, 201);
+    assert!(!fake.params.lock().unwrap()[0].contains_key("HTTP_X_OTHER"));
+    // The engine reads it.
+    assert_eq!(
+        one(proxy, &send("X-Other: wafio-test-sql\r\n"))
             .await
             .status,
-        200
+        403
     );
-    assert_eq!(ev(&h, "Trailer"), None);
-    let seen = up.last();
+    assert_eq!(up.count(), 1);
+}
+
+/// The application gets no trailer line: a condition on what a request does not have reads the
+/// header lines alone, and so does whatever lets a request through. A condition that looks for
+/// something reads the trailer lines too.
+#[tokio::test]
+async fn a_trailer_line_is_no_header_the_application_has() {
+    use wafio_engine_rules::{CustomGuiRule, RuleCondition};
+    let rule =
+        |priority, action: &str, field: &str, operator: &str, value: &str, negate| CustomGuiRule {
+            id: format!("{action} {field}"),
+            enabled: true,
+            priority,
+            action: action.into(),
+            conditions: vec![RuleCondition {
+                field: field.into(),
+                operator: operator.into(),
+                value: value.into(),
+                negate,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+    let up = http_upstream().await;
+    let (port, bots) = (free_port(), free_port());
+    let url = format!("http://{}", up.addr);
+    let mut a = app("a1", port, &url);
+    let mut setup = wafio_proxy::testing::analysis_setup(b"{}");
+    setup.analyze.custom_gui_rules = vec![
+        rule(1, "allow", "header:X-Key", "equals", "open", false),
+        rule(2, "block", "header:X-Tenant", "exists", "", true),
+        rule(3, "block", "header:X-Note", "contains", "forbidden", false),
+        rule(4, "block", "path", "starts_with", "/closed", false),
+    ];
+    a.analysis = std::sync::Arc::new(setup);
+    let mut b = app("a2", bots, &url);
+    b.analysis = analysis_setup(
+        r#"{"bot_protection":{"enabled":true,"mode":"block","header_checks":true}}"#,
+    );
+    let (_h, proxy) = Harness::serve_with_fake_engine(vec![a, b]);
+    let bots = format!("127.0.0.1:{bots}").parse().unwrap();
+    let status = async |addr, path: &str, head: &str, trailer: &str| {
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: tool/1\r\n{head}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n{trailer}\r\n"
+        );
+        one(addr, raw.as_bytes()).await.status
+    };
+    let tenant = "X-Tenant: a\r\n";
+    assert_eq!(status(proxy, "/t", tenant, "").await, 200);
+    assert_eq!(status(proxy, "/t", "", tenant).await, 403);
+    let note = "X-Note: forbidden\r\n";
+    assert_eq!(status(proxy, "/t", tenant, note).await, 403);
+    let key = "X-Tenant: a\r\nX-Key: open\r\n";
+    assert_eq!(status(proxy, "/closed", key, "").await, 200);
     assert_eq!(
-        (seen.header("trailer"), seen.header("x-a")),
-        (None, Some("1"))
+        status(proxy, "/closed", tenant, "X-Key: open\r\n").await,
+        403
     );
-    // `Connection: Trailer` deletes the header (the names `peek("Connection")` returns are deleted).
-    let r = one(
-        proxy,
-        &send("Connection: Trailer\r\nTrailer: X-A\r\nX-A: 1\r\n"),
-    )
-    .await;
+    let accept = "Accept: */*\r\n";
+    assert_eq!(status(bots, "/t", accept, "").await, 200);
+    assert_eq!(status(bots, "/t", "", accept).await, 403);
+}
+
+/// A target that starts with `/` is a path: the application gets it under the `Host` the client
+/// sent. A target or `Host` with userinfo is refused.
+#[tokio::test]
+async fn a_target_that_starts_with_a_slash_is_a_path() {
+    let up = http_upstream().await;
+    let port = free_port();
+    let (_h, proxy) = Harness::serve(vec![app("a1", port, &format!("http://{}", up.addr))]);
+    let request = |target: &str, host: &str| {
+        format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()
+    };
+    for (target, line, host) in [
+        (
+            "//else.test/reset?://",
+            "GET /else.test/reset?:// HTTP/1.1",
+            "shop.test",
+        ),
+        (
+            "//u:p@else.test/a?://",
+            "GET /u:p@else.test/a?:// HTTP/1.1",
+            "shop.test",
+        ),
+        ("http://other.test/p", "GET /p HTTP/1.1", "other.test"),
+    ] {
+        let r = one(proxy, &request(target, "shop.test")).await;
+        assert_eq!(r.status, 200, "{target}");
+        let seen = up.last();
+        assert_eq!(seen.line, line);
+        assert_eq!(seen.header("host"), Some(host), "{target}");
+        assert_eq!(seen.header("x-forwarded-host"), Some(host), "{target}");
+        assert_eq!(seen.header("authorization"), None, "{target}");
+    }
+    for (target, host) in [
+        ("http://u:p@shop.test/", "shop.test"),
+        ("/", "u:p@shop.test"),
+        ("://shop.test/p", "shop.test"),
+        ("http:///admin", "shop.test"),
+        ("http://?x=1", "shop.test"),
+        ("http://#x", "shop.test"),
+        ("http://:80/admin", "shop.test"),
+    ] {
+        let r = one(proxy, &request(target, host)).await;
+        assert_eq!(r.status, 400, "{target} {host}");
+    }
+    assert_eq!(up.count(), 3);
+}
+
+/// Of an absolute URL the application gets the host of the URL, not the `Host` header, and that
+/// is the one rules on the header read.
+#[tokio::test]
+async fn a_rule_on_the_host_header_reads_what_the_application_gets() {
+    use wafio_engine_rules::{CustomGuiRule, RuleCondition};
+    let up = http_upstream().await;
+    let (fcgi, fake) = fake_fcgi().await;
+    let (port, php) = (free_port(), free_port());
+    let mut a = app("a1", port, &format!("http://{}", up.addr));
+    let mut setup = wafio_proxy::testing::analysis_setup(b"{}");
+    setup.analyze.custom_gui_rules = vec![CustomGuiRule {
+        id: "one-host".into(),
+        enabled: true,
+        action: "block".into(),
+        conditions: vec![RuleCondition {
+            field: "header:Host".into(),
+            operator: "not_equals".into(),
+            value: "shop.test".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    a.analysis = std::sync::Arc::new(setup);
+    let b = fcgi_app(php, format!("fcgi://{fcgi}"), "", "");
+    let (_h, proxy) = Harness::serve_with_fake_engine(vec![a, b]);
+    let status = async |target: &str, host: &str| {
+        let raw = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        one(proxy, raw.as_bytes()).await.status
+    };
+    assert_eq!(status("http://evil.test/", "shop.test").await, 403);
+    assert_eq!(status("/", "evil.test").await, 403);
+    assert_eq!(up.count(), 0);
+    assert_eq!(status("http://shop.test/", "evil.test").await, 200);
+    assert_eq!(up.last().header("host"), Some("shop.test"));
+    // PHP gets the same host an HTTP application does.
+    let php = format!("127.0.0.1:{php}").parse().unwrap();
+    let raw = b"GET http://shop.test/ HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+    assert_eq!(one(php, raw).await.status, 201);
+    assert_eq!(fake.params.lock().unwrap()[0]["HTTP_HOST"], "shop.test");
+}
+
+/// An HTTP/1.0 client may send no `Host`, as the health check of a load balancer does: the
+/// application gets the backend's own address, as from nginx.
+#[tokio::test]
+async fn a_request_without_a_host_goes_out_under_the_backends() {
+    let up = http_upstream().await;
+    let port = free_port();
+    let (_h, proxy) =
+        Harness::serve_with_fake_engine(vec![app("a1", port, &format!("http://{}", up.addr))]);
+    let r = one(proxy, b"GET /health HTTP/1.0\r\n\r\n").await;
     assert_eq!(r.status, 200);
     let seen = up.last();
-    assert_eq!(
-        (seen.header("trailer"), seen.header("x-a")),
-        (None, Some("1"))
-    );
-    // A name `AddTrailerBytes` refuses is a bad request.
-    assert_eq!(one(proxy, &send("Trailer: X-A,,X-B\r\n")).await.status, 400);
+    assert_eq!(seen.line, "GET /health HTTP/1.0");
+    assert_eq!(seen.header("host"), Some(up.addr.to_string().as_str()));
+}
+
+/// `OPTIONS *` asks about the server and names no path: the application gets it as written.
+#[tokio::test]
+async fn options_for_the_server_keeps_its_asterisk() {
+    let up = http_upstream().await;
+    let port = free_port();
+    let (_h, proxy) =
+        Harness::serve_with_fake_engine(vec![app("a1", port, &format!("http://{}", up.addr))]);
+    let r = one(proxy, b"OPTIONS * HTTP/1.1\r\nHost: app.test\r\n\r\n").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(up.last().line, "OPTIONS * HTTP/1.1");
 }
 
 /// The status message of an upstream answer is copied byte for byte, obs-text and invalid UTF-8

@@ -103,11 +103,6 @@ async fn a_page_that_sets_a_cookie_makes_no_one_wait_and_the_next_burst_skips_th
     let s = site(up, spec(), |_| {}).await;
     let started = Instant::now();
     let first = burst(s.addr, 100, get("/cookie")).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the waiters woke when the fetch ended, not after five seconds: {:?}",
-        started.elapsed()
-    );
     assert_eq!(
         s.up.count(),
         100,
@@ -119,6 +114,13 @@ async fn a_page_that_sets_a_cookie_makes_no_one_wait_and_the_next_burst_skips_th
         assert!(
             at[1] >= at[0] + delay - Duration::from_millis(50),
             "the others queued behind the first fetch"
+        );
+        // A request that waits for the fetch gives up after five seconds, so it asks no sooner
+        // than that after the burst began unless the end of the fetch woke it.
+        assert!(
+            at[50] < started + Duration::from_secs(5),
+            "half of them had not asked when the wait ran out: {:?}",
+            at[50] - started
         );
     }
     // The key is marked: the next burst takes no lock, so all of it reaches the application

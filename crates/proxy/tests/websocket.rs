@@ -218,6 +218,52 @@ async fn oversize_text_closes_1009() {
     assert_eq!(s(&h.last_event().match_detail), "ws_text_oversize");
 }
 
+// Part of a binary frame past the text limit is not scanned. The frame passes, as a picture or a file
+// of any size does, and the connection says so once for each direction. An attack in the part that is scanned still ends it.
+#[tokio::test]
+async fn a_binary_frame_with_text_past_the_cap_passes_and_is_logged_once() {
+    let mut frame = [0x01u8, 0xff].repeat(300);
+    frame.extend_from_slice(&[b'a'; 500]);
+    let mut attack = [0x01u8, 0xff].repeat(300);
+    attack.extend_from_slice(br#"{"q":"wafio-test-sql"}"#);
+    attack.extend_from_slice(&frame);
+    let block = r#""semantic_policies":{"on_uninspected":"block"},"#;
+    let scan = r#""content_scan":{"enabled":true,"mode":"block","on_incomplete":"block"},"#;
+    let answers = r#""scan_server_frames":true,"#;
+    for (rules, ws) in [("", ""), (block, ""), (scan, ""), ("", answers)] {
+        let (up, echo) = echo_upstream().await;
+        let port = free_port();
+        let rules = format!(r#"{{{rules}"websocket":{{{ws}"limits":{{"max_text_bytes":400}}}}}}"#);
+        let mut a = ws_app(port, up, &rules);
+        a.analysis = analysis_setup(&rules);
+        let (h, proxy) = Harness::serve_with_fake_engine(vec![a]);
+        let c = ws_client(proxy, "/ws", &[]).await.unwrap();
+        for _ in 0..3 {
+            c.send_data_message(2, &frame).await.unwrap();
+            let got = c.next_data_message().await;
+            assert_eq!(got.unwrap(), (2, frame.clone()), "{rules}");
+        }
+        settle().await;
+        let logged: Vec<_> = h
+            .events()
+            .into_iter()
+            .filter(|e| s(&e.analyze_method) == "ws_frame_scan")
+            .map(|e| (s(&e.action).to_string(), s(&e.match_detail).to_string()))
+            .collect();
+        let once: (String, String) = ("log".into(), "ws_scan_incomplete:value_truncated".into());
+        let directions = if ws.is_empty() { 1 } else { 2 };
+        assert_eq!(logged, vec![once; directions], "{rules}");
+
+        c.send_data_message(2, &attack).await.unwrap();
+        let got = c.next_data_message().await;
+        assert!(
+            matches!(got, Err(WsError::Close { code: 1008, .. })),
+            "{rules}: {got:?}"
+        );
+        assert_eq!(echo.got.lock().unwrap().len(), 3, "{rules}");
+    }
+}
+
 /// A handshake for a path outside the app's path prefix is answered `404` like any request there,
 /// and never reaches the upstream; one under the prefix is relayed without the prefix, as every
 /// other request is.
@@ -643,6 +689,142 @@ async fn a_session_ends_with_going_away_when_the_listener_stops() {
     assert!(echo.ends.lock().unwrap().len() >= 2, "{:?}", echo.ends);
 }
 
+#[tokio::test]
+async fn an_app_holds_no_more_websocket_connections_than_its_limit() {
+    let (up, echo) = echo_upstream().await;
+    let port = free_port();
+    let spec = |max: u32| {
+        let rules = format!(r#"{{"websocket":{{"limits":{{"max_connections":{max}}}}}}}"#);
+        vec![ws_app(port, up, &rules)]
+    };
+    let (h, proxy) = Harness::serve_with_fake_engine(spec(2));
+    let first = ws_client(proxy, "/chat", &[]).await.unwrap();
+    let second = ws_client(proxy, "/chat", &[]).await.unwrap();
+    assert!(matches!(
+        ws_client(proxy, "/chat", &[]).await.err(),
+        Some(WsError::Handshake(_))
+    ));
+    settle().await;
+    assert_eq!(
+        echo.accepts.load(Ordering::SeqCst),
+        2,
+        "the third never reached the application"
+    );
+    let ev = h.last_event();
+    assert_eq!(
+        (s(&ev.action), s(&ev.match_detail), ev.status),
+        ("block", "ws_connection_limit", 503)
+    );
+
+    // A new bundle still counts the connections the one before it opened.
+    h.proxy.apply(spec(2)).unwrap();
+    assert!(ws_client(proxy, "/chat", &[]).await.is_err());
+
+    // A connection that ends gives its place to the next one.
+    first.close().await;
+    let t = Instant::now();
+    let third = loop {
+        if let Ok(c) = ws_client(proxy, "/chat", &[]).await {
+            break c;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "the place is free");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    echoes(&second, "kept").await;
+    echoes(&third, "new").await;
+
+    // 0, as an app without the field, sets no limit.
+    h.proxy.apply(spec(0)).unwrap();
+    let fourth = ws_client(proxy, "/chat", &[]).await.unwrap();
+    echoes(&fourth, "no limit").await;
+}
+
+#[tokio::test]
+async fn the_websockets_of_all_apps_take_half_of_the_connections_at_most() {
+    wafio_engine_fake::install();
+    let (up, _echo) = echo_upstream().await;
+    let (p1, p2) = (free_port(), free_port());
+    let apps = vec![
+        session_app("one", p1, up, ""),
+        session_app("two", p2, up, ""),
+    ];
+    let (_h, first) = Harness::serve_with(apps, |o| o.connection_limit = 4);
+    let second: SocketAddr = format!("127.0.0.1:{p2}").parse().unwrap();
+    let a = ws_client(first, "/chat", &[]).await.unwrap();
+    let b = ws_client(second, "/chat", &[]).await.unwrap();
+    echoes(&a, "older").await;
+    echoes(&b, "newer").await;
+    // The third takes the place of the one whose last message is oldest.
+    let third = ws_client(first, "/chat", &[]).await.unwrap();
+    echoes(&third, "new").await;
+    echoes(&b, "kept").await;
+    let end = tokio::time::timeout(Duration::from_secs(2), a.next_data_message()).await;
+    assert!(end.expect("the oldest is ended").is_err());
+}
+
+#[tokio::test]
+async fn a_websocket_is_refused_while_every_other_one_is_still_being_opened() {
+    wafio_engine_fake::install();
+    // An application that takes the connection and never answers the handshake.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap();
+    let port = free_port();
+    let apps = vec![session_app("one", port, up, "")];
+    let (h, proxy) = Harness::serve_with(apps, |o| o.connection_limit = 2);
+    let mut first = TcpStream::connect(proxy).await.unwrap();
+    let handshake = b"GET /chat HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    first.write_all(handshake).await.unwrap();
+    let _held = l.accept().await.unwrap();
+    assert!(matches!(
+        ws_client(proxy, "/chat", &[]).await.err(),
+        Some(WsError::Handshake(_))
+    ));
+    let ev = h.last_event();
+    assert_eq!(
+        (s(&ev.action), s(&ev.match_detail), ev.status),
+        ("block", "ws_connection_limit", 503)
+    );
+}
+
+/// A WebSocket from the loopback address `source`.
+async fn ws_from(source: &str, proxy: SocketAddr) -> Result<WsConnection, WsError> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+    let s = socket.connect(proxy).await.unwrap();
+    WsConnection::client(Box::new(s), "app.test", "/chat", &[])
+        .await
+        .map(|(c, _)| c)
+        .map_err(|(e, _)| e)
+}
+
+/// Every WebSocket of one address sends in the same moment, and a visitor arrives right after.
+#[tokio::test]
+async fn websockets_that_all_send_at_the_same_instant_make_room_and_a_quiet_one_stays() {
+    wafio_engine_fake::install();
+    let (up, _echo) = echo_upstream().await;
+    let port = free_port();
+    let (_h, proxy) = Harness::serve_with(vec![ws_app(port, up, "")], |o| o.connection_limit = 80);
+    let quiet = ws_from("127.0.0.4", proxy).await.unwrap();
+    let mut chatty = Vec::new();
+    for _ in 0..39 {
+        chatty.push(ws_from("127.0.0.2", proxy).await.unwrap());
+    }
+    let mut visitors = Vec::new();
+    for i in 0..10 {
+        for c in &chatty {
+            // One that was ended fails here.
+            let _ = c.send_data_message(1, b"x").await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let visitor = ws_from("127.0.0.3", proxy)
+            .await
+            .unwrap_or_else(|e| panic!("visitor {i}: {e:?}"));
+        echoes(&visitor, "new").await;
+        visitors.push(visitor);
+    }
+    echoes(&quiet, "still here").await;
+}
+
 // ── event streams and downloads ─────────────────────────────────────────────
 
 struct Stream {
@@ -820,4 +1002,50 @@ async fn a_chunked_download_finishes_during_maintenance() {
         pieces += 1;
     }
     assert_eq!(pieces, 8, "every piece of the download arrived");
+}
+
+#[tokio::test]
+async fn a_websocket_the_app_takes_over_is_told_to_the_score_as_answered_with_101() {
+    wafio_engine_fake::install();
+    let (up, _echo) = echo_upstream().await;
+    let model = Arc::new(wafio_engine_fake::FakeBotModel::default());
+    let injected = model.clone();
+    let (_h, proxy) = Harness::serve_with(vec![ws_app(free_port(), up, "")], |o| {
+        o.bot_model = Some(injected)
+    });
+    let _c = ws_client(proxy, "/chat", &[]).await.unwrap();
+    settle().await;
+    let calls: Vec<_> = model
+        .calls()
+        .iter()
+        .map(|c| (c.websocket, c.sent, c.answer.as_ref().map(|a| a.status)))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (true, false, None),
+            (true, true, None),
+            (true, false, Some(Some(101)))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_change_of_listener_limits_keeps_open_sessions_and_holds_for_new_handshakes() {
+    let (up, _) = echo_upstream().await;
+    let port = free_port();
+    let (h, proxy) = Harness::serve_with_fake_engine(vec![ws_app(port, up, "")]);
+    let open = ws_client(proxy, "/chat", &[]).await.unwrap();
+    echoes(&open, "before").await;
+
+    let mut wider = ws_app(port, up, "");
+    wider.proxy_config =
+        br#"{"read_buf":65536,"timeouts":{"read_ms":200,"write_ms":200}}"#.to_vec();
+    h.proxy.apply(vec![wider]).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    echoes(&open, "past the new timeouts").await;
+
+    let long = [("X-Long".to_string(), "a".repeat(32 << 10))];
+    let new = ws_client(proxy, "/chat", &long).await.unwrap();
+    echoes(&new, "after").await;
 }

@@ -24,6 +24,8 @@ pub struct RequestFieldRule {
     pub action: String,
     pub cipher_key_hex: String,
     pub methods: Vec<String>,
+    /// An `encrypt_aes` rule that keeps a request whose field it cannot encrypt from going on.
+    pub refuse_on_failure: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -205,6 +207,138 @@ pub fn rule_applies_to_source(rule: &RequestFieldRule, ct_category: &str) -> boo
     }
 }
 
+/// The field of the first `refuse_on_failure` encrypt rule that [`transform_request_body`] cannot
+/// carry out on this body: it is packed, of a kind that is not rewritten, or cannot be read, or
+/// the key is unusable. A rule that names a source does not count for a body of another kind, going
+/// by its `Content-Type`; a body without one may be of any kind. A body that holds the field but
+/// goes by another `Content-Type` than its own counts too: an application may read it all the same.
+pub fn unencryptable_field<'a>(
+    body: &[u8],
+    content_type: &[u8],
+    ct_category: &str,
+    packed: bool,
+    rules: &'a [RequestFieldRule],
+) -> Option<&'a str> {
+    if body.is_empty() {
+        return None;
+    }
+    let known = matches!(ct_category, "form" | "json" | "multipart");
+    let untyped = content_type.is_empty();
+    // `application/vnd.api+json` and the like: JSON by its name.
+    let named_json = ct_category.ends_with("+json") || ct_category.ends_with("/json");
+    let mut readable = None;
+    let refusing: Vec<&RequestFieldRule> = rules
+        .iter()
+        .filter(|r| r.refuse_on_failure && r.action == "encrypt_aes")
+        .collect();
+    let misnamed = if packed {
+        vec![false; refusing.len()]
+    } else {
+        held_under_another_type(body, content_type, ct_category, &refusing)
+    };
+    refusing
+        .into_iter()
+        .zip(misnamed)
+        .find(|&(r, misnamed)| {
+            if misnamed {
+                return true;
+            }
+            if named_json && rule_applies_to_source(r, "json") {
+                return packed || parse_json_document(body).is_err();
+            }
+            (untyped || rule_applies_to_source(r, ct_category))
+                && (packed
+                    || !known
+                    || parse_cipher_key_hex(&r.cipher_key_hex).is_err()
+                    || !*readable
+                        .get_or_insert_with(|| is_readable(body, content_type, ct_category)))
+        })
+        .map(|(r, _)| r.field.as_str())
+}
+
+/// Whether the text starts as a JSON object or list does.
+fn looks_like_json(body: &[u8]) -> bool {
+    let body = body.strip_prefix(UTF8_BYTE_ORDER_MARK).unwrap_or(body);
+    matches!(trim_whitespace(body).first(), Some(b'{' | b'['))
+}
+
+/// For each rule, whether the body is JSON, or a form, that its `Content-Type` does not say it is,
+/// and holds the field of the rule. The body is read once for all of them.
+fn held_under_another_type(
+    body: &[u8],
+    content_type: &[u8],
+    ct_category: &str,
+    rules: &[&RequestFieldRule],
+) -> Vec<bool> {
+    let as_json = |r: &RequestFieldRule| ct_category != "json" && rule_applies_to_source(r, "json");
+    let mut held: Vec<Option<bool>> = vec![None; rules.len()];
+    if rules.iter().any(|r| as_json(r))
+        && looks_like_json(body)
+        && let Ok((doc, _, depth)) = parse_json_document(body)
+    {
+        with_stack(depth, || {
+            let mut root = crate::json_tree::build(doc);
+            for (rule, held) in rules.iter().zip(&mut held).filter(|(r, _)| as_json(r)) {
+                let mut found = false;
+                remap_json_path(&mut root, rule.field.as_bytes(), true, &mut |v| {
+                    found = true;
+                    v
+                });
+                *held = Some(found);
+            }
+        });
+    }
+    let mut is_what_it_says = None;
+    rules
+        .iter()
+        .zip(held)
+        .map(|(rule, held)| {
+            if let Some(held) = held {
+                return held;
+            }
+            if !rule_applies_to_source(rule, "form")
+                || *is_what_it_says.get_or_insert_with(|| {
+                    matches!(ct_category, "form" | "json" | "multipart")
+                        && is_readable(body, content_type, ct_category)
+                })
+            {
+                return false;
+            }
+            let field = [FormField::new(&rule.field)];
+            split(body, b"&").into_iter().any(|pair| {
+                let (name, _, has_value) = wafio_bytetext::strings::cut(pair, b"=");
+                has_value && form_key_in_rules(&field, &unescape_form_leniently(name))
+            })
+        })
+        .collect()
+}
+
+/// Whether the values of a body of this kind can be found. Every form can be.
+fn is_readable(body: &[u8], content_type: &[u8], ct_category: &str) -> bool {
+    match ct_category {
+        "json" => parse_json_document(body).is_ok(),
+        "multipart" => {
+            let Ok((_, params)) = multipart::split_media_type(content_type) else {
+                return false;
+            };
+            let Some(boundary) = params.get(b"boundary".as_slice()).filter(|b| !b.is_empty())
+            else {
+                return false;
+            };
+            let mut reader = multipart::Reader::new(body, boundary);
+            let mut parts = 0;
+            loop {
+                match reader.next_decoded_part() {
+                    Ok(Some(p)) if p.error.is_none() => parts += 1,
+                    Ok(None) => return parts > 0,
+                    _ => return false,
+                }
+            }
+        }
+        _ => true,
+    }
+}
+
 /// Returns (body, content type) with every non-mask rule applied; mask rules only touch the
 /// stored preview.
 pub fn transform_request_body(
@@ -242,7 +376,7 @@ pub fn transform_form_body(
     let mut active: Vec<(FieldRewriter, FormField)> = rules
         .iter()
         .filter(|r| rule_applies_to_source(r, "form"))
-        .map(|r| (FieldRewriter::new(r), FormField::new(r.field.as_bytes())))
+        .map(|r| (FieldRewriter::new(r), FormField::new(&r.field)))
         .collect();
     if active.is_empty() {
         return (body.to_vec(), content_type.to_vec());
@@ -348,7 +482,7 @@ pub fn transform_multipart_body(
     let mut active: Vec<(FieldRewriter, FormField)> = rules
         .iter()
         .filter(|r| rule_applies_to_source(r, "multipart"))
-        .map(|r| (FieldRewriter::new(r), FormField::new(r.field.as_bytes())))
+        .map(|r| (FieldRewriter::new(r), FormField::new(&r.field)))
         .collect();
     if active.is_empty() {
         return unchanged();
@@ -448,12 +582,13 @@ pub fn decrypt_json_response_fields(
     })
 }
 
-/// Matchers of the mask rules for a form or multipart body.
+/// Matchers of the field rules for a form or multipart body. A field that is encrypted or
+/// decrypted is as secret as a masked one.
 pub fn redact_form_fields(ct_category: &str, rules: &[RequestFieldRule]) -> Vec<FormField> {
     rules
         .iter()
-        .filter(|r| r.action == "mask" && rule_applies_to_source(r, ct_category))
-        .map(|r| FormField::new(r.field.as_bytes()))
+        .filter(|r| rule_applies_to_source(r, ct_category))
+        .map(|r| FormField::new(&r.field))
         .collect()
 }
 
@@ -580,36 +715,35 @@ pub fn redact_json_preview(preview: &[u8], fields: &[&str]) -> Vec<u8> {
     b
 }
 
-/// The stored request body with mask-named values replaced
-/// (multipart is masked while its preview is built).
+/// The stored request body with the values of the field rules replaced, as JSON or as a form by what
+/// the text looks like, whatever its type says (multipart is masked while its preview is built).
 pub fn redact_body_preview(
     preview: &[u8],
     ct_category: &str,
     rules: &[RequestFieldRule],
 ) -> Vec<u8> {
-    if preview.is_empty() {
-        return preview.to_vec();
+    let mut out = preview.to_vec();
+    if out.is_empty() || ct_category == "multipart" {
+        return out;
     }
-    match ct_category {
-        "json" => {
-            let fields: Vec<&str> = rules
-                .iter()
-                .filter(|r| r.action == "mask" && rule_applies_to_source(r, ct_category))
-                .map(|r| r.field.as_str())
-                .collect();
-            if !fields.is_empty() {
-                return redact_json_preview(preview, &fields);
-            }
+    let json = looks_like_json(preview);
+    if json {
+        let fields: Vec<&str> = rules
+            .iter()
+            .filter(|r| rule_applies_to_source(r, "json"))
+            .map(|r| r.field.as_str())
+            .collect();
+        if !fields.is_empty() {
+            out = redact_json_preview(&out, &fields);
         }
-        "form" => {
-            let fields = redact_form_fields(ct_category, rules);
-            if !fields.is_empty() {
-                return redact_form_preview(preview, &fields);
-            }
-        }
-        _ => {}
     }
-    preview.to_vec()
+    if !json || ct_category == "form" {
+        let fields = redact_form_fields("form", rules);
+        if !fields.is_empty() {
+            out = redact_form_preview(&out, &fields);
+        }
+    }
+    out
 }
 
 /// The most of one field's value in the preview.

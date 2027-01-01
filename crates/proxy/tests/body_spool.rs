@@ -334,9 +334,16 @@ async fn the_room_for_long_bodies_is_taken_by_their_bytes() {
     let (start, end) = raw.split_at(raw.len() - 1);
     let mut first = Client::connect(addr).await.unwrap();
     first.0.get_mut().write_all(start).await.unwrap();
-    settle().await;
-    assert_eq!(one(addr, &raw).await.status, 200);
-    let after_second = written();
+    // A busy host takes its time to read that body.
+    let mut after_second = 0;
+    for _ in 0..100 {
+        settle().await;
+        assert_eq!(one(addr, &raw).await.status, 200);
+        after_second = written();
+        if after_second > 0 {
+            break;
+        }
+    }
     assert!(after_second > 0, "no room is left");
     assert_eq!(first.send(end).await.unwrap().status, 200);
     assert_eq!(one(addr, &raw).await.status, 200);
@@ -356,6 +363,12 @@ async fn the_room_for_long_bodies_is_taken_by_their_bytes() {
         let mut c = Client::connect(addr).await.unwrap();
         c.0.get_mut().write_all(&raw).await.unwrap();
         waiting.push(c);
+    }
+    // The answer takes two seconds: either body keeps the room that long.
+    for _ in 0..100 {
+        if written() > after_second {
+            break;
+        }
         settle().await;
     }
     assert!(
@@ -564,10 +577,9 @@ async fn an_app_can_keep_its_bodies_off_the_disk() {
 
 #[tokio::test]
 async fn the_pages_of_a_very_long_body_are_given_back() {
-    static RAN: AtomicUsize = AtomicUsize::new(0);
-    let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(|| {
-        RAN.fetch_add(1, Ordering::Relaxed);
-    });
+    // Of this thread, which is the runtime of the test: those that read files hand back on their own.
+    thread_local!(static RAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(|| RAN.set(RAN.get() + 1));
     let up = http_upstream().await;
     let (_h, addr) = serve(
         vec![spooled_app(&format!("http://{}", up.addr), "{}")],
@@ -576,10 +588,6 @@ async fn the_pages_of_a_very_long_body_are_given_back() {
     // The other bodies of these tests are shorter, so only this test can run it.
     for (len, want) in [(LONG, 0), (17 << 20, 1)] {
         let resp = one(addr, &post("/u", "application/octet-stream", &vec![0; len])).await;
-        assert_eq!(
-            (resp.status, RAN.load(Ordering::Relaxed)),
-            (200, want),
-            "{len}"
-        );
+        assert_eq!((resp.status, RAN.get()), (200, want), "{len}");
     }
 }

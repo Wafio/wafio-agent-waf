@@ -9,7 +9,7 @@ Thank you for looking at the code. This file says what a change needs before it 
 
 ## Build and test
 
-The requirements are in the README. The agent builds and runs on Linux, and it needs a checkout of uddin-lang-rs next to this one. The full gate:
+The requirements are in the README. The agent builds and runs on Linux, and it needs a checkout of uddin-lang-rs next to this one, at the commit in `uddin-lang-rs.rev`. The full gate:
 
 ```sh
 scripts/ci-local.sh

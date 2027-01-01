@@ -51,6 +51,8 @@ pub struct BotRequest<'a> {
     pub ja3: &'a [u8],
     pub ja4: &'a [u8],
     pub headers: &'a Headers,
+    /// The visit is known to have come over plain HTTP.
+    pub plain_http: bool,
 }
 
 /// The rules_json "bot_protection" block. Call
@@ -106,9 +108,22 @@ pub fn compile_bot_protection(cfg: &mut BotProtectionConfig) {
     }
 }
 
-/// Builds one case-insensitive alternation; patterns
-/// without regex metacharacters are literals. None when empty or invalid.
+/// Builds one case-insensitive alternation; patterns without regex metacharacters are literals. None when empty
+/// or when the patterns do not compile together: no entry of the list works then (see `unused_ua_lists`).
 fn build_combined_regex(patterns: &[String]) -> Option<ByteRegex> {
+    let parts = pattern_parts(patterns);
+    if parts.is_empty() {
+        return None;
+    }
+    combine(&parts).ok()
+}
+
+fn combine(parts: &[String]) -> Result<ByteRegex, String> {
+    ByteRegex::compile(&format!("(?i)(?:{})", parts.join("|")))
+}
+
+/// The entries of a list as they stand in the alternation.
+fn pattern_parts(patterns: &[String]) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for p in patterns {
         let p = trim_whitespace(p.as_bytes());
@@ -122,10 +137,43 @@ fn build_combined_regex(patterns: &[String]) -> Option<ByteRegex> {
         };
         parts.push(String::from_utf8_lossy(&p).into_owned());
     }
-    if parts.is_empty() {
-        return None;
-    }
-    ByteRegex::compile(&format!("(?i)(?:{})", parts.join("|"))).ok()
+    parts
+}
+
+/// One line for each user-agent list that is not used because it does not compile. The line names the first entry
+/// that does not compile by itself.
+pub fn unused_ua_lists(cfg: &BotProtectionConfig) -> Vec<String> {
+    [
+        (
+            "ua_blocklist",
+            &cfg.ua_blocklist,
+            &cfg.ua_block_regex,
+            ", built-in entries included",
+        ),
+        ("ua_allowlist", &cfg.ua_allowlist, &cfg.ua_allow_regex, ""),
+    ]
+    .into_iter()
+    .filter(|(_, _, regex, _)| regex.is_none())
+    .filter_map(|(list, patterns, _, too)| {
+        let parts = pattern_parts(patterns);
+        if parts.is_empty() {
+            return None;
+        }
+        let wrong = parts
+            .iter()
+            .find(|p| combine(std::slice::from_ref(p)).is_err());
+        let cause = match wrong {
+            Some(p) => format!(
+                "the pattern {:?} does not compile",
+                p.chars().take(60).collect::<String>()
+            ),
+            None => "its patterns do not compile together".to_string(),
+        };
+        Some(format!(
+            "bot_protection.{list}: {cause}, so none of the list is used{too}"
+        ))
+    })
+    .collect()
 }
 
 /// Trimmed, lower-cased fingerprints as a set; empty ones dropped.
@@ -150,6 +198,54 @@ fn with_prefix(prefix: &str, rest: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Whether a fingerprint is on the list, one value a line.
+fn lists_any(raw: &[u8], set: &HashSet<Vec<u8>>) -> bool {
+    !set.is_empty()
+        && to_lowercase(raw)
+            .split(|&b| b == b'\n')
+            .map(trim_whitespace)
+            .any(|v| set.contains(v))
+}
+
+/// Whether a block list of `cfg` names the client, or it is an AI crawler while those are blocked,
+/// in the mode that refuses: the other modes refuse nobody by these lists.
+/// Give it the lists as the customer wrote them, without the built-in entries.
+pub fn on_block_list(cfg: &BotProtectionConfig, user_agent: &[u8], ja3: &[u8], ja4: &[u8]) -> bool {
+    if !cfg.enabled || cfg.mode != "block" {
+        return false;
+    }
+    let ua = trim_whitespace(user_agent);
+    lists_any(ja4, &cfg.ja4_block_set)
+        || lists_any(ja3, &cfg.ja3_block_set)
+        || cfg.ua_block_regex.as_ref().is_some_and(|r| r.is_match(ua))
+        || (cfg.block_ai_crawlers
+            && cfg
+                .ai_crawler_regex
+                .as_ref()
+                .is_some_and(|r| r.is_match(ua)))
+}
+
+/// Whether an allow list of `cfg` lets the client through [`classify_bot`].
+pub fn on_allow_list(cfg: &BotProtectionConfig, user_agent: &[u8], ja3: &[u8], ja4: &[u8]) -> bool {
+    let all = |raw: &[u8], set: &HashSet<Vec<u8>>| {
+        let raw = to_lowercase(raw);
+        let mut values = raw
+            .split(|&b| b == b'\n')
+            .map(trim_whitespace)
+            .filter(|v| !v.is_empty())
+            .peekable();
+        !set.is_empty() && values.peek().is_some() && values.all(|v| set.contains(v))
+    };
+    cfg.enabled
+        && cfg.mode != "off"
+        && (all(ja4, &cfg.ja4_allow_set)
+            || all(ja3, &cfg.ja3_allow_set)
+            || cfg
+                .ua_allow_regex
+                .as_ref()
+                .is_some_and(|r| r.is_match(trim_whitespace(user_agent))))
+}
+
 /// Classifies a request: L2 (JA4, JA3) first, then L1 (user agent, client hints, headers).
 pub fn classify_bot(req: &BotRequest<'_>, cfg: Option<&BotProtectionConfig>) -> BotResult {
     let Some(cfg) = cfg else {
@@ -158,34 +254,44 @@ pub fn classify_bot(req: &BotRequest<'_>, cfg: Option<&BotProtectionConfig>) -> 
     if !cfg.enabled || cfg.mode == "off" {
         return BotResult::default();
     }
-    if !req.ja4.is_empty() && (!cfg.ja4_allow_set.is_empty() || !cfg.ja4_block_set.is_empty()) {
-        let ja4 = to_lowercase(req.ja4);
-        let ja4 = trim_whitespace(&ja4);
-        if !ja4.is_empty() {
-            if cfg.ja4_allow_set.contains(ja4) {
-                return BotResult {
-                    reason: REASON_BOT_JA4_ALLOW,
-                    ..Default::default()
-                };
-            }
-            if cfg.ja4_block_set.contains(ja4) {
-                return hit(cfg, REASON_BOT_JA4_BLOCK, &with_prefix("ja4:", ja4));
-            }
+    let fingerprints = [
+        (
+            req.ja4,
+            &cfg.ja4_allow_set,
+            &cfg.ja4_block_set,
+            REASON_BOT_JA4_ALLOW,
+            REASON_BOT_JA4_BLOCK,
+            "ja4:",
+        ),
+        (
+            req.ja3,
+            &cfg.ja3_allow_set,
+            &cfg.ja3_block_set,
+            REASON_BOT_JA3_ALLOW,
+            REASON_BOT_JA3_BLOCK,
+            "ja3:",
+        ),
+    ];
+    for (raw, allow, block, allowed, blocked, prefix) in fingerprints {
+        if raw.is_empty() || (allow.is_empty() && block.is_empty()) {
+            continue;
         }
-    }
-    if !req.ja3.is_empty() && (!cfg.ja3_allow_set.is_empty() || !cfg.ja3_block_set.is_empty()) {
-        let ja3 = to_lowercase(req.ja3);
-        let ja3 = trim_whitespace(&ja3);
-        if !ja3.is_empty() {
-            if cfg.ja3_allow_set.contains(ja3) {
-                return BotResult {
-                    reason: REASON_BOT_JA3_ALLOW,
-                    ..Default::default()
-                };
-            }
-            if cfg.ja3_block_set.contains(ja3) {
-                return hit(cfg, REASON_BOT_JA3_BLOCK, &with_prefix("ja3:", ja3));
-            }
+        // Headers that disagree come one value a line. Any of them can be on the block list; the
+        // allow list counts only with all of them on it.
+        let raw = to_lowercase(raw);
+        let values = || {
+            raw.split(|&b| b == b'\n')
+                .map(trim_whitespace)
+                .filter(|v| !v.is_empty())
+        };
+        if values().next().is_some() && values().all(|v| allow.contains(v)) {
+            return BotResult {
+                reason: allowed,
+                ..Default::default()
+            };
+        }
+        if let Some(v) = values().find(|v| block.contains(*v)) {
+            return hit(cfg, blocked, &with_prefix(prefix, v));
         }
     }
     let ua = trim_whitespace(req.user_agent);
@@ -223,7 +329,9 @@ pub fn classify_bot(req: &BotRequest<'_>, cfg: Option<&BotProtectionConfig>) -> 
             && !contains(&ua_lower, b"spider");
         if is_chromium {
             let sec_fetch_mode = header_value(req.headers, "Sec-Fetch-Mode");
-            if sec_ch_ua.is_empty()
+            // Browsers send neither of the two over plain HTTP.
+            if !req.plain_http
+                && sec_ch_ua.is_empty()
                 && sec_fetch_mode.is_empty()
                 && !is_websocket_opening_handshake(req)
             {
@@ -363,4 +471,148 @@ pub fn header_value<'a>(headers: &'a Headers, name: &str) -> &'a [u8] {
         }
     }
     b""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_fingerprints_that_disagree_a_block_list_takes_any_and_an_allow_list_all() {
+        let mut cfg = BotProtectionConfig {
+            enabled: true,
+            mode: "block".into(),
+            ja4_blocklist: vec!["bad".into()],
+            ja4_allowlist: vec!["good".into(), "fine".into()],
+            ja3_blocklist: vec!["bad".into()],
+            ..Default::default()
+        };
+        compile_bot_protection(&mut cfg);
+        let headers = Headers::new();
+        let reason = |ja4: &str, ja3: &str| {
+            let request = BotRequest {
+                method: b"GET",
+                uri: b"/",
+                user_agent: b"Mozilla/5.0",
+                ja3: ja3.as_bytes(),
+                ja4: ja4.as_bytes(),
+                headers: &headers,
+                plain_http: false,
+            };
+            classify_bot(&request, Some(&cfg)).reason
+        };
+        assert_eq!(reason("other\nBAD", ""), REASON_BOT_JA4_BLOCK);
+        assert_eq!(reason("good\nbad", ""), REASON_BOT_JA4_BLOCK);
+        assert_eq!(reason("good\nFine", ""), REASON_BOT_JA4_ALLOW);
+        assert_ne!(reason("good\nother", ""), REASON_BOT_JA4_ALLOW);
+        assert_eq!(reason("", "other\nbad"), REASON_BOT_JA3_BLOCK);
+    }
+
+    #[test]
+    fn the_block_lists_name_a_client_only_in_the_mode_that_refuses() {
+        for (mode, ai, ua, listed) in [
+            ("block", false, &b"BadThing/1.0"[..], true),
+            ("log", false, b"BadThing/1.0", false),
+            ("score", false, b"BadThing/1.0", false),
+            ("off", false, b"BadThing/1.0", false),
+            ("block", true, b"GPTBot/1.0", true),
+            ("block", false, b"GPTBot/1.0", false),
+            ("log", true, b"GPTBot/1.0", false),
+        ] {
+            let mut cfg = BotProtectionConfig {
+                enabled: true,
+                mode: mode.into(),
+                ua_blocklist: vec!["BadThing".into()],
+                block_ai_crawlers: ai,
+                ..Default::default()
+            };
+            compile_bot_protection(&mut cfg);
+            assert_eq!(
+                on_block_list(&cfg, ua, b"", b""),
+                listed,
+                "{mode} {ai} {ua:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allow_list_of_fingerprints_wants_every_one() {
+        let mut cfg = BotProtectionConfig {
+            enabled: true,
+            mode: "block".into(),
+            ja4_allowlist: vec!["good".into(), "fine".into()],
+            ..Default::default()
+        };
+        compile_bot_protection(&mut cfg);
+        for (ja4, listed) in [
+            (&b"good"[..], true),
+            (b"good\nfine", true),
+            (b"good\nother", false),
+            (b"", false),
+        ] {
+            assert_eq!(on_allow_list(&cfg, b"x", b"", ja4), listed, "{ja4:?}");
+        }
+    }
+
+    #[test]
+    fn a_browser_over_plain_http_is_not_taken_for_a_program() {
+        let cfg = BotProtectionConfig {
+            enabled: true,
+            mode: "block".into(),
+            client_hints_check: true,
+            ..Default::default()
+        };
+        let headers = Headers::from([
+            (b"Accept".to_vec(), vec![b"text/html".to_vec()]),
+            (b"Accept-Language".to_vec(), vec![b"en".to_vec()]),
+            (b"Accept-Encoding".to_vec(), vec![b"gzip".to_vec()]),
+        ]);
+        let reason = |plain_http| {
+            let request = BotRequest {
+                method: b"GET",
+                uri: b"/",
+                user_agent: b"Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/120.0",
+                ja3: b"",
+                ja4: b"",
+                headers: &headers,
+                plain_http,
+            };
+            classify_bot(&request, Some(&cfg)).reason
+        };
+        assert_eq!(reason(false), REASON_BOT_MISSING_CLIENT_HINTS);
+        assert_eq!(reason(true), "");
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_compile_leaves_the_whole_list_unused() {
+        let mut cfg = BotProtectionConfig {
+            ua_blocklist: vec![
+                "curl".into(),
+                "(unclosed".into(),
+                "x".repeat(5000),
+                "wget".into(),
+            ],
+            ua_allowlist: vec!["[".to_string() + &"long".repeat(100)],
+            ..Default::default()
+        };
+        compile_bot_protection(&mut cfg);
+        assert!(cfg.ua_block_regex.is_none() && cfg.ua_allow_regex.is_none());
+        let cut = format!("[{}", "long".repeat(100))
+            .chars()
+            .take(60)
+            .collect::<String>();
+        assert_eq!(
+            unused_ua_lists(&cfg),
+            [
+                r#"bot_protection.ua_blocklist: the pattern "(unclosed" does not compile, so none of the list is used, built-in entries included"#.to_string(),
+                format!("bot_protection.ua_allowlist: the pattern {cut:?} does not compile, so none of the list is used"),
+            ]
+        );
+
+        cfg.ua_blocklist = vec!["curl".into(), "wget".into()];
+        cfg.ua_allowlist = Vec::new();
+        compile_bot_protection(&mut cfg);
+        assert!(cfg.ua_block_regex.as_ref().unwrap().is_match(b"Wget/1.21"));
+        assert!(unused_ua_lists(&cfg).is_empty());
+    }
 }

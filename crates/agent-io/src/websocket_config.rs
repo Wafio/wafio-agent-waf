@@ -139,6 +139,7 @@ pub(crate) struct LimitsRaw {
     pub max_text_bytes: i64,
     pub max_binary_bytes: i64,
     pub max_msgs_per_min: i64,
+    pub max_connections: i64,
 }
 
 pub(crate) fn decode_origin_check(d: &mut Decoder, v: &Value, dst: &mut Option<OriginCheckRaw>) {
@@ -166,12 +167,18 @@ pub(crate) fn decode_limits(d: &mut Decoder, v: &Value, dst: &mut Option<LimitsR
             let l = dst.get_or_insert_default();
             for (i, fv) in d.fields(
                 m,
-                &["max_text_bytes", "max_binary_bytes", "max_messages_per_min"],
+                &[
+                    "max_text_bytes",
+                    "max_binary_bytes",
+                    "max_messages_per_min",
+                    "max_connections",
+                ],
             ) {
                 match i {
                     0 => d.int_into(fv, &mut l.max_text_bytes, "limits.max_text_bytes"),
                     1 => d.int_into(fv, &mut l.max_binary_bytes, "limits.max_binary_bytes"),
-                    _ => d.int_into(fv, &mut l.max_msgs_per_min, "limits.max_messages_per_min"),
+                    2 => d.int_into(fv, &mut l.max_msgs_per_min, "limits.max_messages_per_min"),
+                    _ => d.int_into(fv, &mut l.max_connections, "limits.max_connections"),
                 }
             }
         }
@@ -256,7 +263,12 @@ pub fn check_websocket_rules(data: &[u8]) -> Result<(), String> {
         reject_websocket_nulls(
             "websocket.limits",
             &sub("limits"),
-            &["max_text_bytes", "max_binary_bytes", "max_messages_per_min"],
+            &[
+                "max_text_bytes",
+                "max_binary_bytes",
+                "max_messages_per_min",
+                "max_connections",
+            ],
         )?;
         // With several negative limits, which one is named may differ;
         // the outcome does not.
@@ -264,6 +276,7 @@ pub fn check_websocket_rules(data: &[u8]) -> Result<(), String> {
             ("max_text_bytes", l.max_text_bytes),
             ("max_binary_bytes", l.max_binary_bytes),
             ("max_messages_per_min", l.max_msgs_per_min),
+            ("max_connections", l.max_connections),
         ] {
             if value < 0 {
                 return Err(format!("websocket.limits.{name} must be >= 0"));

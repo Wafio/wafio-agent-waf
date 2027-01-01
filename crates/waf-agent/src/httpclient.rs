@@ -27,7 +27,7 @@ use pingora::protocols::l4::virt::{VirtualSockOpt, VirtualSocket, VirtualSocketS
 use pingora::upstreams::peer::HttpPeer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wafio_bytetext::base64::STANDARD;
-use wafio_bytetext::url::{self, unescape_path_segment};
+use wafio_bytetext::url::{self, unescape_path_segment, without_userinfo};
 use wafio_control::proxy_env::{self, ProxyConfig, ProxyUrl, TunnelError};
 
 /// A response: status, the headers of the answer and the (possibly capped) body. After a
@@ -79,15 +79,16 @@ impl Target {
 /// The `Authorization` value for a URL's userinfo: valid userinfo only, split at the first `:`,
 /// percent-decoded and sent as `Basic base64(user ":" password)`. Err is the URL parse failure.
 fn basic_authorization(userinfo: &str, url: &str) -> Result<String, String> {
-    let fail = |why: &dyn std::fmt::Display| format!("parse {:?}: {why}", mask_password(url));
+    // The reason says nothing of the userinfo, of which an unescape error would quote a piece.
+    let fail = || format!("parse {:?}: net/url: invalid userinfo", shown(url));
     if !userinfo
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&c))
     {
-        return Err(fail(&"net/url: invalid userinfo"));
+        return Err(fail());
     }
     let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-    let dec = |s: &str| unescape_path_segment(s.as_bytes()).map_err(|e| fail(&e));
+    let dec = |s: &str| unescape_path_segment(s.as_bytes()).map_err(|_| fail());
     let mut cred = dec(user)?;
     cred.push(b':');
     cred.extend(dec(pass)?);
@@ -97,18 +98,12 @@ fn basic_authorization(userinfo: &str, url: &str) -> Result<String, String> {
     ))
 }
 
-/// `url` as shown in an error, the password written `***`.
-fn mask_password(url: &str) -> String {
-    let Some(i) = url.find("://").map(|i| i + 3) else {
-        return url.to_string();
-    };
-    let end = url[i..].find(['/', '?']).map_or(url.len(), |e| i + e);
-    match url[i..end].rsplit_once('@') {
-        Some((ui, _)) if ui.contains(':') => {
-            let user = ui.split_once(':').map_or(ui, |(u, _)| u);
-            format!("{}{user}:***{}", &url[..i], &url[i + ui.len()..])
-        }
-        _ => url.to_string(),
+/// `url` as shown in an error: without its userinfo, and without its query, which may hold a key.
+fn shown(url: &str) -> String {
+    let url = without_userinfo(url);
+    match url.split_once('?') {
+        Some((head, _)) => format!("{head}?..."),
+        None => url.into_owned(),
     }
 }
 
@@ -154,13 +149,17 @@ fn validate(url: &str, why: impl Fn(&str) -> String) -> Result<(), String> {
 }
 
 fn parse(url: &str) -> Result<Target, String> {
-    validate(url, |w| format!("parse {:?}: {w}", mask_password(url)))?;
+    validate(url, |w| format!("parse {:?}: {w}", shown(url)))?;
     let no_fragment = url.split('#').next().unwrap_or(url);
     let (scheme, rest) = split_scheme(no_fragment);
     let tls = match scheme.as_str() {
         "https" => true,
         "http" => false,
-        _ => return Err(format!("unsupported protocol scheme {scheme:?}")),
+        // With userinfo and no scheme, the user name reads as one.
+        _ => {
+            let scheme = split_scheme(&without_userinfo(url)).0;
+            return Err(format!("unsupported protocol scheme {scheme:?}"));
+        }
     };
     let (rest, query) = split_query(rest);
     let no_host = || "no host in the URL".to_string();
@@ -175,7 +174,7 @@ fn parse(url: &str) -> Result<Target, String> {
     }
     let (host, port) = proxy_env::split_url_host(authority);
     if host.is_empty() {
-        return Err(format!("no host in {url:?}"));
+        return Err(format!("no host in {:?}", shown(url)));
     }
     let (host, host_header) = unescape_zone(host, authority);
     let port_text = port.to_string();
@@ -322,7 +321,7 @@ fn remove_dot_segments(base: &str, reference: &str) -> String {
 /// "failed to parse Location header" error.
 fn resolve(base: &Target, location: &str) -> Result<String, String> {
     validate(location, |w| {
-        format!("failed to parse Location header {location:?}: {w}")
+        format!("failed to parse Location header {:?}: {w}", shown(location))
     })?;
     let loc = location.split('#').next().unwrap_or(location);
     let (scheme, rest) = split_scheme(loc);
@@ -584,30 +583,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> VirtualSocket for Wrap<S> 
     }
 }
 
-/// TLS to an `https://` proxy with the platform roots (before CONNECT).
-async fn tls_to_proxy(
-    tcp: tokio::net::TcpStream,
-    host: &str,
-) -> Result<pingora::tls::ClientTlsStream<tokio::net::TcpStream>, String> {
-    use pingora::tls::{
-        ClientConfig, CryptoProvider, RootCertStore, ServerName, TlsConnector, version,
-    };
-    pingora::tls::install_default_crypto_provider();
-    let mut roots = RootCertStore::empty();
-    pingora::tls::load_platform_certs_incl_env_into_store(&mut roots).map_err(|e| e.to_string())?;
-    let provider = CryptoProvider::get_default().ok_or("no TLS crypto provider")?;
-    let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&version::TLS12, &version::TLS13])
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-    TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// Opens the connection to `host:port` through `p`: SOCKS5 or `CONNECT`, over TLS first when
 /// the proxy is an `https://` one.
 async fn dial_tunnel(p: &ProxyUrl, host: &str, port: u16, ua: &str) -> Result<Stream, String> {
@@ -637,9 +612,13 @@ async fn dial_tunnel(p: &ProxyUrl, host: &str, port: u16, ua: &str) -> Result<St
     }
     let t = (host, port, target.as_str());
     if p.scheme == "https" {
-        let mut tls = tls_to_proxy(tcp, &p.host)
-            .await
-            .map_err(|e| format!("connect to proxy: {e}"))?;
+        let mut tls = proxy_env::tls_to_proxy(tcp, &p.host).await.map_err(|e| {
+            let hint = match proxy_env::seen_instead_of_tls(&e) {
+                Some(_) => "; if the proxy speaks plain HTTP, write http:// in its address",
+                None => "",
+            };
+            format!("connect to proxy: {e}{hint}")
+        })?;
         open(&mut tls, socks, p, t, &proxy_addr, ua).await?;
         Ok(VirtualSocketStream::new(Box::new(Wrap(tls))).into())
     } else {
@@ -668,10 +647,10 @@ async fn once(
         c.get_http_session(&p).await
     })
     .await?;
-    // Whatever is left of the one deadline the whole exchange shares.
-    let timeout = deadline
-        .saturating_duration_since(tokio::time::Instant::now())
-        .max(Duration::from_millis(1));
+    // Behind the one deadline the whole exchange shares: the timer of the connection is coarse and may fire a
+    // little early, and the caller's own one is to report the deadline.
+    let timeout =
+        deadline.saturating_duration_since(tokio::time::Instant::now()) + Duration::from_secs(1);
     s.set_read_timeout(Some(timeout));
     s.set_write_timeout(Some(timeout));
     let uri = t.request_target();
@@ -790,7 +769,6 @@ pub async fn request_via(
     for _ in 0..10 {
         let in_body = std::sync::atomic::AtomicBool::new(false);
         let fut = once(&method, &url, ua, &o, proxies, deadline, &in_body);
-        // The connection's own read timeout is the time left to the same deadline, so either timer can fire first.
         // An error that arrives at or after the deadline is the deadline, whichever one reported it.
         let outcome = match tokio::time::timeout_at(deadline, fut).await {
             Ok(Err(_)) if tokio::time::Instant::now() >= deadline => Err(()),
@@ -809,7 +787,7 @@ pub async fn request_via(
             Err(()) => {
                 return Err(format!(
                     "{op} {:?}: context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
-                    mask_password(&url)
+                    shown(&url)
                 ));
             }
         };
@@ -841,7 +819,7 @@ pub async fn request_via(
     }
     Err(format!(
         "{op} {:?}: stopped after 10 redirects",
-        mask_password(&last)
+        shown(&last)
     ))
 }
 
@@ -1063,15 +1041,21 @@ mod tests {
     }
 
     #[test]
-    fn errors_never_show_the_password() {
-        assert_eq!(
-            mask_password("https://u:secret@h/p?q=@"),
-            "https://u:***@h/p?q=@"
-        );
-        assert_eq!(mask_password("https://tok@h/p"), "https://tok@h/p");
-        assert_eq!(mask_password("https://h/a@b:c"), "https://h/a@b:c");
-        let e = parse("http://u:s%zzret@h/").err().unwrap();
-        assert!(!e.contains("s%zzret") && e.contains("u:***@h"), "{e}");
+    fn errors_never_show_the_userinfo_or_the_query() {
+        for url in [
+            "http://bob:s%zzret@h/?license_key=s3cret",
+            "http://bob:s3cret@:80/",
+            "bob:s3cret@h",
+            "http://bob@h:99x/",
+        ] {
+            let e = parse(url).err().unwrap();
+            for secret in ["bob", "s3cret", "zzret"] {
+                assert!(!e.contains(secret), "{url}: {e}");
+            }
+        }
+        let base = parse("http://h/").unwrap();
+        let e = resolve(&base, "//bob:s3cret@h:9x/").unwrap_err();
+        assert!(!e.contains("bob") && !e.contains("s3cret"), "{e}");
     }
 
     #[test]
@@ -1664,6 +1648,32 @@ mod tests {
         let e = get_via("http://example.invalid/", &pc).unwrap_err();
         assert!(
             e.starts_with("refusing to use HTTP_PROXY value in CGI environment"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_proxy_at_an_https_address_is_named_in_the_error() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
+                let _ = std::io::Write::write_all(&mut s, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let p = ProxyUrl {
+            scheme: "https".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: None,
+        };
+        let e = dial_tunnel(&p, "lists.example", 443, "t/1")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            e.starts_with("connect to proxy: ") && e.ends_with("write http:// in its address"),
             "{e}"
         );
     }

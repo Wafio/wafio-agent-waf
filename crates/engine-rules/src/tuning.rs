@@ -3,9 +3,14 @@
 //! A rule's `skip_crs` list is not read, and a rule scoped to the engine `crs` changes nothing but its `scan_mode`.
 
 use crate::custom_rules::{
-    RequestRuleContext, conditions_hold, evaluate_condition, names_body, sorted_by_priority,
+    RequestRuleContext, conditions_hold, exemption_condition, hold_in_runs, names_body,
+    sorted_by_priority,
 };
-use crate::custom_rules_v2::{TuningEffect, TuningPlan, TuningRule, TuningScope};
+use std::collections::BTreeSet;
+
+use crate::custom_rules_v2::{
+    FieldSkip, TuningEffect, TuningPlan, TuningRule, TuningScope, TuningTarget,
+};
 use crate::parsed_body::RuleBody;
 
 fn lower_trim(s: &str) -> String {
@@ -36,18 +41,31 @@ pub fn compute_tuning_plan(rules: &[TuningRule], ctx: &RequestRuleContext) -> Op
         if lower_trim(&r.engine) == "crs" {
             // A rule scoped to the retired engine skips nothing here.
             eff.skip_semantic.clear();
+            eff.skip_semantic_in_target.clear();
             eff.action.clear();
             eff.weaken = None;
         }
-        plan = Some(merge_effect_into_plan(plan, &eff));
+        plan = Some(merge_effect_into_plan(plan, &eff, &r.target));
     }
     plan
 }
 
 /// Merges an effect into the plan (scan_mode ignored).
-pub fn merge_effect_into_plan(plan: Option<TuningPlan>, effect: &TuningEffect) -> TuningPlan {
+pub fn merge_effect_into_plan(
+    plan: Option<TuningPlan>,
+    effect: &TuningEffect,
+    target: &TuningTarget,
+) -> TuningPlan {
     let mut plan = plan.unwrap_or_default();
     merge_semantic_skips(&mut plan, effect);
+    let engines = effect.skip_semantic_in_target.iter();
+    let engines: BTreeSet<String> = engines.map(|key| lower_trim(key)).collect();
+    if !engines.is_empty() && matches!(lower_trim(&target.match_).as_str(), "" | "exact") {
+        plan.field_skips.push(FieldSkip {
+            components: target.components.clone(),
+            engines,
+        });
+    }
     plan
 }
 
@@ -56,7 +74,10 @@ pub(crate) fn scope_matches(s: &TuningScope, ctx: &RequestRuleContext) -> bool {
         return true;
     }
     let or = lower_trim(&s.logic) == "or";
-    let (hit, read) = conditions_hold(&s.conditions, or, ctx, |c| evaluate_condition(c, ctx));
+    let goes_on = or && s.conditions.len() > 1;
+    let (hit, read) = hold_in_runs(false, goes_on, |run| {
+        conditions_hold(&s.conditions, or, ctx, |c| exemption_condition(c, ctx, run))
+    });
     // A tuning rule exempts: not on the body after a rule went without a test of it for lack of budget,
     // and not on what a body says that was left unread for lack of room.
     let after_spent = s.conditions.iter().any(|c| names_body(&c.field))

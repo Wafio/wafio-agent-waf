@@ -3,6 +3,9 @@
 //! one test: the secret is process-wide.
 
 use wafio_agent_pages::challenge::*;
+use wafio_agent_pages::challenge_handler::{
+    ChallengeReason, ChallengeRequest, challenge_if_required,
+};
 use wafio_agent_pages::crypto::{hmac_sha256, sha256};
 
 const NOW: i64 = 1_800_000_000;
@@ -55,9 +58,29 @@ fn empty_secret_key_is_keyed_by_the_instance_secret() {
         !verify_challenge_cookie("", b"", &own, NOW + 7200),
         "still expires"
     );
-    // Tokens follow the same key.
-    let t = issue_pow_token("", b"", 12, NOW).unwrap();
-    assert!(check_pow_token("", b"", &t, NOW).is_some());
+    // The token of a check page follows the same key.
+    let cfg = ChallengeSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    let req = ChallengeRequest {
+        accept: b"text/html",
+        ..Default::default()
+    };
+    let page = challenge_if_required(
+        &req,
+        Some(&cfg),
+        b"8.8.8.8",
+        ChallengeReason::BotGate,
+        None,
+        NOW,
+    )
+    .unwrap();
+    let page = String::from_utf8(page.body).unwrap();
+    let t = page.split(r#"name="token" value=""#).nth(1).unwrap();
+    let t = t.split('"').next().unwrap().as_bytes();
+    assert!(check_pow_token("", b"", t, NOW).is_some());
+    assert!(check_pow_token("abc", b"", t, NOW).is_none());
     // Agents sharing a configured secret still accept each other's cookies; the instance cookie is
     // not valid under it.
     assert!(verify_challenge_cookie(

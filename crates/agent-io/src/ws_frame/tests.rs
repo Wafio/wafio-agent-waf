@@ -150,35 +150,37 @@ async fn pong_write_timeout_is_sticky_for_writes() {
     );
 }
 
+/// A stream half whose writes fail.
+struct Unwritable;
+impl tokio::io::AsyncWrite for Unwritable {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// A pong write I/O error does not end the read either; it stays the write side's sticky error.
 #[tokio::test]
 async fn pong_io_error_keeps_reading() {
-    struct Broken;
-    impl tokio::io::AsyncWrite for Broken {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            _: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
     let mut raw = client_frame(true, OP_PING, b"p");
     raw.extend(client_frame(true, OP_TEXT, b"hi"));
     let server = WsConnection::new(
-        Box::new(tokio::io::join(std::io::Cursor::new(raw), Broken)),
+        Box::new(tokio::io::join(std::io::Cursor::new(raw), Unwritable)),
         true,
         Vec::new(),
     );
@@ -708,5 +710,70 @@ async fn a_pong_frame_is_read_and_dropped() {
     assert_eq!(
         server.next_data_message().await.unwrap(),
         (OP_TEXT, b"after".to_vec())
+    );
+}
+
+/// A stream that hands out at most `piece` bytes a read.
+struct Pieces {
+    data: Vec<u8>,
+    at: usize,
+    piece: usize,
+}
+
+impl tokio::io::AsyncRead for Pieces {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let end = self
+            .data
+            .len()
+            .min(self.at + self.piece.min(buf.remaining()));
+        buf.put_slice(&self.data[self.at..end]);
+        self.at = end;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn the_read_buffer_does_not_grow_with_the_frames_read() {
+    let mut raw = client_frame(true, OP_PONG, b"abc");
+    for _ in 0..4000 {
+        raw.extend(client_frame(true, OP_PONG, &[0u8; 125]));
+    }
+    raw.extend(client_frame(true, OP_TEXT, b"end"));
+    for piece in [7, 133, 4105, 8192] {
+        let pieces = Pieces {
+            data: raw.clone(),
+            at: 0,
+            piece,
+        };
+        let stream = tokio::io::join(pieces, tokio::io::sink());
+        let server = WsConnection::new(Box::new(stream), true, Vec::new());
+        assert_eq!(
+            server.next_data_message().await.unwrap(),
+            (OP_TEXT, b"end".to_vec()),
+            "piece {piece}"
+        );
+        let held = server.reader.lock().await.buffer.len();
+        assert!(held <= 8192 + 125, "piece {piece}: {held} bytes held");
+    }
+}
+
+#[tokio::test]
+async fn a_read_limit_is_reported_when_the_close_frame_cannot_be_written() {
+    let server = WsConnection::new(
+        Box::new(tokio::io::join(
+            std::io::Cursor::new(client_frame(true, OP_BINARY, b"too long")),
+            Unwritable,
+        )),
+        true,
+        Vec::new(),
+    );
+    server.set_max_message_bytes(4);
+    assert_eq!(
+        server.next_data_message().await.unwrap_err(),
+        WsError::ReadLimit
     );
 }

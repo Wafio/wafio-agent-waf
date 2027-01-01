@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::TcpListener as StdListener;
 use std::os::fd::RawFd;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use pingora::connectors::TransportConnector;
@@ -11,17 +12,22 @@ use pingora::connectors::http::Connector;
 use wafio_agent_pages::challenge_handler::CaptchaVerifier;
 use wafio_agent_pages::goodbot::VerifiedBotChecker;
 use wafio_agent_pages::iprep::ReputationChecker;
+use wafio_engine_api::BotModel;
 
+use crate::answer_room::AnswerRoom;
+use crate::body_reader::BODIES;
 use crate::cache::{CacheHost, CacheLimits, valid_app_id};
 use crate::cert_store::CertBook;
 use crate::config::{AppSpec, Route, TlsSite, build_route};
+use crate::connections::{ConnectionReport, Connections, automatic, open_file_room};
 use crate::decision::DecisionSink;
 use crate::edge_stats::{CompressionCounters, EdgeStats};
 use crate::https::{RedirectTarget, TLS_HANDSHAKE_TIMEOUT};
 use crate::listeners::{ROUTE_DRAIN_GRACE, RouteManager, RouteSpec, Serves};
-use crate::route::CONNECTION_LIMIT;
 use crate::spool::{BodySpool, Spool};
 use crate::static_files::{DISK_DEADLINE, DiskGate};
+use crate::websocket::WsSessions;
+use wafio_agent_io::shared_room::{MESSAGES, SharedRoom};
 
 /// Process-wide dependencies, set once at start.
 pub struct ProxyOptions {
@@ -31,6 +37,11 @@ pub struct ProxyOptions {
     pub ip_rep: Option<Arc<ReputationChecker>>,
     /// Search-engine crawler ranges (the binary refreshes it and loads `Bundle.GoodBotCIDRs`).
     pub good_bots: Option<Arc<VerifiedBotChecker>>,
+    /// The bot score (the engine's `new_bot_model`); `None` = no request is scored.
+    pub bot_model: Option<Arc<dyn BotModel>>,
+    /// Whether the published crawler addresses are current. Only then does the score hear that a
+    /// client with a crawler's name is not the crawler; the binary keeps it.
+    pub crawler_lists_current: Arc<AtomicBool>,
     /// Turnstile / hCaptcha siteverify client, called on a blocking thread;
     /// `None` = every CAPTCHA token fails verification.
     pub captcha: Option<Arc<dyn CaptchaVerifier + Send + Sync>>,
@@ -40,7 +51,9 @@ pub struct ProxyOptions {
     pub drain_timeout: Duration,
     /// How long a client of an HTTPS listener has for its first TLS record and the handshake.
     pub tls_handshake_timeout: Duration,
-    /// Connections one listener serves at once; more are closed (a plain listener answers 503).
+    /// The automatic number of connections the whole agent holds at once, the one in force until
+    /// [`Proxy::set_connection_limit`] sets another: by the memory of the host unless set. The open
+    /// files of the process bound both.
     pub connection_limit: usize,
     /// Blocking threads that the folders of static files may use at once (twice the workers, at
     /// least 8, unless set). A request that finds none free for 100 ms goes to the application.
@@ -59,11 +72,13 @@ impl ProxyOptions {
             decisions,
             ip_rep: None,
             good_bots: None,
+            bot_model: None,
+            crawler_lists_current: Arc::default(),
             captcha: None,
             inherited: HashMap::new(),
             drain_timeout: ROUTE_DRAIN_GRACE,
             tls_handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
-            connection_limit: CONNECTION_LIMIT,
+            connection_limit: automatic(crate::cache::host_memory()),
             disk_slots: DiskGate::default_slots(),
             cache: None,
             body_spool: None,
@@ -76,13 +91,25 @@ pub(crate) struct Shared {
     pub decisions: DecisionSink,
     pub ip_rep: Option<Arc<ReputationChecker>>,
     pub good_bots: Option<Arc<VerifiedBotChecker>>,
+    pub bot_model: Option<Arc<dyn BotModel>>,
+    pub crawler_lists_current: Arc<AtomicBool>,
     pub captcha: Option<Arc<dyn CaptchaVerifier + Send + Sync>>,
     pub connector: Connector,
     pub transport: TransportConnector,
+    pub ws_sessions: WsSessions,
+    pub ws_messages: Arc<SharedRoom>,
+    /// The memory for request bodies while they arrive and until they are handed on.
+    pub bodies: Arc<SharedRoom>,
+    /// The open connections of every listener.
+    pub connections: Arc<Connections>,
     /// The certificates of every TLS listener, by app.
     pub book: Arc<CertBook>,
     /// What the edge parts of each app count.
     pub edge: EdgeStats,
+    /// The room for answers in memory.
+    pub answers: AnswerRoom,
+    /// The room for answers that a rule of their path rewrites.
+    pub rewritten: AnswerRoom,
     /// The blocking threads the folders of static files and the cache share.
     pub disk: DiskGate,
     /// The blocking threads that look for the index files of FastCGI sites. They have a gate of
@@ -93,6 +120,23 @@ pub(crate) struct Shared {
     pub cache: Option<Arc<CacheHost>>,
     /// Where request bodies too long for memory go.
     pub spool: Option<Arc<Spool>>,
+    /// The apps it was logged for that nobody is challenged behind their proxy.
+    pub unchallenged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The apps it was logged for that a trusted proxy sends no X-Forwarded-Proto.
+    pub scheme_unsaid: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The apps it was logged for that X-Forwarded-For and X-Real-IP name different clients.
+    pub real_ip_disagreed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When it was last logged for an app that the visitors' addresses are hidden from the score.
+    pub addresses_hidden: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+}
+
+impl Shared {
+    /// Whether an answer that keeps its memory soon keeps others from theirs.
+    pub(crate) fn answers_are_scarce(&self) -> bool {
+        self.answers.is_scarce()
+            || self.rewritten.is_scarce()
+            || self.cache.as_ref().is_some_and(|c| c.is_scarce())
+    }
 }
 
 pub struct Proxy {
@@ -114,15 +158,31 @@ impl Proxy {
             decisions: opts.decisions,
             ip_rep: opts.ip_rep,
             good_bots: opts.good_bots,
+            bot_model: opts.bot_model,
+            crawler_lists_current: opts.crawler_lists_current,
             captcha: opts.captcha,
             connector: Connector::new(None),
             transport: TransportConnector::new(None),
+            ws_sessions: WsSessions::default(),
+            ws_messages: SharedRoom::new(MESSAGES),
+            bodies: SharedRoom::new(BODIES),
+            connections: Connections::new(
+                opts.connection_limit,
+                crate::cache::host_memory().unwrap_or(0),
+                open_file_room(),
+            ),
             book: Arc::default(),
             edge: EdgeStats::default(),
             disk: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
             site_roots: DiskGate::new(opts.disk_slots, DISK_DEADLINE),
             cache: opts.cache,
             spool: opts.body_spool.map(Spool::new),
+            answers: AnswerRoom::default(),
+            rewritten: AnswerRoom::default(),
+            unchallenged: Default::default(),
+            scheme_unsaid: Default::default(),
+            real_ip_disagreed: Default::default(),
+            addresses_hidden: Default::default(),
         });
         Proxy {
             shared: shared.clone(),
@@ -130,7 +190,6 @@ impl Proxy {
                 shared,
                 opts.drain_timeout,
                 opts.tls_handshake_timeout,
-                opts.connection_limit,
                 opts.inherited,
             ),
         }
@@ -149,7 +208,8 @@ impl Proxy {
         let mut addresses = HashSet::new();
         let mut proxy_cfgs = Vec::new();
         let mut https: BTreeMap<String, Vec<(Arc<Route>, TlsSite)>> = BTreeMap::new();
-        let mut redirects: BTreeMap<String, HashMap<String, RedirectTarget>> = BTreeMap::new();
+        let mut redirects: BTreeMap<String, (HashMap<String, RedirectTarget>, Vec<_>)> =
+            BTreeMap::new();
         for app in &apps {
             let mut route = build_route(app).map_err(|e| {
                 tracing::warn!("[waf-agent] {e}");
@@ -173,7 +233,8 @@ impl Proxy {
                     return Err("invalid TLS site settings".into());
                 };
                 if let Some(address) = &site.redirect_listen {
-                    let hosts = redirects.entry(address.clone()).or_default();
+                    let (hosts, proxies) = redirects.entry(address.clone()).or_default();
+                    proxies.push(route.proxy_config.clone());
                     let target = RedirectTarget {
                         port,
                         app_id: app.app_id.clone(),
@@ -218,10 +279,14 @@ impl Proxy {
             address,
             serves: Serves::Tls(sites),
         }));
-        specs.extend(redirects.into_iter().map(|(address, hosts)| RouteSpec {
-            address,
-            serves: Serves::Redirect(hosts),
-        }));
+        specs.extend(
+            redirects
+                .into_iter()
+                .map(|(address, (hosts, proxies))| RouteSpec {
+                    address,
+                    serves: Serves::Redirect(hosts, proxies),
+                }),
+        );
         self.manager.apply(specs)?;
         if let Some(host) = &self.shared.cache {
             let limits: Vec<CacheLimits> = apps
@@ -238,6 +303,16 @@ impl Proxy {
             .edge
             .retain(&apps.iter().map(|a| a.app_id.as_str()).collect());
         Ok(())
+    }
+
+    /// The number of connections a bundle sets for the whole agent; `None` = automatic. Nothing
+    /// that is open is closed by it: new connections end waiting ones until the number is reached.
+    pub fn set_connection_limit(&self, own: Option<usize>) {
+        self.shared.connections.set_limit(own);
+    }
+
+    pub fn connection_report(&self) -> ConnectionReport {
+        self.shared.connections.report()
     }
 
     /// What the compression of `app_id` did over the last hour; `None` for an app that never

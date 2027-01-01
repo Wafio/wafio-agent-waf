@@ -197,7 +197,10 @@ async fn fastcgi_and_http_backends_stand_side_by_side() {
     // The pool of a path is closed with its route.
     assert_eq!(perl_calls.open.load(Ordering::SeqCst), 1);
     h.proxy.apply(vec![]).unwrap();
-    settle().await;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while perl_calls.open.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < end {
+        settle().await;
+    }
     assert_eq!(perl_calls.open.load(Ordering::SeqCst), 0);
 }
 

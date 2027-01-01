@@ -1,15 +1,27 @@
-//! Decisions go into a bounded queue (1024) without blocking the request path; a full queue
-//! drops and counts it in the metrics. A single drainer sends them over the live stream and
-//! drops them silently while no stream is up.
+//! Decisions go into a bounded queue (1280 places; blocks fill at most 1150 and other decisions
+//! at most 1024, so a flood of one kind leaves room for the other) without blocking the request
+//! path; a full queue drops and counts it in the metrics. A single drainer sends them over the
+//! live stream and drops them silently while no stream is up.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use wafio_proto::v1::WafDecisionEvent;
 
 /// Capacity of the decision queue.
-pub const TELEMETRY_QUEUE_CAP: usize = 1024;
+pub const TELEMETRY_QUEUE_CAP: usize = 1280;
+// The most places each kind fills at once.
+const BLOCK_PLACES: usize = 1150;
+const OTHER_PLACES: usize = 1024;
+
+/// A queued decision and the place of its kind, free again once it is taken.
+pub(crate) type Queued = (WafDecisionEvent, OwnedSemaphorePermit);
+
+// What the control plane takes of the bot fields.
+const MAX_BOT_SIGNS_BYTES: usize = 1024;
+const MAX_GOOD_BOT_CHARS: usize = 100;
+const MAX_REQUEST_ID_CHARS: usize = 10;
 
 /// One WAF decision. Request data is raw bytes; it is made valid UTF-8
 /// only where it crosses into proto.
@@ -47,6 +59,19 @@ pub struct DecisionEvent {
     pub coverage: Vec<u8>,
     /// The HTTP status the client received; 0 = not recorded.
     pub status: i64,
+    /// The points of the bot score; 0 = no sign counted, or no score.
+    pub bot_score: i64,
+    /// The signs seen, comma-separated; one without points only records.
+    pub bot_signs: Vec<u8>,
+    /// The name of the good bot entry that matched; empty = none.
+    pub good_bot: Vec<u8>,
+    /// The ID on the block page or check page; empty = none.
+    pub request_id: Vec<u8>,
+    /// The request carried a session cookie.
+    pub signed_in: bool,
+    /// The refused fields of the body, and the engines that refuse them; empty when that is not known.
+    pub tuning_components: Vec<String>,
+    pub tuning_engines: Vec<String>,
 }
 
 /// Credential redaction applied to every decision before it leaves the agent. Must clear
@@ -78,14 +103,18 @@ pub(crate) struct Telemetry {
     pub(crate) send_fail: AtomicU64,
     last_warn: AtomicI64,
     last_drop: AtomicU64,
-    tx: mpsc::Sender<WafDecisionEvent>,
-    pub(crate) rx: Mutex<Option<mpsc::Receiver<WafDecisionEvent>>>,
+    block_places: Arc<Semaphore>,
+    other_places: Arc<Semaphore>,
+    tx: mpsc::Sender<Queued>,
+    pub(crate) rx: Mutex<Option<mpsc::Receiver<Queued>>>,
 }
 
 impl Telemetry {
     pub(crate) fn new() -> Self {
         let (tx, rx) = mpsc::channel(TELEMETRY_QUEUE_CAP);
         Telemetry {
+            block_places: Arc::new(Semaphore::new(BLOCK_PLACES)),
+            other_places: Arc::new(Semaphore::new(OTHER_PLACES)),
             decisions: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -118,7 +147,16 @@ impl Telemetry {
         if block {
             self.blocks.fetch_add(1, Ordering::Relaxed);
         }
-        if self.tx.try_send(out).is_err() {
+        let places = if block {
+            &self.block_places
+        } else {
+            &self.other_places
+        };
+        let queued = places
+            .clone()
+            .try_acquire_owned()
+            .is_ok_and(|place| self.tx.try_send((out, place)).is_ok());
+        if !queued {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             self.warn_about_drops();
         }
@@ -190,11 +228,33 @@ pub fn to_proto(ev: DecisionEvent) -> WafDecisionEvent {
         payload_type: replace_invalid_utf8(&ev.payload_type),
         coverage: replace_invalid_utf8(&ev.coverage),
         match_source_exact: ev.match_source_exact,
+        bot_score: clamp_i32(ev.bot_score),
+        bot_signs: whole_items(replace_invalid_utf8(&ev.bot_signs), MAX_BOT_SIGNS_BYTES),
+        good_bot: replace_invalid_utf8(&ev.good_bot)
+            .chars()
+            .take(MAX_GOOD_BOT_CHARS)
+            .collect(),
+        request_id: replace_invalid_utf8(&ev.request_id)
+            .chars()
+            .take(MAX_REQUEST_ID_CHARS)
+            .collect(),
+        signed_in: ev.signed_in,
+        tuning_components: ev.tuning_components,
+        tuning_engines: ev.tuning_engines,
     };
     if out.ts_unix == 0 {
         out.ts_unix = crate::timestamp::Timestamp::from_system(std::time::SystemTime::now()).unix;
     }
     out
+}
+
+/// The leading items of a comma-separated list that fit in `max` bytes.
+fn whole_items(mut list: String, max: usize) -> String {
+    if list.len() > max {
+        let end = list.as_bytes()[..=max].iter().rposition(|&c| c == b',');
+        list.truncate(end.unwrap_or(0));
+    }
+    list
 }
 
 /// Each run of invalid bytes becomes one U+FFFD (Rust's `from_utf8_lossy` writes one per
@@ -322,7 +382,58 @@ mod tests {
         );
         let s = t.stats();
         assert_eq!(s.decisions, (TELEMETRY_QUEUE_CAP + 50) as u64);
-        assert_eq!(s.dropped, 50);
+        assert_eq!(s.dropped, (TELEMETRY_QUEUE_CAP - OTHER_PLACES + 50) as u64);
+    }
+
+    #[test]
+    fn a_queue_full_of_other_decisions_still_takes_blocks_in_order() {
+        let t = Telemetry::new();
+        for i in 0..TELEMETRY_QUEUE_CAP {
+            t.emit(ev(&format!("/{i}"), "allow"));
+        }
+        t.emit(ev("/block", "block"));
+        t.emit(ev("/late", "allow"));
+        let mut rx = t.rx.lock().unwrap().take().unwrap();
+        let got: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(e, _)| e.uri)
+            .collect();
+        assert_eq!(got.len(), OTHER_PLACES + 1);
+        assert_eq!((got[0].as_str(), got[1].as_str()), ("/0", "/1"));
+        assert_eq!(got.last().unwrap(), "/block");
+    }
+
+    #[test]
+    fn a_queue_full_of_blocks_still_takes_other_decisions() {
+        let t = Telemetry::new();
+        for i in 0..TELEMETRY_QUEUE_CAP {
+            t.emit(ev(&format!("/{i}"), "block"));
+        }
+        t.emit(ev("/other", "allow"));
+        let mut rx = t.rx.lock().unwrap().take().unwrap();
+        let got: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(e, _)| e.uri)
+            .collect();
+        assert_eq!(got.len(), BLOCK_PLACES + 1);
+        assert_eq!(got.last().unwrap(), "/other");
+    }
+
+    #[test]
+    fn the_bot_fields_go_out_capped() {
+        let mut e = ev("/a", "block");
+        e.bot_score = 150;
+        e.bot_signs = "test.sign:50,".repeat(100).into_bytes();
+        e.good_bot = "é".repeat(200).into_bytes();
+        e.request_id = b"abcdefghij-and-more".to_vec();
+        e.signed_in = true;
+        e.tuning_components = vec!["json:/posts/*/content".into()];
+        e.tuning_engines = vec!["cmd".into(), "xss".into()];
+        let out = to_proto(e);
+        assert_eq!((out.bot_score, out.signed_in), (150, true));
+        assert_eq!(out.tuning_components, ["json:/posts/*/content"]);
+        assert_eq!(out.tuning_engines, ["cmd", "xss"]);
+        assert_eq!(out.bot_signs, vec!["test.sign:50"; 78].join(","));
+        assert_eq!(out.good_bot, "é".repeat(100));
+        assert_eq!(out.request_id, "abcdefghij");
     }
 
     #[test]

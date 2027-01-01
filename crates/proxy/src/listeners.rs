@@ -9,20 +9,71 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{TcpListener as StdListener, ToSocketAddrs};
+use std::net::{IpAddr, TcpListener as StdListener, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pingora::protocols::GetSocketDigest;
 use pingora::protocols::l4::listener::Listener as L4Listener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use wafio_agent_io::client_ip::tcp_peer_address;
+use wafio_domain::ProxyConfig;
 
 use crate::cert_store::CertBook;
 use crate::config::{Route, TlsSite};
-use crate::https::{RedirectTable, RedirectTarget, TlsListener, prepare_certificates, serve_tls};
+use crate::connections::Connections;
+use crate::https::{
+    NoHandshake, RedirectTable, RedirectTarget, TlsListener, prepare_certificates, serve_tls,
+};
 use crate::proxy::Shared;
 use crate::route::{PlainSite, RouteApp, serve_connection, serve_redirect};
+
+/// The bytes of an answer that wait in the kernel, not yet sent, for one client. Without a limit
+/// each client that does not read holds megabytes there.
+const UNSENT: usize = 32 << 10;
+/// The same for a client whose segments are longer than half of [`UNSENT`], as they are between two
+/// programs on one machine: 64 KiB. Sent in parts of a segment, an answer leaves such a client now and
+/// then with a receive window of 4 KiB for good, and the kernel then sends 20 KB a second.
+const UNSENT_LONG_SEGMENTS: usize = 128 << 10;
+/// The socket option of it, which `nix` has no name for.
+#[derive(Clone, Copy)]
+struct UnsentLimit;
+#[allow(unsafe_code)]
+mod unsent_limit {
+    use nix::libc::{self, IPPROTO_TCP, TCP_NOTSENT_LOWAT};
+    use nix::sys::socket::sockopt::SetUsize;
+
+    use super::UnsentLimit;
+
+    nix::setsockopt_impl!(UnsentLimit, IPPROTO_TCP, TCP_NOTSENT_LOWAT, usize, SetUsize);
+    #[cfg(test)]
+    nix::getsockopt_impl!(
+        UnsentLimit,
+        IPPROTO_TCP,
+        TCP_NOTSENT_LOWAT,
+        u32,
+        nix::sys::socket::sockopt::GetStruct<u32>
+    );
+}
+
+/// Limits a listener to [`UNSENT`]. Its connections inherit that, the first ones too when it is set
+/// before the socket listens: they come before they are accepted.
+fn limit_unsent(listener: &impl std::os::fd::AsFd) {
+    let _ = nix::sys::socket::setsockopt(listener, UnsentLimit, &UNSENT);
+}
+
+/// Gives the connection `socket` more unsent bytes than the listener's, where its segments are long.
+#[allow(unsafe_code)]
+fn allow_long_segments(socket: RawFd) {
+    use nix::sys::socket::{getsockopt, setsockopt, sockopt::TcpMaxSeg};
+    // SAFETY: the descriptor belongs to the stream that the caller still holds, so it is open.
+    let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(socket) };
+    if getsockopt(&socket, TcpMaxSeg).is_ok_and(|segment| segment as usize > UNSENT / 2) {
+        let _ = setsockopt(&socket, UnsentLimit, &UNSENT_LONG_SEGMENTS);
+    }
+}
 
 /// How long the connections of a retired route may drain.
 pub const ROUTE_DRAIN_GRACE: Duration = Duration::from_secs(30);
@@ -37,28 +88,14 @@ pub enum Serves {
     App(Arc<Route>),
     /// Every app that names this address as its HTTPS listener.
     Tls(Vec<(Arc<Route>, TlsSite)>),
-    /// A plain listener that sends these host names to HTTPS.
-    Redirect(HashMap<String, RedirectTarget>),
+    /// A plain listener that sends these host names to HTTPS, with the proxy settings of their apps.
+    Redirect(HashMap<String, RedirectTarget>, Vec<ProxyConfig>),
 }
 
 pub struct RouteSpec {
     /// `listen_host:listen_port` (an IPv6 host in brackets); also the key a reload hands sockets over by.
     pub address: String,
     pub serves: Serves,
-}
-
-/// `Route::listener_limits`.
-type Limits = (i64, i64, usize);
-
-impl Serves {
-    /// The limits and timeouts a plain listener cannot change in place. `None`: an HTTPS listener
-    /// takes them from its apps on every apply, and a redirect listener has none.
-    fn limits(&self) -> Option<Limits> {
-        match self {
-            Serves::App(route) => Some(route.listener_limits()),
-            Serves::Tls(_) | Serves::Redirect(_) => None,
-        }
-    }
 }
 
 /// What a live listener serves.
@@ -70,13 +107,6 @@ enum Served {
 }
 
 impl Served {
-    fn limits(&self) -> Option<Limits> {
-        match self {
-            Served::App(app) => Some(app.route().listener_limits()),
-            Served::Tls(_) | Served::Redirect(_) => None,
-        }
-    }
-
     fn routes(&self) -> Vec<Arc<Route>> {
         match self {
             Served::App(app) => vec![app.route()],
@@ -85,12 +115,22 @@ impl Served {
         }
     }
 
+    /// Whether every app on the listener lets `peer` name the client: a proxy in front.
+    fn trusts(&self, peer: IpAddr) -> bool {
+        let peer = tcp_peer_address(Some(peer));
+        match self {
+            Served::App(app) => app.route().proxy_config.may_supply_forwarded_headers(&peer),
+            Served::Tls(listener) => listener.trusts(&peer),
+            Served::Redirect(table) => table.trusts(&peer),
+        }
+    }
+
     fn is_kind_of(&self, serves: &Serves) -> bool {
         matches!(
             (self, serves),
             (Served::App(_), Serves::App(_))
                 | (Served::Tls(_), Serves::Tls(_))
-                | (Served::Redirect(_), Serves::Redirect(_))
+                | (Served::Redirect(_), Serves::Redirect(..))
         )
     }
 }
@@ -119,8 +159,6 @@ pub struct RouteManager {
     drain: Duration,
     /// The deadline of an HTTPS client's first record and handshake.
     handshake_timeout: Duration,
-    /// Connections one listener serves at once.
-    connection_limit: usize,
     inner: Mutex<Inner>,
 }
 
@@ -130,14 +168,12 @@ impl RouteManager {
         shared: Arc<Shared>,
         drain: Duration,
         handshake_timeout: Duration,
-        connection_limit: usize,
         inherited: HashMap<String, StdListener>,
     ) -> Self {
         RouteManager {
             shared,
             drain,
             handshake_timeout,
-            connection_limit,
             inner: Mutex::new(Inner {
                 live: HashMap::new(),
                 inherited,
@@ -191,17 +227,6 @@ impl RouteManager {
         if wanted.len() != specs.len() {
             return Err("duplicate listener in WAF bundle".into());
         }
-        // The limits and timeouts of a plain listener cannot change in place.
-        for spec in &specs {
-            if let Some(live) = inner.live.get(&spec.address)
-                && live.served.is_kind_of(&spec.serves)
-                && live.served.limits() != spec.serves.limits()
-            {
-                return Err(
-                    "route listener limits or timeouts changed; agent restart required".into(),
-                );
-            }
-        }
         // The certificates the apps bring are collected before anything binds or switches.
         let mut certificates = HashMap::new();
         for spec in &specs {
@@ -219,8 +244,17 @@ impl RouteManager {
                 continue;
             }
             let sock = match inner.inherited.remove(&spec.address) {
-                Some(s) => Ok((s, true)),
-                None => bind(&spec.address).map(|s| (s, false)),
+                Some(s) => {
+                    // An agent without the limit may have opened it.
+                    limit_unsent(&s);
+                    Ok((s, true))
+                }
+                None => bind(&spec.address, false)
+                    .or_else(|e| match e.kind() {
+                        io::ErrorKind::AddrInUse => bind_beside(&inner, &wanted, &spec.address, e),
+                        _ => Err(e),
+                    })
+                    .map(|s| (s, false)),
             };
             match sock {
                 Ok(s) => {
@@ -313,10 +347,11 @@ impl RouteManager {
         match serves {
             Serves::App(route) => Served::App(Arc::new(RouteApp::new(route, self.shared.clone()))),
             Serves::Tls(sites) => Served::Tls(Arc::new(TlsListener::new(sites, &self.shared))),
-            Serves::Redirect(hosts) => Served::Redirect(Arc::new(RedirectTable::new(
-                hosts,
-                self.shared.book.clone(),
-            ))),
+            Serves::Redirect(hosts, proxies) => {
+                let table = RedirectTable::new(hosts, self.shared.book.clone());
+                table.set_trusted(proxies);
+                Served::Redirect(Arc::new(table))
+            }
         }
     }
 
@@ -327,7 +362,10 @@ impl RouteManager {
             (Served::Tls(listener), Serves::Tls(sites)) => {
                 listener.set_sites(sites, &self.shared);
             }
-            (Served::Redirect(table), Serves::Redirect(hosts)) => table.set(hosts),
+            (Served::Redirect(table), Serves::Redirect(hosts, proxies)) => {
+                table.set(hosts);
+                table.set_trusted(proxies);
+            }
             _ => unreachable!("kinds checked above"),
         }
     }
@@ -341,7 +379,7 @@ impl RouteManager {
             served.clone(),
             rx,
             self.drain,
-            self.connection_limit,
+            self.shared.connections.clone(),
             self.handshake_timeout,
             ended,
         ));
@@ -434,7 +472,52 @@ fn close_listeners(sock: &StdListener) {
     let _ = nix::sys::socket::shutdown(sock.as_raw_fd(), nix::sys::socket::Shutdown::Read);
 }
 
-fn bind(addr: &str) -> io::Result<StdListener> {
+/// Binds an address whose port a listener of ours holds at another address, `0.0.0.0:80` for
+/// `127.0.0.1:80`, when that listener goes with this apply. Both have the port until it retires, so
+/// the port never refuses; a connection that waits in the queue of the socket that closes is reset.
+/// `in_use` when the port is held by anything that stays. A socket of this process keeps the shared
+/// port as long as it lives, and any process of the same user can then listen beside it: the agent
+/// needs a user of its own.
+fn bind_beside(
+    inner: &Inner,
+    wanted: &HashSet<String>,
+    addr: &str,
+    in_use: io::Error,
+) -> io::Result<StdListener> {
+    let port = |a: &str| a.rsplit(':').next().map(str::to_string);
+    let on_port = |a: &&String| port(a) == port(addr);
+    // The kernel does not tell two of our own sockets apart once they share the port, and a restart
+    // could not bind both.
+    if (wanted.iter().filter(on_port)).any(|other| other != addr && overlap(other, addr)) {
+        return Err(in_use);
+    }
+    let mut leaves = false;
+    for (_, sock) in (inner.live.iter().map(|(a, l)| (a, &l.sock)))
+        .chain(&inner.inherited)
+        .filter(|(a, _)| on_port(a) && !wanted.contains(*a) && overlap(a, addr))
+    {
+        nix::sys::socket::setsockopt(sock, nix::sys::socket::sockopt::ReusePort, &true)?;
+        leaves = true;
+    }
+    if leaves {
+        bind(addr, true)
+    } else {
+        Err(in_use)
+    }
+}
+
+/// Whether a connection could belong to both addresses, which have the same port.
+fn overlap(a: &str, b: &str) -> bool {
+    let ip = |a: &str| Some(a.to_socket_addrs().ok()?.next()?.ip().to_canonical());
+    let (Some(a), Some(b)) = (ip(a), ip(b)) else {
+        return true;
+    };
+    // An IPv6 socket for every address takes IPv4 connections too.
+    let covers = |a: IpAddr, b: IpAddr| a.is_unspecified() && (a.is_ipv6() || b.is_ipv4());
+    a == b || covers(a, b) || covers(b, a)
+}
+
+fn bind(addr: &str, share_port: bool) -> io::Result<StdListener> {
     let sa = addr
         .to_socket_addrs()?
         .next()
@@ -445,7 +528,9 @@ fn bind(addr: &str) -> io::Result<StdListener> {
         tokio::net::TcpSocket::new_v6()?
     };
     sock.set_reuseaddr(true)?;
+    sock.set_reuseport(share_port)?;
     sock.bind(sa)?;
+    limit_unsent(&sock);
     sock.listen(LISTEN_BACKLOG)?.into_std()
 }
 
@@ -454,26 +539,36 @@ async fn accept_loop(
     served: Served,
     stop: watch::Receiver<bool>,
     drain: Duration,
-    connection_limit: usize,
+    connections: Arc<Connections>,
     handshake_timeout: Duration,
     ended: oneshot::Sender<()>,
 ) {
     let listener = L4Listener::from(listener);
     let mut conns = JoinSet::new();
-    let slots = Arc::new(tokio::sync::Semaphore::new(connection_limit));
     let mut stopped = stop.clone();
     loop {
+        // Before each accept: under a flood one is always ready, and a finished task keeps its
+        // memory, some 10 KiB, until it is taken out here.
+        while conns.try_join_next().is_some() {}
         tokio::select! {
             biased;
             _ = async { let _ = stopped.wait_for(|v| *v).await; } => break,
             accepted = listener.accept() => match accepted {
                 Ok(mut stream) => {
                     let _ = stream.set_nodelay();
-                    // Past the connection limit a plain connection gets a 503 and closes; an HTTPS
-                    // one closes before any handshake work.
-                    let Ok(permit) = slots.clone().try_acquire_owned() else {
-                        if !matches!(served, Served::Tls(_)) {
-                            conns.spawn(refuse(Box::new(stream)));
+                    allow_long_segments(stream.as_raw_fd());
+                    let peer = stream
+                        .get_socket_digest()
+                        .and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).map(|a| a.ip()));
+                    // A full table ends a waiting connection for this one. Where none waits, a plain
+                    // connection gets a 503 and closes; an HTTPS one closes before any handshake work.
+                    let proxy = peer.is_some_and(|ip| served.trusts(ip));
+                    let Some(place) = connections.take(peer, proxy) else {
+                        match &served {
+                            Served::Tls(tls) => tls.note_no_handshake(NoHandshake::TooMany),
+                            _ => {
+                                conns.spawn(refuse(Box::new(stream)));
+                            }
                         }
                         continue;
                     };
@@ -482,22 +577,20 @@ async fn accept_loop(
                         Served::App(app) => {
                             let app = app.clone();
                             conns.spawn(async move {
-                                let _permit = permit;
-                                serve_connection(PlainSite(app), Box::new(stream), shutdown).await;
+                                serve_connection(PlainSite(app), Box::new(stream), shutdown, place)
+                                    .await;
                             });
                         }
                         Served::Tls(tls) => {
                             let tls = tls.clone();
                             conns.spawn(async move {
-                                let _permit = permit;
-                                serve_tls(tls, stream, shutdown, handshake_timeout).await;
+                                serve_tls(tls, stream, shutdown, handshake_timeout, place).await;
                             });
                         }
                         Served::Redirect(table) => {
                             let table = table.clone();
                             conns.spawn(async move {
-                                let _permit = permit;
-                                serve_redirect(table, Box::new(stream), shutdown).await;
+                                serve_redirect(table, Box::new(stream), shutdown, place).await;
                             });
                         }
                     }
@@ -541,4 +634,29 @@ async fn refuse(mut stream: pingora::protocols::Stream) {
         let _ = stream.shutdown().await;
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::socket::{getsockopt, sockopt::TcpMaxSeg};
+
+    /// A client on this machine has segments of 64 KiB, one on the internet of some 1,400 bytes.
+    #[tokio::test]
+    async fn only_long_segments_get_more_unsent_bytes() {
+        let listener = bind("127.0.0.1:0", false).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let to = listener.local_addr().unwrap();
+        for (segment, unsent) in [(None, UNSENT_LONG_SEGMENTS), (Some(1448), UNSENT)] {
+            let client = tokio::net::TcpSocket::new_v4().unwrap();
+            if let Some(segment) = segment {
+                nix::sys::socket::setsockopt(&client, TcpMaxSeg, &segment).unwrap();
+            }
+            let (client, accepted) = tokio::join!(client.connect(to), listener.accept());
+            let (_client, (stream, _)) = (client.unwrap(), accepted.unwrap());
+            allow_long_segments(stream.as_raw_fd());
+            let has = getsockopt(&stream, UnsentLimit).unwrap();
+            assert_eq!(has as usize, unsent, "{segment:?}");
+        }
+    }
 }

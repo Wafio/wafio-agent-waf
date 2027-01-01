@@ -551,6 +551,15 @@ fn validate_names_the_first_failing_check() {
 }
 
 #[test]
+fn the_block_page_shows_details_unless_an_app_turns_them_off() {
+    for raw in [&b"{}"[..], br#"{"block_details":null}"#] {
+        assert!(!parse_proxy_config(raw).unwrap().block_details_off);
+    }
+    let off = br#"{"block_details":false}"#;
+    assert!(parse_proxy_config(off).unwrap().block_details_off);
+}
+
+#[test]
 fn body_files_stay_on_unless_an_app_turns_them_off() {
     for raw in [
         &b"{}"[..],
@@ -567,4 +576,82 @@ fn body_files_stay_on_unless_an_app_turns_them_off() {
         assert!(parse_proxy_config(raw).unwrap().body_spool_off);
     }
     assert!(parse_proxy_config(br#"{"body_spool":"off"}"#).is_err());
+}
+
+#[test]
+fn fingerprint_headers_of_any_client_count_unless_an_app_says_otherwise() {
+    // A stored bundle has no key.
+    for raw in [
+        &b"{}"[..],
+        br#"{"fingerprint_headers_any_peer":null}"#,
+        br#"{"fingerprint_headers_any_peer":true}"#,
+    ] {
+        assert!(!parse_proxy_config(raw).unwrap().fingerprint_any_peer_off);
+    }
+    let raw = br#"{"fingerprint_headers_any_peer":false}"#;
+    assert!(parse_proxy_config(raw).unwrap().fingerprint_any_peer_off);
+    assert!(parse_proxy_config(br#"{"fingerprint_headers_any_peer":"no"}"#).is_err());
+}
+
+#[test]
+fn crawler_addresses_are_checked_only_for_an_app_that_says_so() {
+    // A stored bundle has no key.
+    for raw in [
+        &b"{}"[..],
+        br#"{"verify_crawler_addresses":null}"#,
+        br#"{"verify_crawler_addresses":false}"#,
+    ] {
+        assert!(!parse_proxy_config(raw).unwrap().verify_crawler_addresses);
+    }
+    let raw = br#"{"verify_crawler_addresses":true}"#;
+    assert!(parse_proxy_config(raw).unwrap().verify_crawler_addresses);
+    assert!(parse_proxy_config(br#"{"verify_crawler_addresses":"yes"}"#).is_err());
+}
+
+#[test]
+fn bot_block_is_absent_false_or_true() {
+    for (raw, want) in [
+        ("{}", None),
+        (r#"{"bot_block":null}"#, None),
+        (r#"{"bot_block":false}"#, Some(false)),
+        (r#"{"bot_block":true}"#, Some(true)),
+        // A value this version does not know only records, and the app is served.
+        (r#"{"bot_block":"monitor"}"#, None),
+    ] {
+        let pc = parse_proxy_config(raw.as_bytes()).expect(raw);
+        assert_eq!(pc.bot_block, want, "{raw}");
+    }
+}
+
+#[test]
+fn bot_exempt_holds_an_address_until_its_time() {
+    let pc = parse_proxy_config(
+        br#"{"bot_exempt":[
+            {"network":"203.0.113.9","until":"2026-01-02T00:00:00Z"},
+            {"network":"2001:db8::/32","until":"2026-01-03T00:00:00Z"},
+            {"network":"nowhere","until":"2026-01-03T00:00:00Z"},
+            {"network":"0.0.0.0/0","until":"2026-01-03T00:00:00Z"},
+            {"network":"10.0.0.0/7","until":"2026-01-03T00:00:00Z"},
+            {"network":"2000::/15","until":"2026-01-03T00:00:00Z"},
+            {"network":"198.51.100.1","until":"tomorrow"},
+            {"network":"198.51.100.2"},
+            7
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(pc.bot_exempt.len(), 2);
+    let jan2 = 1_767_312_000;
+    assert_eq!(pc.bot_exempt[0].until, jan2);
+    let held = |ip: &str, now| {
+        let ip = crate::ip_address::parse_ip_address(ip.as_bytes()).unwrap();
+        pc.bot_exempts(&ip, now)
+    };
+    assert!(held("203.0.113.9", jan2 - 1) && held("::ffff:203.0.113.9", jan2 - 1));
+    assert!(!held("203.0.113.9", jan2), "past its time");
+    assert!(!held("203.0.113.10", jan2 - 1));
+    assert!(held("2001:db8:1::1", jan2) && !held("2001:db9::1", jan2));
+    for raw in [r#"{"bot_exempt":"all"}"#, r#"{"bot_exempt":null}"#] {
+        let pc = parse_proxy_config(raw.as_bytes()).expect(raw);
+        assert!(pc.bot_exempt.is_empty(), "{raw}");
+    }
 }

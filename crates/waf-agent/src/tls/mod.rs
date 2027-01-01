@@ -324,7 +324,8 @@ impl Keys {
     ///
     /// What the state knows of the orders of an app is kept while the app is ordered still, the
     /// failures and the wait they set included: only a success or a new request id lets an app
-    /// order before its time, so editing the hosts of an app cannot be a way round it.
+    /// order before its time, so editing the hosts of an app cannot be a way round it. The wait of
+    /// the authority is kept until it has passed, also for an app without a `tls` object.
     pub fn commit(&mut self, next: HashMap<String, Applied>) {
         self.applied = next;
         self.bundle_seen = true;
@@ -344,6 +345,17 @@ impl Keys {
             }
             if record.served.is_some() || record.has_orders() {
                 apps.insert(id.clone(), record);
+            }
+        }
+        for (id, record) in &self.state.apps {
+            // `bound_waits` puts a wait that has passed back to 0.
+            if record.ca_wait_unix > 0 && !self.applied.contains_key(id) {
+                let waits = AppRecord {
+                    ca_wait_unix: record.ca_wait_unix,
+                    error: record.error.clone(),
+                    ..AppRecord::default()
+                };
+                apps.insert(id.clone(), waits);
             }
         }
         self.state = StateFile { apps };

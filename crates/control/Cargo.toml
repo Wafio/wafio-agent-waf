@@ -11,6 +11,11 @@ wafio-engine-rules.workspace = true
 wafio-bytetext.workspace = true
 wafio-proto.workspace = true
 base64.workspace = true
+# TokioIo, to hand tonic a tunnel that is already open.
+hyper-util.workspace = true
+libc.workspace = true
+# TLS to an `https://` proxy.
+pingora-rustls.workspace = true
 serde.workspace = true
 # raw_value: bundle JSON is handed on verbatim; only top-level keys are probed.
 serde_json = { workspace = true, features = ["raw_value"] }

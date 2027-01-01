@@ -1,5 +1,5 @@
-//! A rule pattern as a lazy DFA, for the text of a JSON body: the answer of the pattern's own
-//! matcher at one step a byte. It stops when a text needs more states than it keeps, instead of
+//! A rule pattern as a lazy DFA, for long text: the answer of the pattern's own matcher at one step
+//! a byte. It stops when a text needs more states than it keeps, instead of
 //! becoming slow, and the caller decides what that text is still worth.
 
 use std::cell::RefCell;
@@ -16,19 +16,56 @@ use wafio_bytetext::pattern::{CompiledRegex, Text};
 
 /// The states one search may build. A search that fills this twice stops.
 const CACHE_BYTES: usize = 1 << 20;
-/// A thread keeps the states of this many patterns, each while they stay this small, so that a short
-/// text costs no state building the next time.
-const KEPT_PATTERNS: usize = 64;
+/// Units for one byte of states built: building costs far more than reading.
+const BUILT_BYTE_UNITS: usize = 8;
+/// A thread keeps the states of a pattern while they stay this small, so that a short text costs no
+/// state building the next time, and drops them all when together they pass `KEPT_TOTAL`.
 const KEPT_BYTES: usize = 128 << 10;
+const KEPT_TOTAL: usize = 8 << 20;
+/// What a cache counts of itself leaves out what its vectors and map reserve.
+const HEAP_PER_COUNTED_BYTE: usize = 2;
+
+#[derive(Default)]
+struct Kept {
+    caches: HashMap<u64, Cache>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn take(&mut self, id: u64) -> Option<Cache> {
+        let cache = self.caches.remove(&id)?;
+        self.bytes -= heap_of(&cache);
+        Some(cache)
+    }
+
+    fn put(&mut self, id: u64, cache: Cache) {
+        let size = heap_of(&cache);
+        if self.bytes + size > KEPT_TOTAL {
+            *self = Kept::default();
+        }
+        self.bytes += size;
+        if let Some(old) = self.caches.insert(id, cache) {
+            self.bytes -= heap_of(&old);
+        }
+    }
+}
+
+fn heap_of(cache: &Cache) -> usize {
+    cache.memory_usage() * HEAP_PER_COUNTED_BYTE
+}
 
 thread_local! {
-    static KEPT: RefCell<HashMap<u64, Cache>> = RefCell::default();
+    static KEPT: RefCell<Kept> = RefCell::default();
 }
 
 #[derive(Debug)]
 pub(crate) struct LazyDfa {
     id: u64,
     dfa: DFA,
+    /// The bytes of states a search fills before it clears them.
+    capacity: usize,
+    /// The size of a cache that has read nothing: a pattern of many instructions starts large.
+    fresh: usize,
 }
 
 impl LazyDfa {
@@ -36,16 +73,16 @@ impl LazyDfa {
     pub(crate) fn new(re: &CompiledRegex) -> Option<LazyDfa> {
         static IDS: AtomicU64 = AtomicU64::new(0);
         let pattern = re.inner().as_str();
-        // `\B` only holds between characters, which a matcher of bytes does not see.
-        if pattern.contains(r"(?-u:\B)") {
+        let syntax = syntax::Config::new().utf8(false);
+        let hir = syntax::parse_with(pattern, &syntax).ok()?;
+        // A matcher of bytes also finds `\B` inside a character. Only a match of no length can stand
+        // there, and the pattern's own matcher does not count that one.
+        if pattern.contains(r"(?-u:\B)") && hir.properties().minimum_len().unwrap_or(0) == 0 {
             return None;
         }
-        let syntax = syntax::Config::new().utf8(false);
         // Skips to where a match can start, for a pattern that begins with known bytes.
-        let prefilter = syntax::parse_with(pattern, &syntax)
-            .ok()
-            .and_then(|hir| Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir))
-            .filter(Prefilter::is_fast);
+        let prefilter =
+            Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir).filter(Prefilter::is_fast);
         let dfa = DFA::builder()
             .configure(
                 DFA::config()
@@ -62,8 +99,11 @@ impl LazyDfa {
             )
             .build(pattern)
             .ok()?;
+        let least = dfa.get_config().get_minimum_cache_capacity(dfa.get_nfa());
         Some(LazyDfa {
             id: IDS.fetch_add(1, Ordering::Relaxed),
+            capacity: CACHE_BYTES.max(least.ok()?),
+            fresh: dfa.create_cache().memory_usage(),
             dfa,
         })
     }
@@ -73,40 +113,51 @@ impl LazyDfa {
 pub(crate) struct Search {
     lazy: Arc<LazyDfa>,
     cache: Option<Cache>,
+    /// Units the last text costs on top of its length: the states it built, and the bytes it was
+    /// longer to read than as sent.
+    pub(crate) extra: i64,
 }
 
 impl Search {
     pub(crate) fn new(lazy: Arc<LazyDfa>) -> Search {
-        Search { lazy, cache: None }
+        Search {
+            lazy,
+            cache: None,
+            extra: 0,
+        }
     }
 
     /// Whether the pattern matches `text`, or None when the search stopped.
     pub(crate) fn is_match(&mut self, text: &[u8]) -> Option<bool> {
         let lazy = &self.lazy;
         let cache = self.cache.get_or_insert_with(|| {
-            KEPT.with_borrow_mut(|kept| kept.remove(&lazy.id))
+            KEPT.with_borrow_mut(|kept| kept.take(lazy.id))
                 .unwrap_or_else(|| lazy.dfa.create_cache())
         });
+        let held = cache.memory_usage();
+        let sent = text.len();
         let text = Text::new(text);
         let input = Input::new(text.haystack()).earliest(true);
         let found = lazy.dfa.try_search_fwd(cache, &input);
+        let cleared = cache.clear_count() > 0;
+        let filled = if cleared { lazy.capacity } else { 0 };
+        let built = (cache.memory_usage() + filled).saturating_sub(held);
+        self.extra = (built * BUILT_BYTE_UNITS + text.haystack().len() - sent) as i64;
+        // The next value starts with no states, so that this one's cannot stop it.
+        if cleared {
+            self.cache = None;
+        }
         found.ok().map(|m| m.is_some())
     }
 }
 
 impl Drop for Search {
     fn drop(&mut self) {
-        // States that overflowed once, or grew large, are built for this text: the next starts afresh.
+        // States that grew large are built for this text: the next starts afresh.
         if let Some(cache) = self.cache.take()
-            && cache.clear_count() == 0
-            && cache.memory_usage() <= KEPT_BYTES
+            && cache.memory_usage() <= self.lazy.fresh + KEPT_BYTES
         {
-            KEPT.with_borrow_mut(|kept| {
-                if kept.len() >= KEPT_PATTERNS {
-                    kept.clear();
-                }
-                kept.insert(self.lazy.id, cache);
-            });
+            KEPT.with_borrow_mut(|kept| kept.put(self.lazy.id, cache));
         }
     }
 }
@@ -261,5 +312,159 @@ mod tests {
         );
         assert!(matched > compared / 10 && matched < compared - compared / 10);
         assert!(stopped < compared / 100, "{stopped}");
+    }
+
+    /// Patterns of the tests here and of the control plane, of the dashboard's script examples and
+    /// of the kind an operator stores, each with a text it matches.
+    const STORED: [(&str, &str); 36] = [
+        (
+            "secret=[0-9a-f]{40}$",
+            "q=1&secret=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (r"(?i)\b(drop|truncate)\s+table\b", "x; DROP  TABLE users"),
+        ("(?i).{0,30}(or|and)", "1 OR 1"),
+        ("^(order|refund)$", "refund"),
+        ("^[ab]+$", "abbaab"),
+        (r"^\s*$", " \t\n"),
+        ("^$", ""),
+        ("^x$", "x"),
+        ("^/p", "/p/a"),
+        ("^/a+$", "/aaa"),
+        ("^/re[0-9]+$", "/re42"),
+        ("^/up/x/$", "/up/x/"),
+        ("att.ck", "an attack"),
+        (r"(?i)absent1\d+x", "ABSENT123x"),
+        ("z{10}x", "zzzzzzzzzzx"),
+        (
+            "a[ab]{100}c",
+            "aababababababababababababababababababababababababababababababababababababababababababababababababababac",
+        ),
+        ("^/admin/.*$", "/admin/users"),
+        ("^/admin/[0-9]+$", "/admin/7"),
+        ("^curl", "curl/8.5.0"),
+        ("(?i)curl", "libCURL"),
+        (r"^[\p{L} ]{2,100}$", "Ana Müller"),
+        ("(?i)(sqlmap|nikto|masscan)", "Mozilla/5.0 Nikto/2.5"),
+        (r"(?i)union\s+(all\s+)?select", "1 UNION ALL SELECT 2"),
+        (r"(?i)<script[^>]*>", "<SCRIPT src=x>"),
+        (r"\.(php|phtml|phar)$", "/a/b.phtml"),
+        (r"(?i)(^|&)debug=(1|true)(&|$)", "a=b&Debug=TRUE&c=d"),
+        (
+            r"^Bearer [A-Za-z0-9._-]{20,}$",
+            "Bearer abcdefghij.klmnopqrst_uv-12",
+        ),
+        (r"(?i)(%2e|\.){2}(%2f|/)", "a/%2E./etc"),
+        (r"(?m)^x-debug:", "a\nx-debug: 1"),
+        (r"(?s)begin.{0,40}end\z", "begin\nmiddle\nend"),
+        ("adm.n", "superadmin"),
+        ("^admin$", "admin"),
+        (r"^/\p{^Greek}+$", "/abc"),
+        (r"\Badmin\b", "superadmin"),
+        (r"-\B-", "a--b"),
+        (r"\Béa|x\By", " éa"),
+    ];
+
+    #[test]
+    fn the_states_of_many_patterns_are_kept_for_the_next_text() {
+        let patterns: Vec<_> = (0..500)
+            .map(|i| {
+                let re = CompiledRegex::compile(&format!("secret{i}=[0-9a-f]{{40}}$")).unwrap();
+                Arc::new(LazyDfa::new(&re).unwrap())
+            })
+            .collect();
+        for lazy in &patterns {
+            assert_eq!(
+                Search::new(lazy.clone()).is_match(b"secret1=ab"),
+                Some(false)
+            );
+        }
+        KEPT.with_borrow(|kept| {
+            assert!(patterns.iter().all(|p| kept.caches.contains_key(&p.id)));
+            let held: usize = kept.caches.values().map(heap_of).sum();
+            assert_eq!(kept.bytes, held);
+            assert!(held <= KEPT_TOTAL, "{held}");
+        });
+    }
+
+    #[test]
+    fn a_pattern_that_starts_large_keeps_its_states() {
+        let re = CompiledRegex::compile(r"^[\p{L} ]{2,100}$").unwrap();
+        let lazy = Arc::new(LazyDfa::new(&re).unwrap());
+        assert!(lazy.fresh > KEPT_BYTES, "{}", lazy.fresh);
+        assert_eq!(
+            Search::new(lazy.clone()).is_match("Ana Müller".as_bytes()),
+            Some(true)
+        );
+        KEPT.with_borrow(|kept| assert!(kept.caches.contains_key(&lazy.id)));
+    }
+
+    /// `é` is two bytes, and `\B` holds between them for a matcher of bytes.
+    #[test]
+    fn a_non_boundary_that_can_match_nothing_is_left_to_the_patterns_own_matcher() {
+        let build = |source: &str| LazyDfa::new(&CompiledRegex::compile(source).unwrap());
+        for source in [r"\B", r"x|\B", r"\Ba*", r"(\B)+"] {
+            assert!(build(source).is_none(), "{source:?}");
+        }
+        for source in [r"\Bx", r"a\B.", r"\B[^a]\B"] {
+            let lazy = Arc::new(build(source).expect(source));
+            let re = CompiledRegex::compile(source).unwrap();
+            for text in ["é", "aé", "éé x", "axxé", " é ", "ab\u{fffd}x"] {
+                assert_eq!(
+                    Search::new(lazy.clone()).is_match(text.as_bytes()),
+                    Some(re.is_match(text.as_bytes())),
+                    "{source:?} on {text:?}"
+                );
+            }
+        }
+    }
+
+    /// The same answers on those patterns, for their texts changed at random, and with filler before or
+    /// after them up to the length of the longest request head.
+    #[test]
+    fn a_stored_pattern_answers_the_same_in_a_long_text() {
+        let mut rng = XorShift(0x0dfa_5eed_8765_4321);
+        for (source, sample) in STORED {
+            let re = CompiledRegex::compile(source).unwrap();
+            let lazy = Arc::new(LazyDfa::new(&re).unwrap());
+            assert!(re.is_match(sample.as_bytes()), "{source:?}");
+            let (mut matched, mut missed) = (0, 0);
+            for round in 0..400 {
+                let mut value = sample.as_bytes().to_vec();
+                for _ in 0..rng.below(3) {
+                    let at = rng.below(value.len() + 1);
+                    let cut = (at + rng.below(3)).min(value.len());
+                    let piece = match rng.below(3) {
+                        0 => Vec::new(),
+                        1 => text(&mut rng),
+                        _ => sample.as_bytes()[..rng.below(sample.len() + 1)].to_vec(),
+                    };
+                    value.splice(at..cut, piece);
+                }
+                let padding = match round {
+                    0 => 1 << 20,
+                    1..5 => 70_000,
+                    _ => 0,
+                };
+                if padding > 0 {
+                    let pad = vec![rng.of(&["b", " ", "/", "&", "\n"]).as_bytes()[0]; padding];
+                    value = match rng.below(3) {
+                        0 => [value, pad].concat(),
+                        _ => [pad, value].concat(),
+                    };
+                }
+                let own = re.is_match(&value);
+                match Search::new(lazy.clone()).is_match(&value) {
+                    Some(hit) => assert_eq!(
+                        hit,
+                        own,
+                        "{source:?} round {round} on {:?}",
+                        value[..value.len().min(200)].escape_ascii().to_string()
+                    ),
+                    None => assert_eq!(source, "a[ab]{100}c", "stopped in round {round}"),
+                }
+                *(if own { &mut matched } else { &mut missed }) += 1;
+            }
+            assert!(matched > 0 && missed > 0, "{source:?}: {matched} {missed}");
+        }
     }
 }

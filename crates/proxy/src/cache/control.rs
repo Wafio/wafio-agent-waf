@@ -25,13 +25,14 @@ pub(crate) struct CacheControl {
     pub s_maxage: Option<u64>,
     pub stale_while_revalidate: Option<u64>,
     pub stale_if_error: Option<u64>,
-    /// A line that is too long, more directives than are read, or a number directive that does not
-    /// parse or says two things.
+    /// A line that is too long or ends inside a quoted string, more directives than are read, or a
+    /// number directive that does not parse or says two things.
     pub invalid: bool,
 }
 
-/// The directives of one line, cut at the commas that are outside a quoted string.
-fn split_directives(line: &[u8]) -> Vec<&[u8]> {
+/// The directives of one line, cut at the commas that are outside a quoted string, and whether the
+/// line ends inside one.
+fn split_directives(line: &[u8]) -> (Vec<&[u8]>, bool) {
     let (mut out, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
     for (i, &c) in line.iter().enumerate() {
         if quoted {
@@ -50,7 +51,7 @@ fn split_directives(line: &[u8]) -> Vec<&[u8]> {
         }
     }
     out.push(&line[start..]);
-    out
+    (out, quoted)
 }
 
 fn unquote(value: &[u8]) -> &[u8] {
@@ -83,7 +84,9 @@ impl CacheControl {
                 cc.invalid = true;
                 continue;
             }
-            for token in split_directives(line) {
+            let (directives, open) = split_directives(line);
+            cc.invalid |= open;
+            for token in directives {
                 let token = token.trim_ascii();
                 if token.is_empty() {
                     continue;
@@ -240,6 +243,20 @@ mod tests {
             parse(&["max-age=99999999999999999999"]).max_age,
             Some(1 << 31)
         );
+    }
+
+    #[test]
+    fn a_header_that_ends_inside_a_quoted_string_cannot_be_read() {
+        for line in [
+            "public, max-age=600, ext=\"abc, no-store",
+            "max-age=\"60",
+            "max-age=60, ext=\"a\\\"",
+        ] {
+            assert!(parse(&[line]).invalid, "{line}");
+        }
+        assert!(!parse(&["ext=\"a, b\", max-age=60", "ext=\"a\\\"b\""]).invalid);
+        // A line that ends so is not closed by the next one.
+        assert!(parse(&["ext=\"a", "b\", max-age=60"]).invalid);
     }
 
     #[test]

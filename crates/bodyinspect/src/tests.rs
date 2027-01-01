@@ -2,13 +2,16 @@
 //! flate2/brotli encoders (the decoders must accept any conforming stream).
 
 use std::io::Write;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use flate2::{Compression, GzBuilder};
 
-use super::budget::{ByteBudget, parse_budget_env, parse_size_with_suffix, shared_budget};
+use super::budget::{
+    ByteBudget, parse_budget_env, parse_size_with_suffix, shared_budget, wait_for,
+};
 use super::decode::{
     brotli_window_bits_for, fit_layer_budget, rewrite_brotli_window_header, worst_case_reservation,
 };
@@ -177,6 +180,64 @@ fn sniff_text_table() {
         ),
         ("newline inside key", b"title\nlang=en".to_vec(), ""),
         (
+            "XML data",
+            b"\n<?xml version=\"1.0\"?>\n<!-- a -->\n<b:order id=\"1\"/>".to_vec(),
+            "xml",
+        ),
+        (
+            "XML data with declarations",
+            b"<!DOCTYPE r [<!ENTITY a SYSTEM 'x'><!ELEMENT r ANY>]><r>&a;</r>".to_vec(),
+            "xml",
+        ),
+        (
+            "XML data behind a long comment",
+            [b"<!--".as_slice(), &[b'a'; 70 << 10], b"--><r/>"].concat(),
+            "xml",
+        ),
+        (
+            "XML data with brackets in quotes and comments",
+            b"<!DOCTYPE r SYSTEM \"a>b\" [<!-- ' ]> --><!ENTITY a \"]>\"><!ENTITY b 'x'>]><r>&b;</r>".to_vec(),
+            "xml",
+        ),
+        (
+            "image that loads an entity",
+            b"<!DOCTYPE svg [<!ENTITY a SYSTEM 'file:///x'>]><svg>&a;</svg>".to_vec(),
+            "xml",
+        ),
+        (
+            "page that loads declarations",
+            b"<!DOCTYPE html [<!ENTITY % a PUBLIC 'b' 'c'> %a;]><html/>".to_vec(),
+            "xml",
+        ),
+        (
+            "image with a public type",
+            b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\" [<!ENTITY ns 'http://ns.example/'>]><svg/>".to_vec(),
+            "",
+        ),
+        (
+            "SVG image with declarations",
+            b"<!DOCTYPE svg [<!ENTITY a 'x'>]><svg/>".to_vec(),
+            "",
+        ),
+        ("SVG image", b"<!DOCTYPE svg>\n<svg:svg/>".to_vec(), ""),
+        (
+            "SVG image, declarations from elsewhere",
+            b"<!DOCTYPE svg SYSTEM \"http://203.0.113.7/x[1].dtd\"><svg/>".to_vec(),
+            "xml",
+        ),
+        (
+            "page, declarations from elsewhere",
+            b"<!DOCTYPE html PUBLIC '-//W3C//DTD' 'file:///x'><html/>".to_vec(),
+            "xml",
+        ),
+        (
+            "page, declarations nowhere",
+            b"<!DOCTYPE html SYSTEM \"about:legacy-compat\"><html/>".to_vec(),
+            "",
+        ),
+        ("page", b"<!-- a --><HTML lang=en>".to_vec(), ""),
+        ("no element", b"<?xml version=\"1.0\"?>".to_vec(), ""),
+        (
             "prose with equals",
             b"the total for this invoice = 42 dollars".to_vec(),
             "",
@@ -273,11 +334,20 @@ fn content_codings_table() {
             hdrs(&[("Content-Encoding", "gzip,gzip,gzip,gzip,gzip,gzip")]),
             vec!["gzip"; 4],
         ),
-        // Lowercasing is Unicode: U+0130 lowers to 'i'.
         (
-            "unicode lower",
+            "quotes and parameters",
+            hdrs(&[("Content-Encoding", "\"GZIP\";q=1, br ;x=y, \"identity\"")]),
+            vec!["gzip", "br"],
+        ),
+        (
+            "x-deflate",
+            hdrs(&[("Content-Encoding", "x-deflate")]),
+            vec!["deflate"],
+        ),
+        (
+            "only ascii letters change case",
             hdrs(&[("Content-Encoding", "GZ\u{130}P")]),
-            vec!["gzip"],
+            vec!["gz\u{130}p"],
         ),
     ];
     for (name, h, want) in cases {
@@ -312,6 +382,8 @@ fn decode_round_trips() {
         ("x-gzip alias", gzip_bytes(&plain), vec!["x-gzip"]),
         ("deflate zlib-wrapped", zlib_bytes(&plain), vec!["deflate"]),
         ("deflate raw", raw_deflate_bytes(&plain), vec!["deflate"]),
+        ("zlib named gzip", zlib_bytes(&plain), vec!["gzip"]),
+        ("gzip named deflate", gzip_bytes(&plain), vec!["deflate"]),
         ("br", brotli_bytes(&plain), vec!["br"]),
         (
             "gzip then br",
@@ -709,6 +781,7 @@ fn inspect_transform_applies_to_decoded_copy_only() {
     let opt = Options {
         output_limit: 0,
         transform: Some(&t),
+        room: None,
     };
     let gz = gzip_bytes(&plain);
     let res = inspect(
@@ -882,6 +955,10 @@ fn decode_budget_exhausted_skips_decoding() {
     let (got, skipped) = dec(&gz, &["gzip"], DECODED_BODY_LIMIT_BYTES);
     assert!(got.is_none() && skipped == SKIP_REASON_DECOMPRESS_BUDGET);
     assert_eq!(skipped_decode_count(), before + 1);
+
+    // An answer that is read with a limit of its own does not depend on them.
+    let answer = decode_what_unpacks(&gz, &["gzip"], 1 << 20);
+    assert_eq!(answer.as_deref(), Some(plain.as_slice()));
 
     let mut req = IncomingRequest {
         content_type: b"application/json".to_vec(),
@@ -1918,4 +1995,257 @@ fn decode_mutation_fuzz_keeps_the_limit_rules() {
         cases > 2000 && whole > 100 && cut > 100,
         "{cases} {whole} {cut}"
     );
+}
+
+#[tokio::test]
+async fn requests_take_room_in_the_order_in_which_they_came() {
+    let b = small_budget(100);
+    assert!(b.try_acquire(100));
+    let order = std::cell::RefCell::new(Vec::new());
+    let take = async |n: i64| {
+        let got = wait_for(&b, n).await;
+        order.borrow_mut().push(got);
+        b.release(got);
+    };
+    // One that goes away leaves its place to the next.
+    let gone = tokio::time::timeout(Duration::from_millis(20), wait_for(&b, 100));
+    let give_back = async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // The small one behind the large one does not take the room that is there for it.
+        b.release(50);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(order.borrow().is_empty());
+        b.release(50);
+    };
+    let (gone, ..) = tokio::join!(gone, take(90), take(10), take(1_000), give_back);
+    assert!(gone.is_err());
+    // More than there is takes all of it.
+    assert_eq!(*order.borrow(), [90, 10, 100]);
+    assert_eq!(b.in_use.load(Ordering::SeqCst), 0);
+}
+
+fn small_budget(capacity: i64) -> ByteBudget {
+    ByteBudget {
+        capacity: AtomicI64::new(capacity),
+        in_use: AtomicI64::new(0),
+        skips: AtomicU64::new(0),
+    }
+}
+
+#[tokio::test]
+async fn the_room_waited_for_covers_the_decode_and_then_the_copies() {
+    let body = gzip_bytes(&benign_json_body());
+    let headers = hdrs(&[("Content-Encoding", "gzip")]);
+    let need = room_needed(&headers, &body, 0);
+    // No more than what one request needs, so a second reservation by the decode would fail.
+    let _g = with_decode_budget(need);
+    let room = room_for(&headers, &body, 0).await;
+    assert_eq!(inflight_decode_bytes_used(), need);
+    let opt = Options {
+        room: Some(&room),
+        ..Default::default()
+    };
+    let res = inspect(&body, b"application/json", &headers, &opt);
+    assert_eq!((res.decoded, res.skipped.as_str()), (true, ""));
+    // The unpacked copy, and each further reading beside the copy of the bytes it is judged with.
+    let held = benign_json_body().len()
+        + res
+            .others
+            .iter()
+            .map(|r| r.body.len() + body.len())
+            .sum::<usize>();
+    assert!(held <= benign_json_body().len() + 2 * body.len());
+    assert_eq!(inflight_decode_bytes_used(), held as i64);
+    drop(room);
+    assert_eq!(inflight_decode_bytes_used(), 0);
+}
+
+#[test]
+fn further_readings_of_a_declared_file() {
+    let readings = |ct: &[u8], body: &[u8]| -> Vec<(bool, bool)> {
+        inspect(body, ct, &Headers::new(), &Options::default())
+            .others
+            .iter()
+            .map(|r| (r.as_sent, r.in_file))
+            .collect()
+    };
+    let none: [(bool, bool); 0] = [];
+    let page = b"<!doctype html><html><p>text</p></html>";
+    assert_eq!(readings(b"application/octet-stream", page), [(false, true)]);
+    assert_eq!(readings(b"image/png", b"aWQ9MTIz\n"), [(false, true)]);
+    // Data in XML is text under any type.
+    let xml = b"<?xml version=\"1.0\"?><a>text</a>";
+    assert_eq!(readings(b"application/octet-stream", xml), none);
+    assert_eq!(
+        readings(b"image/png", b" [1,2,\x00\x01\x02\x03\x04]"),
+        [(false, true)]
+    );
+    assert_eq!(
+        readings(b"image/svg+xml", b"<svg>\x00\x01\x02\x03\x04\x05</svg>"),
+        none
+    );
+    assert_eq!(readings(b"application/pdf", &binary_blob(512)), none);
+    assert_eq!(readings(b"text/plain", xml), none);
+
+    // A compressed binary file is binary as sent as well.
+    let headers = hdrs(&[("Content-Encoding", "gzip")]);
+    let file = gzip_bytes(&binary_blob(4096));
+    let res = inspect(&file, b"application/zip", &headers, &Options::default());
+    assert!(res.others.is_empty(), "{:?}", res.others.len());
+    // Of the bytes of a compressed body only the text is read, here a header field.
+    let mut w = GzBuilder::new()
+        .extra(&b"&q=seen-in-the-header&"[..])
+        .write(Vec::new(), Compression::default());
+    w.write_all(&benign_json_body()).unwrap();
+    let sent = w.finish().unwrap();
+    let res = inspect(&sent, b"application/json", &headers, &Options::default());
+    assert_eq!(res.others.len(), 1);
+    let read = &res.others[0];
+    let holds_the_field = read.body.windows(7).any(|w| w == b"&q=seen");
+    assert!(read.as_sent && holds_the_field, "{read:?}");
+    assert!(!read.body.contains(&0) && read.body.len() < sent.len());
+}
+
+#[test]
+fn text_runs_leave_out_what_is_not_text() {
+    let stream =
+        b"\x1f\x8b\x08\0select 1, two\xff\xfeshort one\xffor\x011=1 -- and the rest \x01\xff";
+    assert_eq!(
+        text_runs(stream),
+        b"\x01\xff\x08 select 1, two\x01\xffor\x011=1 -- and the rest \x01\x01\xff"
+    );
+    assert!(text_runs(b"\x1f\x8b\x08\0' or 1=1\xff").is_empty());
+    // Twelve bytes of noise, nine characters.
+    assert!(text_runs("R\u{bf4b}\u{1b1}(J=)({\x07".as_bytes()).is_empty());
+    // What some reader takes for a blank does not cut a run.
+    assert_eq!(
+        text_runs(b"union\0all\x0bselect\x0cnow\xa0ok\xc2\xa0\xc3\xa0"),
+        "union all select now ok \u{e0}".as_bytes()
+    );
+}
+
+#[test]
+fn the_unpacked_start_and_the_bytes_as_sent_are_read_in_their_encoding_too() {
+    let _g = lock_budget();
+    let wide = |text: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        text.encode_utf16().flat_map(unit).collect()
+    };
+    let holds = |res: &InspectResult<'_>, text: &str, note: &str| {
+        res.others
+            .iter()
+            .any(|r| r.note == note && r.body.windows(text.len()).any(|w| w == text.as_bytes()))
+    };
+    // A stream that unpacks to UTF-16 and then has one byte more.
+    let text = "<a>text of the document</a>";
+    let mut longer = gzip_bytes(&[b"\xff\xfe".as_slice(), &wide(text, u16::to_le_bytes)].concat());
+    longer.push(b'x');
+    let headers = hdrs(&[("Content-Encoding", "gzip")]);
+    let res = inspect(&longer, b"text/xml", &headers, &Options::default());
+    assert!(
+        holds(&res, text, "body_unpacked_start:gzip"),
+        "{:?}",
+        res.others
+    );
+    // A deflate stream whose own bytes begin like UTF-16: a stored block of 60 bytes, then an
+    // empty last one.
+    let text = "<script>alert(1)</script>";
+    let mut stored = [b"x".as_slice(), &wide(text, u16::to_be_bytes)].concat();
+    stored.resize(60, 0);
+    let sent = [
+        b"\x00\x3c\x00\xc3\xff".as_slice(),
+        &stored,
+        b"\x01\0\0\xff\xff",
+    ]
+    .concat();
+    let headers = hdrs(&[("Content-Encoding", "deflate")]);
+    let res = inspect(&sent, b"text/xml", &headers, &Options::default());
+    assert!(res.decoded, "{}", res.skipped);
+    assert!(
+        holds(&res, text, "body_as_sent:deflate"),
+        "{:?}",
+        res.others
+    );
+}
+
+#[test]
+fn utf7_is_read_when_a_charset_names_it() {
+    let read = |ct: &str, body: &str| -> Vec<String> {
+        inspect(
+            body.as_bytes(),
+            ct.as_bytes(),
+            &Headers::new(),
+            &Options::default(),
+        )
+        .others
+        .into_iter()
+        .map(|r| String::from_utf8(r.body).unwrap())
+        .collect()
+    };
+    let body = "q=+ADw-a+AD4- 1+-1 +ACc";
+    let ct = "application/x-www-form-urlencoded; charset=";
+    for charset in ["utf-7", "UTF7", "unicode-1-1-utf-7", "u7"] {
+        assert_eq!(
+            read(&format!("{ct}{charset}"), body),
+            ["q=<a> 1+1 '"],
+            "{charset}"
+        );
+    }
+    assert!(read(&format!("{ct}utf-8"), body).is_empty());
+    assert!(read(&format!("{ct}utf-7"), "q=nothing to decode").is_empty());
+    let part = "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\
+        Content-Type: text/plain; charset=utf-7\r\n\r\n+ADw-a+AD4-\r\n--b--\r\n";
+    let read = read("multipart/form-data; boundary=b", part);
+    assert!(
+        read.len() == 1 && read[0].contains("\r\n<a>\r\n"),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn text_in_another_encoding_has_room_of_its_own() {
+    let unchanged = lock_budget();
+    let wide: Vec<u8> = r#"{"a":1}"#.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let need = |headers: &Headers, body: &[u8]| room_needed(headers, body, 0);
+    assert_eq!(need(&Headers::new(), &wide), 3 * wide.len() as i64);
+    let utf7 = hdrs(&[("Content-Type", "text/plain; charset=utf-7")]);
+    assert_eq!(need(&utf7, b"plain"), 15);
+    // An image is no text in any encoding.
+    assert_eq!(need(&Headers::new(), b"\xff\xd8\xff\xe0\0\x10JFIF"), 0);
+    assert_eq!(need(&Headers::new(), b"\x89PNG\r\n\x1a\n\0\0\0\x0d"), 0);
+    // Never more than there is.
+    drop(unchanged);
+    let _small = with_decode_budget(10);
+    assert_eq!(need(&Headers::new(), &wide), 10);
+}
+
+#[test]
+fn a_coding_name_that_is_not_ascii_is_unknown() {
+    let _g = lock_budget();
+    let body = gzip_bytes(&benign_json_body());
+    let header = hdrs(&[("Content-Encoding", "GZ\u{130}P")]);
+    let res = inspect(&body, b"application/json", &header, &Options::default());
+    assert!(!res.decoded && res.skipped.starts_with(SKIP_REASON_ENCODING_PREFIX));
+    assert_eq!(res.scan.as_deref(), Some(body.as_slice()));
+}
+
+#[test]
+fn a_longer_body_is_asked_for_a_longer_run_of_text() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut body: Vec<u8> = std::iter::repeat_with(|| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u8
+    })
+    .take(5 << 20)
+    .collect();
+    // Runs of 12, 18 and 19 characters.
+    body.extend_from_slice(b"\xffselect sleep\xffunion select 1,2,3\xffunion select 1,2,30\xff");
+    assert_eq!(text_runs(&body), b"\x01\xffunion select 1,2,30\x01\xff");
+
+    let mut body = b"\xffselect sleep".to_vec();
+    body.resize((64 << 10) - 1, 0xff);
+    assert_eq!(text_runs(&body), b"\x01\xffselect sleep\x01\xff");
+    body.push(0xff);
+    assert!(text_runs(&body).is_empty());
 }

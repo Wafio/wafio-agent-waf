@@ -1,0 +1,33 @@
+{
+  "absent_means": {
+    "timeouts.connect_ms": 0,
+    "timeouts.upstream_ms": 30000,
+    "timeouts.read_ms": 60000,
+    "timeouts.write_ms": 60000,
+    "max_body_bytes": 67108864,
+    "read_buf": 16384,
+    "write_buf": 16384,
+    "max_conns": 512,
+    "conn_wait_ms": 5000,
+    "idle_conn_ms": 10000,
+    "host_header.mode": "preserve",
+    "host_header.value": "",
+    "req_headers.add": {},
+    "req_headers.remove": [],
+    "resp_headers.add": {},
+    "resp_headers.remove": [],
+    "trust_forwarded": false,
+    "trusted_proxies": [],
+    "reject_invalid_path_encoding": true,
+    "strip_path_prefix": "",
+    "path_upstreams": [],
+    "body_spool": true,
+    "fingerprint_headers_any_peer": true,
+    "verify_crawler_addresses": false,
+    "block_details": true,
+    "bot_exempt": []
+  },
+  "no_default": {
+    "bot_block": "absent, the bot score only records; false, it decides who gets the check; true, it also refuses"
+  }
+}

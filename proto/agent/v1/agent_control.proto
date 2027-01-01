@@ -87,7 +87,8 @@ message Hello {
   // same for the response cache, and the agent also accepts CachePurge. Every
   // build that has the cache sends "edge_cache", also when its cache directory
   // is unusable (EdgeStatus says so); a missing name reads as an agent that is
-  // too old. Unknown names are ignored.
+  // too old. "bot_score": the WAF agent gives each request a bot score and sends
+  // it in WAFDecisionEvent. Unknown names are ignored.
   repeated string features = 8;
 }
 
@@ -214,6 +215,28 @@ message WAFDecisionEvent {
   // field. Only an exact source keeps a secret-named value;
   // the control plane redacts again at ingest with it (added in v1.9).
   bool   match_source_exact             = 25;
+  // Bot protection (added in v2.4). An older agent leaves fields 26 to 30
+  // unset. The score of the request: 0 = no sign counted, or no score.
+  int32  bot_score                      = 26;
+  // The signs behind the score and what became of the browser check, separated
+  // by commas: <name>[:<points>[:<tool>:<ja4>]]. docs/agent-protocol.md lists
+  // the names.
+  string bot_signs                      = 27;
+  // The name of the bot_protection.good_bots entry that matched; "" = none.
+  string good_bot                       = 28;
+  // The ID on the block or check page and in the X-WAFio-Request-Id header of
+  // that answer: 10 letters and digits; "" = the answer carried none.
+  string request_id                     = 29;
+  // The request carried a session cookie, judged by the cookie's name only.
+  bool   signed_in                      = 30;
+  // The fields of the body that an exemption for a field can name, and the
+  // engines that refuse them (added in v2.4). Both empty: the agent did not
+  // work it out. A component is json:<pointer>, form:<name> or
+  // multipart:<name>; never the value of the field.
+  repeated string tuning_components     = 31;
+  // Engine keys as in tuning effects ("cmd", "xss"). Every engine here refuses
+  // every component above; empty when tuning_components is empty.
+  repeated string tuning_engines        = 32;
 }
 
 // CommandAck is used by both agents but for different purposes:
@@ -277,21 +300,25 @@ message CertificateStatus {
 }
 
 // EdgeStatus is sent by a WAF agent that sends one of the "edge_*" Hello
-// features. It goes to each app in the bundle that has an edge part on, and
-// also to every app when the cache directory is unusable, whether that app's
-// cache is on or off, so the dashboard can warn before an admin turns the
-// cache on. It is sent once after each applied bundle, and again from time to
-// time with fresh counters. A control plane that does not handle it, and a
-// reader built before this message, skip it as an unknown kind. It never
-// carries file content or a visitor's request. The server treats every field
-// as untrusted input; docs/agent-protocol.md lists its checks.
+// features. After each applied bundle and when the stream comes up it goes to
+// every app in the bundle: an app with no edge part on gets one with no
+// features and no counters, so the dashboard learns which generation the
+// agent runs after a part is turned off. The refresh from time to time, with
+// fresh counters, covers only the apps that have an edge part on. When the
+// cache directory is unusable, the status of every app also says so, whether
+// that app's cache is on or off, so the dashboard can warn before an admin
+// turns the cache on. A control plane that does not handle it, and a reader
+// built before this message, skip it as an unknown kind. It never carries
+// file content or a visitor's request. The server treats every field as
+// untrusted input; docs/agent-protocol.md lists its checks.
 message EdgeStatus {
   string app_id = 1;
   // The generation of the bundle these states answer.
   int64 generation = 2;
   // One entry for each part of the app's edge settings that the bundle turns
-  // on, plus one "cache" entry (refused, cache_dir_unusable, running_previous
-  // false) when the cache directory is unusable, even if the cache is off.
+  // on (none for an app with no part on), plus one "cache" entry (refused,
+  // cache_dir_unusable, running_previous false) when the cache directory is
+  // unusable, even if the cache is off.
   repeated EdgeFeatureState features = 3;
   // Unset when the app has no cache part.
   EdgeCacheCounters cache = 4;
@@ -466,10 +493,15 @@ message CachePurge {
   string scope      = 3;
   // For "url" and "prefix": a path that starts with "/" (every scheme and
   // host of the app) or an absolute http:// or https:// URL (that host only:
-  // lower case, default port removed). "url" is compared byte for byte with
-  // the stored request target, query included; "prefix" compares the path
-  // only. Another spelling of the same target (/p?, /p%2F) is a separate
-  // copy that only "prefix" or "app" removes. Empty for "app".
+  // lower case, default port removed). The control plane sends everything
+  // after the host as the admin typed it, so the agent reads it the way it
+  // reads the request target of a request before it makes the key of a
+  // stored copy: the path is decoded, "." and ".." segments are resolved and
+  // it is escaped again with upper-case hex (/a%2db and /a%2Db name one
+  // copy), and the query is kept byte for byte, with " < > written %22 %3C
+  // %3E as in the key (?a=1&b=2 and ?b=2&a=1 are two copies). "url" is then
+  // compared with the whole stored target, query included; "prefix" compares
+  // the path only. Empty for "app".
   string url        = 4;
 }
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wafio_agent_io::metrics::{ANALYZE_LATENCY_BOUNDS, Histogram};
 
@@ -28,6 +28,9 @@ pub static PANIC_COUNT: AtomicU64 = AtomicU64::new(0);
 pub fn count_agent_panic() {
     PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
 }
+
+/// Connections ended or refused because the agent's connection limit was reached.
+pub static CONNECTION_LIMIT_CLOSED: AtomicU64 = AtomicU64::new(0);
 
 /// Requests answered with the maintenance page.
 pub static MAINTENANCE_RESPONSES: AtomicU64 = AtomicU64::new(0);
@@ -123,6 +126,36 @@ pub fn coverage_flag_samples() -> Vec<(String, u64)> {
         .collect()
 }
 
+/// The requests of one app whose clients left while they waited for their inspection.
+#[derive(Default)]
+struct LeftWaiting {
+    total: u64,
+    /// `total` and the time at the last log line.
+    logged: (u64, Option<Instant>),
+}
+
+static LEFT_WAITING: Mutex<BTreeMap<String, LeftWaiting>> = Mutex::new(BTreeMap::new());
+
+/// Counts a request that left. How many did since the last log line, when a new one is due: at
+/// most one a minute for each app.
+pub(crate) fn count_left_waiting(app_id: &str, now: Instant) -> Option<u64> {
+    let mut apps = LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let app = apps.entry(app_id.to_string()).or_default();
+    app.total += 1;
+    let (before, at) = app.logged;
+    if at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60)) {
+        return None;
+    }
+    app.logged = (app.total, Some(now));
+    Some(app.total - before)
+}
+
+/// `wafio_waf_requests_left_waiting` samples, sorted by app.
+pub fn left_waiting_samples() -> Vec<(String, u64)> {
+    let apps = LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    apps.iter().map(|(k, v)| (k.clone(), v.total)).collect()
+}
+
 /// p50, p95, p99 over the heartbeat window and the sample count.
 pub fn latency_percentiles() -> (Duration, Duration, Duration, u64) {
     let (q, n) = ANALYZE_LATENCY_HISTOGRAM.quantiles(&[0.5, 0.95, 0.99]);
@@ -132,6 +165,22 @@ pub fn latency_percentiles() -> (Duration, Duration, Duration, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_that_left_are_told_once_a_minute_for_each_app() {
+        let t = Instant::now();
+        let after = |s| t + Duration::from_secs(s);
+        assert_eq!(count_left_waiting("left-a", t), Some(1));
+        assert_eq!(count_left_waiting("left-a", after(1)), None);
+        assert_eq!(count_left_waiting("left-b", after(1)), Some(1));
+        assert_eq!(count_left_waiting("left-a", after(59)), None);
+        assert_eq!(count_left_waiting("left-a", after(60)), Some(3));
+        assert_eq!(count_left_waiting("left-a", after(61)), None);
+        let all = left_waiting_samples();
+        for (app, n) in [("left-a", 5), ("left-b", 1)] {
+            assert!(all.contains(&(app.to_owned(), n)), "{all:?}");
+        }
+    }
 
     #[test]
     fn coverage_flags_are_counted_and_capped() {

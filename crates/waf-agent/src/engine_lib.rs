@@ -1,7 +1,7 @@
 //! The engine library at start: whether to look for one, where, and what the agent does when it cannot use it.
 //!
-//! An agent whose binary has no engine linked in looks for `libwafio_semantic_engine.so` once, before it starts any
-//! thread. A library that is missing, that fails a check or that does not load leaves the agent as it is when built
+//! An agent whose binary has no engine linked in looks for `libwafio_semantic_engine.so` once, before it starts its
+//! runtime. A library that is missing, that fails a check or that does not load leaves the agent as it is when built
 //! alone: it proxies, enforces everything that is not semantic detection, reports `no_semantic_engine` in its Hello and
 //! marks what it forwarded with `engine_absent`. One log line says why. The exception is `WAFIO_ENGINE_LIB_REQUIRED=1`:
 //! with it a library that cannot be used is fatal and the agent does not start. The release installers write it into
@@ -94,7 +94,7 @@ fn refusal(path: &str, error: &dyn std::fmt::Display, successor: bool) -> String
     }
 }
 
-/// Loads the library, if the facts say so, and installs it as the engine of the process. Call it before any thread starts.
+/// Loads the library, if the facts say so, and installs it as the engine of the process. Call it before the runtime starts.
 pub fn load_at_start(configured: &str) -> Result<(), String> {
     load(configured, true)
 }

@@ -137,7 +137,7 @@ async fn a_failed_write_is_not_retried() {
     for keep_conn in [false, true] {
         let (pool, flags) = fake_pool_with(1, keep_conn, true, FastCgiDeadlines::default());
         let err = pool
-            .send_request(b"POST", b"/", None, b"h", b"r", &[], b"body")
+            .send_request(b"POST", b"/", None, b"h", b"r", &[], b"body", |_| true)
             .await
             .unwrap_err();
         assert_eq!(err, "broken pipe");
@@ -526,6 +526,62 @@ fn the_script_on_a_path_is_the_first_one_it_passes() {
 }
 
 #[test]
+fn a_script_path_is_refused_when_a_file_that_is_no_script_is_on_its_way() {
+    let dir = crate::test_dir::TestDir::new(&format!("wafio-fcgi-through-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("site/up/v1.0")).unwrap();
+    for file in [
+        "up/a.jpg",
+        "up/noext",
+        "up/v1.0/b.php",
+        "index.php",
+        "app.phar",
+    ] {
+        std::fs::write(dir.join(format!("site/{file}")), "x").unwrap();
+    }
+    let p = pool_at(&dir.join("site").display().to_string(), "index.php");
+    for (target, refused) in [
+        ("/up/a.jpg/x.php", true),
+        ("/up/a.jpg/x.php/", true),
+        ("/up/a.jpg/x/y.php?q=/index.php", true),
+        ("/up/a.jpg/x.php/index.php", true),
+        ("/up/noext/x.php", true),
+        ("/index.php", false),
+        ("/index.php/x.php", false),
+        ("/app.phar/x.php", false),
+        ("/up/v1.0/b.php", false),
+        ("/up/v1.0/missing.php", false),
+        ("/none/x.php", false),
+        // The index of the site root answers this one.
+        ("/up/a.jpg/x", false),
+    ] {
+        assert_eq!(p.runs_no_script(target.as_bytes()), refused, "{target}");
+    }
+    assert!(!pool_at("/nonexistent", "index.php").runs_no_script(b"/up/a.jpg/x.php"));
+}
+
+/// A long path costs no more looks at the disk than the folders of it that exist, and at most 64.
+#[test]
+fn a_long_script_path_is_looked_at_a_bounded_number_of_times() {
+    let dir = crate::test_dir::TestDir::new(&format!("wafio-fcgi-deep-{}", std::process::id()));
+    let deep = "/d".repeat(80);
+    std::fs::create_dir_all(dir.join(format!("site{deep}"))).unwrap();
+    let p = pool_at(&dir.join("site").display().to_string(), "index.php");
+    let looks = |path: String| {
+        let mut n = 0;
+        let refused = p.runs_no_script_with(path.as_bytes(), |name| {
+            n += 1;
+            std::fs::metadata(name)
+        });
+        (refused, n)
+    };
+    // The doc root and the first name, which is missing.
+    let missing = format!("/none{}/x.php", "/a".repeat(3000));
+    assert_eq!(looks(missing), (false, 2));
+    assert_eq!(looks(format!("{deep}/x.php")), (true, 64));
+    assert_eq!(looks(format!("{}/x.php", "/d".repeat(60))), (false, 62));
+}
+
+#[test]
 fn a_folder_script_sets_the_script_and_leaves_the_request_uri() {
     let p = pool_at("/srv", "index.php");
     let script = Some(&b"/caf\xc3\xa9/index.php"[..]);
@@ -618,6 +674,9 @@ fn parse_stdout_variants() {
     assert_eq!(r.body, b"<p>hi</p>");
     let r = parse_cgi_reply(b"Location: /x\n\nbody");
     assert_eq!((r.status, r.body.as_slice()), (200, &b"body"[..]));
+    // The first blank line ends the head, whatever follows it in the body.
+    let r = parse_cgi_reply(b"A: 1\n\none\r\n\r\ntwo");
+    assert_eq!(r.body, b"one\r\n\r\ntwo");
     let r = parse_cgi_reply(b"no header boundary");
     assert_eq!(
         (r.headers.len(), r.body.as_slice()),
@@ -927,6 +986,7 @@ async fn do_request_against_fake_responder() {
             b"203.0.113.9",
             &headers,
             &body,
+            |_| true,
         )
         .await
         .unwrap();
@@ -954,7 +1014,16 @@ async fn each_request_gets_its_own_connection_and_flags_zero() {
         FastCgiConnectionPool::new("tcp", &fpm.addr.to_string(), 4, FastCgiDeadlines::default());
     for _ in 0..2 {
         let resp = pool
-            .send_request(b"GET", b"/", None, b"site", b"203.0.113.9", &[], b"")
+            .send_request(
+                b"GET",
+                b"/",
+                None,
+                b"site",
+                b"203.0.113.9",
+                &[],
+                b"",
+                |_| true,
+            )
             .await
             .unwrap();
         assert_eq!(resp.status, 201);
@@ -997,7 +1066,7 @@ async fn a_record_for_another_request_fails_the_request() {
             FastCgiDeadlines::default(),
         );
         let err = pool
-            .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
+            .send_request(b"GET", b"/", None, b"h", b"r", &[], b"", |_| true)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1030,8 +1099,17 @@ fn kept_upstream(fpm: &FakeFpm) -> Arc<FastCgiConnectionPool> {
 
 /// One GET through `pool`.
 async fn get_once(pool: &Arc<FastCgiConnectionPool>) -> Result<FastCgiReply, String> {
-    pool.send_request(b"GET", b"/", None, b"site", b"203.0.113.9", &[], b"")
-        .await
+    pool.send_request(
+        b"GET",
+        b"/",
+        None,
+        b"site",
+        b"203.0.113.9",
+        &[],
+        b"",
+        |_| true,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1048,6 +1126,7 @@ async fn a_kept_connection_is_reused_and_every_request_has_its_own_random_id() {
             b"203.0.113.9",
             &[],
             &body,
+            |_| true,
         )
         .await
         .unwrap();
@@ -1216,7 +1295,7 @@ async fn read_timeout_and_dial_error() {
         },
     );
     let err = pool
-        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
+        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"", |_| true)
         .await
         .unwrap_err();
     assert_eq!(err, "fcgi: read header: timed out");
@@ -1232,7 +1311,7 @@ async fn read_timeout_and_dial_error() {
         FastCgiDeadlines::default(),
     );
     let err = dead
-        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"")
+        .send_request(b"GET", b"/", None, b"h", b"r", &[], b"", |_| true)
         .await
         .unwrap_err();
     assert!(
@@ -1240,4 +1319,220 @@ async fn read_timeout_and_dial_error() {
         "{err}"
     );
     assert_eq!(dead.open_connection_count(), 0);
+}
+
+// ---- replies longer than the caller holds ----
+
+/// What the replies below are held up to.
+const WHOLE: usize = 100_000;
+const HEAD: &str = "Content-Type: application/zip\r\n\r\n";
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// The records of one reply to request `id`: `stdout` in records of an odd length, so that they
+/// are padded, each behind a STDERR record, and END_REQUEST with `end` as its protocol status
+/// (`None`: the reply stops without one).
+async fn records(id: u16, stdout: &[u8], end: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in stdout.chunks(30_001) {
+        send_record(&mut out, None, id, FCGI_STDERR, b"PHP notice")
+            .await
+            .unwrap();
+        send_record(&mut out, None, id, FCGI_STDOUT, part)
+            .await
+            .unwrap();
+    }
+    if let Some(status) = end {
+        let body = [0, 0, 0, 0, status, 0, 0, 0];
+        send_record(&mut out, None, id, FCGI_END_REQUEST, &body)
+            .await
+            .unwrap();
+    }
+    out
+}
+
+/// Answers every request with [`records`] of `stdout` and `end`. A connection stays open until
+/// the client closes it, which `closed` counts; one whose reply has no END_REQUEST is closed at
+/// once.
+async fn replying(stdout: Vec<u8>, end: Option<u8>) -> (std::net::SocketAddr, Arc<AtomicU64>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let closed: Arc<AtomicU64> = Arc::default();
+    let clo = closed.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = ln.accept().await.unwrap();
+            let (stdout, clo) = (stdout.clone(), clo.clone());
+            tokio::spawn(async move {
+                let mut id = 0;
+                loop {
+                    let mut h = [0u8; 8];
+                    if c.read_exact(&mut h).await.is_err() {
+                        clo.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let len = usize::from(h[4]) << 8 | usize::from(h[5]);
+                    let mut content = vec![0u8; len + usize::from(h[6])];
+                    c.read_exact(&mut content).await.unwrap();
+                    match h[1] {
+                        FCGI_BEGIN_REQUEST => id = u16::from_be_bytes([h[2], h[3]]),
+                        FCGI_STDIN if len == 0 => {
+                            let sent = c.write_all(&records(id, &stdout, end).await).await;
+                            if sent.is_err() || end.is_none() {
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, closed)
+}
+
+async fn long_reply(
+    stdout: Vec<u8>,
+    end: Option<u8>,
+    method: &[u8],
+) -> (
+    Arc<FastCgiConnectionPool>,
+    Arc<AtomicU64>,
+    Result<FastCgiReply, String>,
+) {
+    let (addr, closed) = replying(stdout, end).await;
+    let pool = parse_upstream_spec(
+        &format!("fcgi://{addr}"),
+        "/srv",
+        "",
+        true,
+        1,
+        FastCgiDeadlines::default(),
+    )
+    .unwrap();
+    let reply = pool
+        .send_request(method, b"/", None, b"h", b"r", &[], b"", |n| n <= WHOLE)
+        .await;
+    (pool, closed, reply)
+}
+
+/// The body and how it ended.
+async fn drain(mut rest: FastCgiBody) -> (Vec<u8>, Result<(), String>) {
+    let mut body = Vec::new();
+    loop {
+        match rest.next().await {
+            Ok(Some(piece)) => body.extend_from_slice(&piece),
+            Ok(None) => return (body, Ok(())),
+            Err(e) => return (body, Err(e)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_body_at_the_limit_is_held_whole_and_a_longer_one_comes_in_pieces() {
+    for len in [WHOLE, WHOLE + 1, 4 * WHOLE] {
+        let stdout = [HEAD.as_bytes(), &pattern(len)].concat();
+        let (pool, _closed, reply) = long_reply(stdout, Some(0), b"GET").await;
+        let mut reply = reply.unwrap();
+        assert_eq!(reply.headers[0].1, [b"application/zip".to_vec()]);
+        let body = match reply.rest.take() {
+            None => {
+                assert_eq!(len, WHOLE, "held whole");
+                reply.body
+            }
+            Some(rest) => {
+                assert!(len > WHOLE, "held in pieces at {len}");
+                assert_eq!((reply.body.len(), rest.length()), (0, None));
+                // The connection is the body's until the reply ends.
+                assert_eq!((pool.open_connection_count(), pool.idle_count()), (1, 0));
+                let (body, end) = drain(rest).await;
+                end.unwrap();
+                body
+            }
+        };
+        assert!(body == pattern(len), "{len}: {} bytes differ", body.len());
+        assert_eq!(pool.idle_count(), 1, "{len}: the connection is kept");
+    }
+}
+
+#[tokio::test]
+async fn a_declared_length_is_the_length_of_the_body() {
+    let head = |n: usize| format!("Content-length: {n}\r\n\r\n").into_bytes();
+    let len = 3 * WHOLE;
+    // Said and sent; said and more sent; said and less sent.
+    for sent in [len, len + 10, len - 10] {
+        let stdout = [head(len), pattern(sent)].concat();
+        let (pool, closed, reply) = long_reply(stdout, Some(0), b"GET").await;
+        let rest = reply.unwrap().rest.expect("longer than is held");
+        assert_eq!(rest.length(), Some(len as u64));
+        let (body, end) = drain(rest).await;
+        assert!(body == pattern(len.min(sent)), "{sent}: {}", body.len());
+        if sent < len {
+            assert_eq!(
+                end.unwrap_err(),
+                "fcgi: the reply ended 10 bytes short of its Content-Length"
+            );
+            wait_for(&closed, 1).await;
+            assert_eq!((pool.open_connection_count(), pool.idle_count()), (0, 0));
+        } else {
+            end.unwrap();
+            assert_eq!(pool.idle_count(), 1, "{sent}");
+        }
+    }
+    // A length within the limit says nothing about a longer body: it goes out without one.
+    let stdout = [head(10), pattern(len)].concat();
+    let (_pool, _closed, reply) = long_reply(stdout, Some(0), b"GET").await;
+    let rest = reply.unwrap().rest.unwrap();
+    assert_eq!(rest.length(), None);
+    assert!(drain(rest).await.0 == pattern(len));
+}
+
+#[tokio::test]
+async fn a_reply_that_is_cut_or_not_completed_is_an_error_and_its_connection_closes() {
+    let stdout = [HEAD.as_bytes(), &pattern(3 * WHOLE)].concat();
+    for (end, want) in [
+        (None, "fcgi: read header: unexpected EOF"),
+        (Some(2), "fcgi: request not completed, protocol status 2"),
+    ] {
+        let (pool, _closed, reply) = long_reply(stdout.clone(), end, b"GET").await;
+        let (_, ended) = drain(reply.unwrap().rest.unwrap()).await;
+        assert_eq!(ended.unwrap_err(), want);
+        assert_eq!((pool.open_connection_count(), pool.idle_count()), (0, 0));
+    }
+    // The same for a reply that is held whole.
+    let (pool, _closed, reply) = long_reply(HEAD.into(), Some(2), b"GET").await;
+    assert_eq!(
+        reply.unwrap_err(),
+        "fcgi: request not completed, protocol status 2"
+    );
+    assert_eq!((pool.open_connection_count(), pool.idle_count()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_body_dropped_before_its_end_closes_the_connection() {
+    let stdout = [HEAD.as_bytes(), &pattern(20 * WHOLE)].concat();
+    let (pool, closed, reply) = long_reply(stdout, Some(0), b"GET").await;
+    let mut rest = reply.unwrap().rest.unwrap();
+    assert!(rest.next().await.unwrap().is_some());
+    drop(rest);
+    wait_for(&closed, 1).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_eq!((pool.open_connection_count(), pool.idle_count()), (0, 0));
+}
+
+/// An answer that sends no body has none to hand out in pieces.
+#[tokio::test]
+async fn head_and_304_answers_are_held_whole() {
+    let long = pattern(2 * WHOLE);
+    for (method, head) in [
+        (&b"HEAD"[..], HEAD),
+        (&b"GET"[..], "Status: 304 Not Modified\r\n\r\n"),
+    ] {
+        let stdout = [head.as_bytes(), &long].concat();
+        let (_pool, _closed, reply) = long_reply(stdout, Some(0), method).await;
+        let reply = reply.unwrap();
+        assert!(reply.rest.is_none() && reply.body == long);
+    }
 }

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Security Check | WAFio</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    background: linear-gradient(135deg, #0f0f1a 0%, #1a1a2e 50%, #0d1117 100%);
+    display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    color: #e2e8f0;
+  }
+  .card {
+    background: rgba(26, 26, 46, 0.9);
+    border: 1px solid rgba(20, 184, 166, 0.25);
+    border-radius: 16px;
+    padding: 2.5rem 2rem;
+    width: 100%; max-width: 620px;
+    backdrop-filter: blur(12px);
+  }
+  .logo { font-size: 1.5rem; font-weight: 800; letter-spacing: -.02em; color: #f1f5f9; margin: 0 auto 1.5rem; display: block; text-align: center; }
+  .shield-wrap {
+    width: 64px; height: 64px; border-radius: 50%;
+    background: linear-gradient(135deg, rgba(20,184,166,0.2), rgba(20,184,166,0.05));
+    border: 1px solid rgba(20,184,166,0.3);
+    display: flex; align-items: center; justify-content: center;
+    margin: 0 auto 1.25rem;
+  }
+  .shield-wrap svg { width: 30px; height: 30px; }
+  h1 { font-size: 1.25rem; font-weight: 700; color: #f0f0f8; margin-bottom: .5rem; }
+  .sub { font-size: .875rem; color: #94a3b8; line-height: 1.5; margin-bottom: 1.75rem; }
+  .spinner-row {
+    display: flex; align-items: center; gap: .75rem;
+    background: rgba(20,184,166,0.08);
+    border: 1px solid rgba(20,184,166,0.2);
+    border-radius: 10px;
+    padding: .875rem 1rem;
+    margin-bottom: 1.25rem;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #14b8a6; flex-shrink: 0; animation: pulse 1.4s ease-in-out infinite; }
+  .dot:nth-child(2) { animation-delay: .2s; }
+  .dot:nth-child(3) { animation-delay: .4s; }
+  @keyframes pulse { 0%,80%,100% { opacity: .25; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+  .status-text { font-size: .8125rem; color: #64748b; }
+  .footer { font-size: .75rem; color: #475569; margin-top: 1.5rem; }
+  .footer a { color: #14b8a6; text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">WAF<span style="color:#14b8a6">io</span></div>
+  <div class="shield-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="#14b8a6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+    </svg>
+  </div>
+  <h1>Checking Your Browser</h1>
+  <p class="sub">Please wait while we verify your browser is safe.<br>This usually takes just a moment.</p>
+  <div class="spinner-row">
+    <div class="dot"></div><div class="dot"></div><div class="dot"></div>
+    <span class="status-text">Running security checks...</span>
+  </div>
+  {{WAFIO_INJECT}}
+  <p class="footer">Protected by <a href="https://wafio.cloud">WAFio</a> &mdash; Web Application Firewall</p>
+</div>
+</body>
+</html>

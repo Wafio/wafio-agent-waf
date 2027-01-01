@@ -193,29 +193,35 @@ pub fn parse_ip_list(text: &[u8]) -> Result<Vec<AddressRange>, String> {
 /// One CIDR or IP per line, '#' comments, sorted and merged. `text` is what
 /// was read and `read_err` the error the read ended with (None = EOF). Lines split like a
 /// line scanner; on an error (`read_err`, or a line of 64 KiB or more) the ranges parsed so
-/// far come back, unsorted and unmerged, with the error.
+/// far come back with the error. Lines of which none is a range are an error too (an error
+/// page); an empty file, or one of comments only, is an empty list.
 pub fn parse_netset_partial(
     text: &[u8],
     read_err: Option<String>,
 ) -> (Vec<AddressRange>, Option<String>) {
     let mut ranges = Vec::new();
+    let mut err = read_err;
+    let mut entries = false;
     for line in text.split(|&c| c == b'\n') {
         if line.len() >= 64 * 1024 {
-            return (ranges, Some("bufio.Scanner: token too long".into()));
+            err = Some("bufio.Scanner: token too long".into());
+            break;
         }
         let line = wafio_bytetext::strings::trim_whitespace(line);
         if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
+        entries = true;
         if let Some(r) = cidr_bounds(line) {
             ranges.push(r);
         }
     }
-    if read_err.is_some() {
-        return (ranges, read_err);
+    if err.is_none() && entries && ranges.is_empty() {
+        err = Some("no address or network in the list".into());
     }
+    // The search needs them in order, also the ones read before a failure.
     ranges.sort_by_key(|r| r.start);
-    (coalesce_ranges(ranges), None)
+    (coalesce_ranges(ranges), err)
 }
 
 /// Parses a CIDR (address without zone, decimal prefix ≤ bit length):
@@ -297,7 +303,7 @@ pub fn coalesce_ranges(input: Vec<AddressRange>) -> Vec<AddressRange> {
     let mut out: Vec<AddressRange> = Vec::with_capacity(input.len());
     for r in input {
         if let Some(last) = out.last_mut()
-            && r.start <= last.end.wrapping_add(1)
+            && r.start <= last.end.saturating_add(1)
         {
             if r.end > last.end {
                 last.end = r.end;
@@ -382,12 +388,12 @@ mod tests {
             (
                 vec![
                     AddressRange {
-                        start: 0x09090909,
-                        end: 0x09090909
-                    },
-                    AddressRange {
                         start: 0x01010100,
                         end: 0x010101FF
+                    },
+                    AddressRange {
+                        start: 0x09090909,
+                        end: 0x09090909
                     }
                 ],
                 true
@@ -399,7 +405,7 @@ mod tests {
         assert_eq!(c.check(b"9.9.9.9"), ReputationLevel::Block);
         assert_eq!(c.check(b"5.6.7.8"), ReputationLevel::Challenge);
         assert_eq!(c.check(b"8.8.8.8"), ReputationLevel::Clean);
-        assert_eq!(c.check(b"1.1.1.5"), ReputationLevel::Clean); // unsorted: the binary search misses it
+        assert_eq!(c.check(b"1.1.1.5"), ReputationLevel::Block);
         // Both failed: the DB stays as it was.
         c.load_partial(
             (
@@ -455,6 +461,39 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_range_that_ends_at_the_last_address_covers_what_is_inside_it() {
+        let c = ReputationChecker::new();
+        c.store(ReputationLists {
+            block: parse_ip_list(b"128.0.0.0/1\n192.0.2.0/24\n203.0.113.0/24\n").unwrap(),
+            challenge: vec![],
+        });
+        assert_eq!(c.check(b"198.51.100.7"), ReputationLevel::Block);
+    }
+
+    #[test]
+    fn the_ranges_read_before_a_failure_are_searched() {
+        let text = [
+            b"203.0.113.0/24\n198.51.100.0/24\n1.2.3.0/24\n9.9.9.0/24\n#".as_slice(),
+            &[b'x'; 70000],
+        ]
+        .concat();
+        let (ranges, err) = parse_netset_partial(&text, None);
+        assert!(err.is_some());
+        let c = ReputationChecker::new();
+        c.load_partial((ranges, err), (vec![], None), true);
+        assert_eq!(c.check(b"203.0.113.7"), ReputationLevel::Block);
+    }
+
+    #[test]
+    fn a_page_is_no_list_and_an_empty_file_is_an_empty_one() {
+        assert!(
+            parse_ip_list(b"<html>\n<title>429</title>\nToo many requests\n</html>\n").is_err()
+        );
+        assert_eq!(parse_ip_list(b"# nothing\n\n"), Ok(vec![]));
+        assert_eq!(parse_ip_list(b""), Ok(vec![]));
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub const MAX_HOSTS: usize = 100;
 /// The longest `acme_request_id`.
 const MAX_REQUEST_ID: usize = 128;
 /// The HTTPS listener of an app that names none.
-const DEFAULT_LISTEN: &str = "0.0.0.0:443";
+pub(crate) const DEFAULT_LISTEN: &str = "0.0.0.0:443";
 
 /// Where the certificate of an app comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

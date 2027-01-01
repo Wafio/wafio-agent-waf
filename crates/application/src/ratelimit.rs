@@ -18,6 +18,8 @@ pub trait RateLimitStore: Send + Sync {
         window_sec: i64,
         lockout_sec: i64,
     ) -> bool;
+    /// Whether scope+key is in a lockout. Counts nothing and makes no bucket.
+    fn locked_out(&self, scope: &[u8], key: &[u8]) -> bool;
     /// Clears the state of one scope+key.
     fn unblock(&self, scope: &[u8], key: &[u8]);
 }
@@ -57,8 +59,9 @@ fn locked(now: Instant, b: &Bucket) -> bool {
     b.locked_until.is_some_and(|l| now < l)
 }
 
+/// `n` seconds, at most the 136 years a clock can always be moved on by.
 fn secs(n: i64) -> Duration {
-    Duration::from_secs(n.max(0) as u64)
+    Duration::from_secs(n.clamp(0, i64::from(u32::MAX)) as u64)
 }
 
 /// In-memory RateLimitStore: one fixed-window counter per scope+key, at most
@@ -190,6 +193,13 @@ impl RateLimitStore for MemoryStore {
             }
         });
         allowed
+    }
+
+    fn locked_out(&self, scope: &[u8], key: &[u8]) -> bool {
+        let mut out = false;
+        let mut read = |b: &mut Bucket| out = locked(Instant::now(), b);
+        self.data.get(&store_key(scope, key), Some(&mut read));
+        out
     }
 
     fn unblock(&self, scope: &[u8], key: &[u8]) {

@@ -11,14 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::siem::SiemEventSender;
-use tokio::sync::Semaphore;
+use wafio_agent_io::fair_slots::FairSlots;
 use wafio_agent_io::fastcgi_client::{
     FastCgiConnectionPool, FastCgiDeadlines, parse_upstream_spec,
 };
 use wafio_agent_io::ip_jail::JailTracker;
 use wafio_agent_io::ws_config::{WsAppPolicy, parse_ws_app_policy};
 use wafio_agent_pages::challenge::ChallengeSettings;
+use wafio_agent_pages::good_bots::GoodBots;
 use wafio_application::AnalyzeConfig;
+use wafio_application::deps::engine::BotProtectionConfig;
 use wafio_domain::text_helpers::quote;
 use wafio_domain::{
     ProxyConfig, is_unlimited, parse_maintenance, parse_proxy_config, path_upstreams_fault,
@@ -38,10 +40,17 @@ use crate::static_files::{StaticFolder, StaticSpec};
 pub struct AppAnalysisSetup {
     /// The analysis config, `cache_base_semantic_config` already called.
     pub analyze: AnalyzeConfig,
+    /// What the regex conditions of the rules in `analyze` read, counted by the first request.
+    pub regex_reads: std::sync::OnceLock<wafio_engine_rules::RegexReads>,
     /// The challenge settings; `None` = no challenge configured. Prepared
     /// (`finalize_challenge_settings`); the app's falls back to the project's when the app has none
     /// enabled.
     pub challenge: Option<ChallengeSettings>,
+    /// The good bots of the app's rules, with the published addresses of the bundle the rules
+    /// came in.
+    pub good_bots: GoodBots,
+    /// The bot protection lists as the customer wrote them, without the built-in entries.
+    pub own_bot_lists: Option<BotProtectionConfig>,
     /// The IP jail (`--jail-threshold` …); `None` = L7→XDP jail off.
     pub jail: Option<Arc<JailTracker>>,
     /// The verdicts a webhook receives (`siem.enabled` with a `webhook_url`); `None` = no SIEM.
@@ -130,7 +139,7 @@ impl fmt::Debug for TlsSite {
 
 /// What answers the requests of a route, or of one path of it.
 pub(crate) struct Backend {
-    /// The address as configured, for the log.
+    /// The address as configured, without userinfo, for the log.
     pub upstream: String,
     pub target: Target,
     /// The start of the public path that is not sent on: `strip_path_prefix` for the app's own
@@ -152,7 +161,7 @@ pub(crate) struct HttpTarget {
     pub unix: Option<String>,
     /// The connection cap (`max_conns`), for this backend alone: one that hangs does not take the
     /// connections of another.
-    pub slots: Arc<Semaphore>,
+    pub slots: Arc<FairSlots>,
     /// Resolved per dial with a one-minute DNS cache.
     dns: Mutex<Option<(Instant, SocketAddr)>>,
 }
@@ -256,15 +265,6 @@ impl Route {
     pub(crate) fn header_buffer_size(&self) -> usize {
         (self.proxy_config.read_buffer_bytes.max(16 * 1024)) as usize
     }
-
-    /// The listener-level settings that cannot change on a running listener.
-    pub(crate) fn listener_limits(&self) -> (i64, i64, usize) {
-        (
-            self.proxy_config.timeouts.read_ms,
-            self.proxy_config.timeouts.write_ms,
-            self.header_buffer_size(),
-        )
-    }
 }
 
 /// The idle connection timeout: 3 s when unset.
@@ -289,6 +289,14 @@ pub fn unix_socket_path_of_upstream(upstream: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `upstream` as log lines and errors show it: without the userinfo of its URL. A unix socket path stays whole.
+fn upstream_label(upstream: &str) -> String {
+    if unix_socket_path_of_upstream(upstream).is_some() || upstream.starts_with("fcgi:unix:") {
+        return upstream.to_string();
+    }
+    wafio_bytetext::url::without_userinfo(upstream).into_owned()
 }
 
 /// The scheme and host of an `http(s)://` upstream (the default port added).
@@ -373,7 +381,7 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
         Duration::from_millis(timeout_or_default_ms(pxy.timeouts.upstream_ms, 30000).max(0) as u64);
     let upstream_unlimited = is_unlimited(pxy.timeouts.upstream_ms);
     let connect_ms = timeout_or_default_ms(pxy.timeouts.connect_ms, 0);
-    let target = |upstream: &str, doc_root: &str, index: &str, keep_conn: bool| {
+    let build = |upstream: &str, doc_root: &str, index: &str, keep_conn: bool| {
         if upstream.starts_with("fcgi:") {
             let to = FastCgiDeadlines {
                 read: upstream_to,
@@ -400,12 +408,30 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
             scheme,
             host,
             unix,
-            slots: Arc::new(Semaphore::new(pxy.max_conns.clamp(1, 65535) as usize)),
+            slots: FairSlots::new(pxy.max_conns.clamp(1, 65535) as usize),
             dns: Mutex::new(None),
         })))
     };
+    // The builders quote what they read, so a bad upstream with userinfo is read again without it.
+    let target = |upstream: &str, doc_root: &str, index: &str, keep_conn: bool| {
+        build(upstream, doc_root, index, keep_conn).map_err(|e| {
+            let label = upstream_label(upstream);
+            if label == upstream {
+                return e;
+            }
+            build(&label, doc_root, index, keep_conn)
+                .err()
+                .unwrap_or_else(|| {
+                    format!(
+                        "app {}: upstream {}: bad userinfo",
+                        quote(app.app_id.as_bytes()),
+                        quote(label.as_bytes())
+                    )
+                })
+        })
+    };
     let main = Backend {
-        upstream: upstream.to_string(),
+        upstream: upstream_label(upstream),
         target: target(
             upstream,
             &app.fcgi_doc_root,
@@ -424,7 +450,7 @@ pub fn build_route(app: &AppSpec) -> Result<Route, String> {
         )
         .map_err(|e| format!("{e} (the backend of path {})", p.path))?;
         let backend = Backend {
-            upstream: p.upstream_url.clone(),
+            upstream: upstream_label(&p.upstream_url),
             target,
             strip: if p.strip_path {
                 p.path.clone()
@@ -493,6 +519,87 @@ mod tests {
         );
         assert_eq!(unix_socket_path_of_upstream("unix:"), None);
         assert_eq!(unix_socket_path_of_upstream("http://127.0.0.1:80"), None);
+    }
+
+    fn spec(upstream: &str, path_upstream: &str) -> AppSpec {
+        AppSpec {
+            app_id: "a".into(),
+            listen_host: String::new(),
+            listen_port: 0,
+            upstream: upstream.into(),
+            mode: "block".into(),
+            proxy_config: format!(
+                r#"{{"path_upstreams":[{{"path":"/api","upstream_url":"{path_upstream}"}}]}}"#
+            )
+            .into_bytes(),
+            rules_json: Vec::new(),
+            fcgi_doc_root: String::new(),
+            fcgi_index: String::new(),
+            fcgi_keep_conn: false,
+            maintenance: Vec::new(),
+            analysis: Arc::default(),
+            tls: None,
+            compression: None,
+            static_files: None,
+            cache: None,
+            session_cookies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_label_of_an_upstream_has_no_userinfo() {
+        for (upstream, label) in [
+            ("http://bob:s3cret@127.0.0.1:1/x", "http://127.0.0.1:1/x"),
+            ("HTTPS://bob@example.com", "HTTPS://example.com"),
+            (
+                "http://bob:s3cret@127.0.0.1:1/a@b",
+                "http://127.0.0.1:1/a@b",
+            ),
+            ("http://127.0.0.1:1/a@b", "http://127.0.0.1:1/a@b"),
+            (
+                "fcgi://bob:s3cret@127.0.0.1:9000?root=/srv",
+                "fcgi://127.0.0.1:9000?root=/srv",
+            ),
+            ("fcgi:bob:s3cret@127.0.0.1", "fcgi:127.0.0.1"),
+            (
+                "fcgi://bob:s3cret@127.0.0.1:9000?root=/home/a@b",
+                "fcgi://127.0.0.1:9000?root=/home/a@b",
+            ),
+            (
+                "fcgi://127.0.0.1:9000?root=/home/a@b",
+                "fcgi://127.0.0.1:9000?root=/home/a@b",
+            ),
+            ("http://127.0.0.1:1", "http://127.0.0.1:1"),
+            ("unix:/run/php@8.sock", "unix:/run/php@8.sock"),
+            ("http://unix:/run/a@b.sock:", "http://unix:/run/a@b.sock:"),
+            ("fcgi:unix:/run/php@8.sock", "fcgi:unix:/run/php@8.sock"),
+        ] {
+            let route = build_route(&spec(upstream, upstream)).expect(upstream);
+            assert_eq!(route.main.upstream, label);
+            assert_eq!(route.paths[0].1.upstream, label);
+        }
+    }
+
+    #[test]
+    fn a_bad_upstream_is_refused_without_its_userinfo() {
+        for upstream in [
+            "http://bob:s3cret@[::1",
+            "http://bob:s3/cret@h",
+            "http://bob:s3#cret@h",
+            "http://bob:s3cret@h/%zz",
+            "ftp://bob:s3cret@h",
+            "bob:s3cret@h:80",
+            "fcgi://bob:s3cret@[::1",
+            "fcgi:bob:s3cret@",
+        ] {
+            for (main, path) in [(upstream, "http://h"), ("http://h", upstream)] {
+                let refusal = build_route(&spec(main, path)).err().expect(upstream);
+                for secret in ["bob", "s3", "cret"] {
+                    assert!(!refusal.contains(secret), "{upstream}: {refusal}");
+                }
+                assert!(refusal.starts_with("app \"a\": "), "{refusal}");
+            }
+        }
     }
 
     #[test]

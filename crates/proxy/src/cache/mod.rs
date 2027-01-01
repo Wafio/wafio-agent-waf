@@ -6,9 +6,9 @@
 //! stale (`refresh`); and what a purge names (`purge`).
 //!
 //! Only a request the verdict allows reads or fills it: a log or monitor verdict, an upgrade, a body
-//! on a `GET`, a method override, a path under a `bypass` rule and a visitor who is signed in (unless
-//! a rule says to keep for them) go to the application as they are, unread and unstored
-//! (`X-Cache: BYPASS`). The agent never keeps what is private to a visitor: see [`decide`] for every
+//! on a `GET`, a method override, a path under a `bypass` rule, a visitor who is signed in (unless
+//! a rule says to keep for them) and a key over [`key::PRIMARY_KEY_MAX`] go to the application as
+//! they are, unread and unstored (`X-Cache: BYPASS`). The agent never keeps what is private to a visitor: see [`decide`] for every
 //! case.
 
 mod control;
@@ -32,6 +32,7 @@ use bytes::Bytes;
 use tokio::sync::OwnedSemaphorePermit;
 use wafio_domain::ip_address::IpAddress;
 
+use crate::answer_room::Room;
 use crate::compress::media_type;
 use crate::config::Route;
 use crate::fastcgi::FcgiScript;
@@ -39,18 +40,19 @@ use crate::proxy::Shared;
 use crate::request::InboundRequest;
 use crate::response::OutboundResponse;
 use crate::signed_in::is_signed_in;
-use crate::static_files::LOOKUP_WAIT;
+use crate::static_files::{LOOKUP_WAIT, parse_http_date};
 use control::{CacheControl, MAX_LIFETIME_S, vary_names};
 use fills::{FillGuard, Turn};
 use format::{Loaded, MAX_KEY, StoredHead, Times};
 use index::MEMORY_COPY_MAX;
 use key::{
-    Bucket, FileId, PrimaryId, file_id, keyed_inputs, primary_id, primary_key,
+    Bucket, FileId, PRIMARY_KEY_MAX, PrimaryId, file_id, keyed_inputs, primary_id, primary_key,
     request_header_values, same_name, variant,
 };
 use stats::Count;
 use store::{Skip, Store};
 
+pub(crate) use host::host_memory;
 pub use host::{CacheRefusal, CacheRefusalCode, HostFacts};
 pub(crate) use key::StaticFile;
 pub use purge::PurgeScope;
@@ -359,6 +361,18 @@ fn has_override(req: &InboundRequest) -> bool {
         .any(|(n, _)| OVERRIDES.iter().any(|o| same_name(n, o)))
 }
 
+/// Whether `Connection` names a header, which is then taken out on the way: the application would
+/// not see a line that the key or `Vary` reads.
+fn connection_names_a_header(req: &InboundRequest) -> bool {
+    const OWN: [&[u8]; 4] = [b"close", b"keep-alive", b"upgrade", b"te"];
+    req.lines
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(b"connection"))
+        .flat_map(|(_, value)| value.split(|&c| c == b','))
+        .map(<[u8]>::trim_ascii)
+        .any(|named| !named.is_empty() && !OWN.iter().any(|o| named.eq_ignore_ascii_case(o)))
+}
+
 /// Whether the peer is a proxy the route trusts to say what it was asked for.
 pub(crate) fn trusts(route: &Route, peer: &IpAddress) -> bool {
     route.proxy_config.may_supply_forwarded_headers(peer)
@@ -366,7 +380,7 @@ pub(crate) fn trusts(route: &Route, peer: &IpAddress) -> bool {
 
 pub(crate) use key::{
     forwarded_host, forwarded_host_or_proto, forwarded_proto, forwarded_scheme, is_https,
-    unkeyed_input,
+    is_plain_http, unkeyed_input,
 };
 
 /// Whether the route has the cache on and the peer is not a proxy it trusts: what such a peer says
@@ -407,6 +421,7 @@ pub(crate) fn plan(
         || !(get || req.method == b"HEAD")
         || has_body(req, body_read)
         || has_override(req)
+        || connection_names_a_header(req)
         || crate::upstream::rewrites_response_body(route, &req.forward_path)
         || req.fcgi_script == Some(FcgiScript::Unknown)
     {
@@ -448,6 +463,9 @@ pub(crate) fn plan(
         bucket,
         &keyed,
     );
+    if primary.len() > PRIMARY_KEY_MAX {
+        return Plan::Bypass;
+    }
     Plan::Lookup(Box::new(Ask {
         primary_id: primary_id(&primary),
         primary,
@@ -507,12 +525,13 @@ fn digits(value: Option<&[u8]>) -> u32 {
 }
 
 /// Whether the answer to `req` may be kept, and under what key and for how long. Never kept: a
-/// status other than 200, 203, 300, 301, 308, 404 and 410 (the last two only with a lifetime of
-/// their own, never the default for files); `Set-Cookie`; `private`, `no-store` and `no-cache`
+/// status other than 200, 203, 300, 301, 308, 404 and 410 (the last two never for the default time
+/// of a file type); `Set-Cookie`; `private`, `no-store` and `no-cache`
 /// (the request's own `Cache-Control` is ignored); a `Vary` of `*`, `Cookie` or `Authorization`,
 /// or of more than four names; a body over the largest object; an encoding other than the
 /// request's own bucket; an answer with no lifetime (`s-maxage`, `max-age`, `Expires` minus `Date`,
-/// a keeping rule's time, or the default for a file type; at most 365 days); and, for a request
+/// a keeping rule's time, or the default for a file type; at most 365 days), or as old as that
+/// lifetime by its `Age` or its `Date`; and, for a request
 /// with a cookie, an answer that is not `public`, has no `s-maxage` and is not a file type, unless
 /// the rule behind the path is one for signed-in visitors. A signed-in visitor (unless such a rule
 /// covers the path), a `Range` and a `HEAD` are refused before ([`plan`], [`Ask::fillable`]).
@@ -554,7 +573,12 @@ pub(crate) fn decide(
         .or(ask.rule_ttl)
         .or(by_type)
         .map_or(0, |n| n.min(MAX_LIFETIME_S));
-    let initial_age = digits(resp.peek(b"Age"));
+    // An answer is at least as old as its `Date` says (RFC 9111, 4.2.3).
+    let since_date = resp
+        .peek(b"Date")
+        .and_then(parse_http_date)
+        .map_or(0, |date| now.saturating_sub(date));
+    let initial_age = digits(resp.peek(b"Age")).max(u32::try_from(since_date).unwrap_or(u32::MAX));
     let left = lifetime.saturating_sub(u64::from(initial_age));
     if left == 0 {
         return Err(NotKept::NoLifetime);
@@ -736,16 +760,27 @@ pub(crate) struct Ctx<'a> {
     pub remote: &'a str,
 }
 
-/// A copy the index named, read. The share of the budget of bytes in flight that a read from disk
-/// took is held with it, so a crowd of requests for a big copy cannot hold more of them in memory
-/// than the budget allows.
+/// A copy the index named, read. The body of one read from disk holds its share of the budget of
+/// bytes in flight (see [`InFlight`]), so a crowd of requests for a big copy cannot hold more of
+/// them in memory than the budget allows.
 struct Copy {
     id: FileId,
     loaded: Arc<Loaded>,
     from_memory: bool,
     hits: u32,
-    permit: Option<OwnedSemaphorePermit>,
 }
+
+/// A body with its share of the budget of bytes in flight.
+struct InFlight(Bytes, #[allow(dead_code)] OwnedSemaphorePermit);
+
+impl AsRef<[u8]> for InFlight {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// How long a request waits for the share of its copy before it goes to the application.
+const SHARE_WAIT: Duration = Duration::from_millis(500);
 
 /// The copy for the request, fresh or not, read from memory or disk; `None` for no copy, a file
 /// that fails its check, and a disk that gives no slot or no answer.
@@ -761,14 +796,14 @@ async fn load(cx: &Ctx<'_>, ask: &Ask, now: u64) -> Option<Copy> {
         found
     };
     let (id, hits, size) = (found.id, found.hits, found.size);
-    let (loaded, from_memory, permit) = match found.mem.clone() {
-        Some(copy) => (copy, true, None),
+    let (loaded, from_memory) = match found.mem.clone() {
+        Some(copy) => (copy, true),
         None => {
-            let permit = app
+            let share = app
                 .budget()
                 .clone()
-                .try_acquire_many_owned(u32::try_from(size).ok()?)
-                .ok()?;
+                .acquire_many_owned(u32::try_from(size).ok()?);
+            let permit = tokio::time::timeout(SHARE_WAIT, share).await.ok()?.ok()?;
             let reader = app.clone();
             // Made here, not on a disk thread: see `static_files::LOOKUP_READ_MAX`.
             let body = Vec::with_capacity(usize::try_from(size).ok()?);
@@ -779,7 +814,9 @@ async fn load(cx: &Ctx<'_>, ask: &Ask, now: u64) -> Option<Copy> {
                     (reader.read(&found, body), permit)
                 })
                 .await?;
-            (Arc::new(read.ok()?), false, Some(permit))
+            let mut read = read.ok()?;
+            read.body = Bytes::from_owner(InFlight(read.body, permit));
+            (Arc::new(read), false)
         }
     };
     Some(Copy {
@@ -787,7 +824,6 @@ async fn load(cx: &Ctx<'_>, ask: &Ask, now: u64) -> Option<Copy> {
         loaded,
         from_memory,
         hits,
-        permit,
     })
 }
 
@@ -837,7 +873,6 @@ pub(crate) struct Old {
     windows: Windows,
     /// What to ask the application with; only a request that may fill asks.
     validator: Option<Validator>,
-    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// What a request carries past the cache step to the application.
@@ -876,14 +911,21 @@ fn fresh(
 ) -> (Box<OutboundResponse>, Label) {
     // The second hit of a small copy puts it in memory, so the third reads no disk.
     if !copy.from_memory && copy.hits >= 2 && copy.loaded.size <= MEMORY_COPY_MAX {
-        app.index().admit_memory(&copy.id, copy.loaded.clone());
+        let mut kept = Loaded::clone(&copy.loaded);
+        // Memory has its own limit.
+        kept.body = Bytes::copy_from_slice(&kept.body);
+        app.index().admit_memory(&copy.id, Arc::new(kept));
     }
     let label = if copy.from_memory {
         Label::HitMemory
     } else {
         Label::HitDisk
     };
-    (Box::new(hit::answer(cx.req, copy.loaded, now)), label)
+    let mut answer = hit::answer(cx.req, copy.loaded, now);
+    if copy.from_memory {
+        answer.room = Room::shared();
+    }
+    (Box::new(answer), label)
 }
 
 /// What the lookup finds: the answer, or the copy past its life.
@@ -919,15 +961,15 @@ async fn settle(cx: &Ctx<'_>, ask: &Ask, app: &Arc<AppCache>, first: bool) -> Se
         validator,
         copy: copy.loaded,
         windows,
-        _permit: copy.permit,
     };
     if first && late < windows.revalidate {
         let answer = hit::answer(cx.req, old.copy.clone(), now);
         if ask.fillable
             && app.can_store()
+            && let Some(slot) = app.refresh_slot(refresh::at_once(cx.route))
             && let Some(guard) = app.fills().try_lead(ask.primary_id, now)
         {
-            refresh::spawn(cx, ask, old, guard);
+            refresh::spawn(cx, ask, old, guard, slot);
         }
         return Settled::Answer(Box::new(answer), Label::Stale);
     }
@@ -975,7 +1017,8 @@ pub(crate) async fn take_turn(
                 return None;
             }
             Turn::Wait(rx) => {
-                let ended = fills::wait(rx).await;
+                // Another request fetches the answer: this one only queues for it.
+                let ended = wafio_agent_io::queue::queued(fills::wait(rx)).await;
                 match settle(cx, ask, app, false).await {
                     Settled::Answer(answer, label) => return Some((answer, label)),
                     Settled::Old(old) => pending.old = old.or(pending.old.take()),
@@ -1124,6 +1167,8 @@ pub(crate) async fn drop_copies(
     let _ = tokio::time::timeout(STORE_WAIT, job).await;
 }
 
+#[cfg(test)]
+mod age_tests;
 #[cfg(test)]
 mod fuzz;
 #[cfg(test)]

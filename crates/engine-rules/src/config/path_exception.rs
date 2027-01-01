@@ -126,6 +126,8 @@ pub struct PathFieldRule {
     pub action: String,
     pub aes_key: String,
     pub methods: Vec<String>,
+    /// `refuse`: a request whose field cannot be encrypted is not forwarded. Else it is.
+    pub on_failure: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,6 +171,8 @@ pub struct PathBlockConfig {
 pub struct PathRateLimitConfig {
     pub max_requests: i64,
     pub window_sec: i64,
+    /// An IPv6 client counts by its /64, not by the full address.
+    pub ipv6_network: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -196,6 +200,12 @@ pub struct PathExceptionConfig {
     pub body_size_limit: i64,
     pub login_protection: Option<PathLoginProtection>,
     pub block: Option<PathBlockConfig>,
+    /// The block and the IP rules also hold where a more specific exception decides.
+    pub access_below: bool,
+    /// `access_below` of less specific exceptions does not hold here.
+    pub access_open: bool,
+    /// An exemption by file ending also has to match the script a FastCGI application runs.
+    pub match_script: bool,
     pub rate_limit: Option<PathRateLimitConfig>,
     pub field_rules: Vec<PathFieldRule>,
     pub response_decrypt_aes: String,
@@ -220,6 +230,9 @@ impl PartialEq for PathExceptionConfig {
             && self.body_size_limit == o.body_size_limit
             && self.login_protection == o.login_protection
             && self.block == o.block
+            && self.access_below == o.access_below
+            && self.access_open == o.access_open
+            && self.match_script == o.match_script
             && self.rate_limit == o.rate_limit
             && self.field_rules == o.field_rules
             && self.response_decrypt_aes == o.response_decrypt_aes
@@ -254,6 +267,13 @@ impl PathExceptionConfig {
             || self.semantic_override.is_some()
             || self.tuning.is_some()
             || !self.field_rules.is_empty()
+            || self.access_open
+    }
+
+    /// Whether the pattern names a file ending: a `regex` that ends like `\.css$`, `\.jpe?g$` or
+    /// `\.(css|js)$`. The dashboard reads patterns the same way.
+    pub fn matches_a_file_ending(&self) -> bool {
+        self.match_ == "regex" && names_a_file_ending(&self.path)
     }
 
     /// The parser compiled the regex this exception matches with.
@@ -289,6 +309,22 @@ impl PathExceptionConfig {
         {
             self.compiled_fold_regex = Some(re);
         }
+    }
+}
+
+fn names_a_file_ending(pattern: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let Some(p) = pattern.strip_suffix('$') else {
+        return false;
+    };
+    match p.strip_suffix(')') {
+        Some(group) => group.rsplit_once("\\.(").is_some_and(|(_, names)| {
+            let names = names.strip_prefix("?:").unwrap_or(names);
+            !names.is_empty() && names.chars().all(|c| word(c) || c == '|' || c == '?')
+        }),
+        None => p.rsplit_once("\\.").is_some_and(|(_, name)| {
+            name.starts_with(word) && name.chars().all(|c| word(c) || c == '?')
+        }),
     }
 }
 
@@ -351,7 +387,7 @@ pub(super) fn decode_path_exception(
     v: &Value,
     e: &mut PathExceptionConfig,
 ) -> Result<(), JsonDecodeError> {
-    const F: [&str; 17] = [
+    const F: [&str; 20] = [
         "disabled",
         "path",
         "match",
@@ -369,6 +405,9 @@ pub(super) fn decode_path_exception(
         "field_rules",
         "response_decrypt_aes",
         "response_field_rules",
+        "access_below",
+        "access_open",
+        "match_script",
     ];
     json_decode::object(
         d,
@@ -413,13 +452,16 @@ pub(super) fn decode_path_exception(
                     decode_path_field_rule,
                 )?,
                 15 => json_decode::string(d, v, &mut e.response_decrypt_aes),
-                _ => json_decode::slice(
+                16 => json_decode::slice(
                     d,
                     v,
                     &mut e.response_field_rules,
                     "[]engine.ResponseFieldRule",
                     decode_response_field_rule,
                 )?,
+                17 => json_decode::boolean(d, v, &mut e.access_below),
+                18 => json_decode::boolean(d, v, &mut e.access_open),
+                _ => json_decode::boolean(d, v, &mut e.match_script),
             }
             Ok(())
         },
@@ -533,11 +575,12 @@ fn decode_path_rate_limit(
         v,
         "engine.PathRateLimitConfig",
         "PathRateLimitConfig",
-        &["max_requests", "window_sec"],
+        &["max_requests", "window_sec", "ipv6_network"],
         |d, i, v| {
             match i {
                 0 => json_decode::int(d, v, &mut r.max_requests),
-                _ => json_decode::int(d, v, &mut r.window_sec),
+                1 => json_decode::int(d, v, &mut r.window_sec),
+                _ => json_decode::boolean(d, v, &mut r.ipv6_network),
             }
             Ok(())
         },
@@ -554,14 +597,22 @@ fn decode_path_field_rule(
         v,
         "engine.PathFieldRule",
         "PathFieldRule",
-        &["field", "source", "action", "aes_key", "methods"],
+        &[
+            "field",
+            "source",
+            "action",
+            "aes_key",
+            "methods",
+            "on_failure",
+        ],
         |d, i, v| {
             match i {
                 0 => json_decode::string(d, v, &mut f.field),
                 1 => json_decode::string(d, v, &mut f.source),
                 2 => json_decode::string(d, v, &mut f.action),
                 3 => json_decode::string(d, v, &mut f.aes_key),
-                _ => json_decode::strings(d, v, &mut f.methods)?,
+                4 => json_decode::strings(d, v, &mut f.methods)?,
+                _ => json_decode::string(d, v, &mut f.on_failure),
             }
             Ok(())
         },

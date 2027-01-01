@@ -87,7 +87,10 @@ pub(crate) async fn refuse(
         record_too_large(shared, route, &req, size, peer);
         return Some(OutboundResponse::error(413, "Request body too large"));
     }
-    match pipeline::handle(shared, route, req, Payload::Memory(data), size, peer).await {
+    // The rest of the body is still on its way, and only behind it would the client's end show.
+    let client_left = std::future::pending();
+    let body = Payload::Memory(data);
+    match pipeline::handle(shared, route, req, body, size, peer, client_left).await {
         Ok(Done::Respond(r)) => Some(r),
         _ => None,
     }
@@ -107,7 +110,7 @@ fn record_too_large(
         host: req.host.clone(),
         remote_address: remote.into_bytes(),
         user_agent: req.user_agent.clone(),
-        headers: req.headers.clone(),
+        headers: crate::decision::recorded_headers(route, req),
         body_size: size as i64,
         ..Default::default()
     };

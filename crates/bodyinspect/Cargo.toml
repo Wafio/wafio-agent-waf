@@ -11,9 +11,11 @@ adler2.workspace = true
 brotli.workspace = true
 crc32fast.workspace = true
 miniz_oxide.workspace = true
+tokio = { version = "1", features = ["sync", "macros"] }
 tracing.workspace = true
 wafio-domain.workspace = true
 wafio-bytetext.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+tokio.workspace = true

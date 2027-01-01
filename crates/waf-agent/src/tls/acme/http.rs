@@ -112,7 +112,10 @@ impl HttpClient for Http {
             let (parts, body) = req.into_parts();
             let url = parts.uri.to_string();
             if !allowed {
-                return Err(other(format!("{url} is not an https address")));
+                return Err(other(format!(
+                    "{} is not an https address",
+                    wafio_bytetext::url::without_userinfo(&url)
+                )));
             }
             let body = body_bytes(body).await?;
             // The agent names itself; the client's own name is dropped.

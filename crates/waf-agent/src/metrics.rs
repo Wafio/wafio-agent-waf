@@ -15,8 +15,9 @@ use wafio_proxy::CacheHost;
 use wafio_proxy::metrics::{
     ANALYZE_LATENCY_HISTOGRAM, CACHE_CORRUPT_FILES, COMPRESSED_BROTLI, COMPRESSED_GZIP,
     COMPRESSION_BYTES_IN, COMPRESSION_BYTES_OUT, COMPRESSION_SKIP_REASONS, COMPRESSION_SKIPPED,
-    MAINTENANCE_RESPONSES, PANIC_COUNT, STATIC_BYTES, STATIC_RESPONSES, STATIC_STATUSES,
-    STATIC_UNAVAILABLE, coverage_flag_samples, latency_percentiles,
+    CONNECTION_LIMIT_CLOSED, MAINTENANCE_RESPONSES, PANIC_COUNT, STATIC_BYTES, STATIC_RESPONSES,
+    STATIC_STATUSES, STATIC_UNAVAILABLE, coverage_flag_samples, latency_percentiles,
+    left_waiting_samples,
 };
 
 use crate::tls::metrics::TlsMetrics;
@@ -198,6 +199,11 @@ pub fn register_agent_metrics(
         || u(PANIC_COUNT.load(Ordering::Relaxed)),
     );
     reg.counter(
+        "wafio_waf_connection_limit_closed",
+        "Connections ended or refused because the connection limit of the agent was reached.",
+        || u(CONNECTION_LIMIT_CLOSED.load(Ordering::Relaxed)),
+    );
+    reg.counter(
         "wafio_waf_maintenance_responses",
         "Requests answered with the maintenance page of an app in maintenance mode.",
         || u(MAINTENANCE_RESPONSES.load(Ordering::Relaxed)),
@@ -215,6 +221,16 @@ pub fn register_agent_metrics(
         }],
         value: u(n),
     };
+    reg.labeled_counter(
+        "wafio_waf_requests_left_waiting",
+        "Requests that were not inspected and not forwarded because the client closed the connection while they waited for their inspection, by app.",
+        move || {
+            left_waiting_samples()
+                .iter()
+                .map(|(app, n)| sample("app", app, *n))
+                .collect()
+        },
+    );
     reg.labeled_counter(
         "wafio_waf_compression_responses",
         "Answers sent compressed, by encoding.",
@@ -358,6 +374,11 @@ pub fn register_agent_metrics(
         },
     );
     reg.counter(
+        "wafio_waf_browser_check_panics",
+        "Panics of the browser check: the answer counted as one that could not be judged, or the visitor got the plain check.",
+        || u(wafio_agent_pages::browser_check::check_panics()),
+    );
+    reg.counter(
         "wafio_waf_challenge_verify_limited",
         "Challenge verify POSTs refused with 429 by the per-client-IP limit.",
         || u(wafio_agent_pages::challenge_verify_limit::verify_refused_total()),
@@ -429,7 +450,9 @@ mod tests {
             "wafio_waf_analyze_duration_seconds",
             "wafio_waf_analyze_panics_total",
             "wafio_waf_partial_coverage_flags",
+            "wafio_waf_connection_limit_closed_total",
             "wafio_waf_maintenance_responses_total",
+            "wafio_waf_requests_left_waiting",
             "wafio_waf_ratelimit_evictions_total",
             r#"wafio_waf_compression_responses_total{encoding="br"}"#,
             r#"wafio_waf_compression_bytes_total{dir="in"}"#,
@@ -440,6 +463,7 @@ mod tests {
             "wafio_waf_static_unavailable_total",
             r#"wafio_waf_challenge_pinned_evictions_total{store="spent_tokens"}"#,
             r#"wafio_waf_challenge_pinned_evictions_total{store="revoked_cookies"}"#,
+            "wafio_waf_browser_check_panics_total",
             "wafio_waf_challenge_verify_limited_total",
             "wafio_waf_body_decode_budget_in_use_bytes",
             "wafio_waf_telemetry_queue_length",

@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::clientip::{build_trusted_prefixes, check_trusted_proxies};
-use crate::ip_address::IpPrefix;
+use crate::clientip::{
+    build_trusted_prefixes, check_trusted_proxies, read_address_entry, too_broad,
+};
+use crate::ip_address::{IpAddress, IpPrefix};
 use crate::json_text::{self, Value, key_matches, type_mismatch_text};
+use crate::maintenance::parse_end_time;
 use crate::text_helpers::{eq_ignore_case, quote, trim_whitespace};
 
 /// A proxy_config parse or validation error (user-facing message).
@@ -54,6 +57,73 @@ pub struct ProxyConfig {
     /// `body_spool: false`: long request bodies of the app stay in memory and are never written to
     /// a file. Absent or null means they may be.
     pub body_spool_off: bool,
+    /// `fingerprint_headers_any_peer: false`: the JA4 and JA3 headers count only from a trusted
+    /// proxy. Absent or null: with `trust_forwarded` off they count from any client of an app the
+    /// agent does not serve over TLS.
+    pub fingerprint_any_peer_off: bool,
+    /// `verify_crawler_addresses`: a crawler of the challenge allowlist that publishes its addresses
+    /// passes by its name only from them. Absent or null means false.
+    pub verify_crawler_addresses: bool,
+    /// `block_details: false`: the block page leaves out what the detection found. Absent or null:
+    /// it is shown.
+    pub block_details_off: bool,
+    /// `bot_block`. None (absent): the bot score only records, and the check treats visitors as
+    /// without a score. Some: the score decides who gets the check; `Some(true)` it also refuses.
+    pub bot_block: Option<bool>,
+    /// Addresses the bot score neither checks nor refuses, each until a time.
+    pub bot_exempt: Vec<BotExempt>,
+}
+
+/// One entry of `bot_exempt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotExempt {
+    pub network: IpPrefix,
+    /// Unix seconds.
+    pub until: i64,
+}
+
+impl ProxyConfig {
+    /// Whether an entry of `bot_exempt` holds `client` at `now` (Unix seconds).
+    pub fn bot_exempts(&self, client: &IpAddress, now: i64) -> bool {
+        let client = client.without_ipv4_mapping();
+        self.bot_exempt
+            .iter()
+            .any(|e| now < e.until && e.network.contains(&client))
+    }
+}
+
+/// The entries of `bot_exempt` that can be read, with one log line for those that cannot.
+fn read_bot_exempt(v: &Value) -> Vec<BotExempt> {
+    let items = match v {
+        Value::Null => return Vec::new(),
+        Value::Array(items) => items,
+        _ => {
+            tracing::warn!("proxy_config: bot_exempt is not a list and is ignored");
+            return Vec::new();
+        }
+    };
+    let out: Vec<BotExempt> = items.iter().filter_map(read_exemption).collect();
+    let unread = items.len() - out.len();
+    if unread > 0 {
+        tracing::warn!(
+            "proxy_config: {unread} bot_exempt entries cannot be read or are too broad and are ignored"
+        );
+    }
+    out
+}
+
+fn read_exemption(v: &Value) -> Option<BotExempt> {
+    let Value::Object(members) = v else {
+        return None;
+    };
+    let text = |name| match members.iter().rev().find(|(k, _)| key_matches(k, name)) {
+        Some((_, Value::String(s))) => std::str::from_utf8(s).ok(),
+        _ => None,
+    };
+    Some(BotExempt {
+        network: read_address_entry(text("network")?).filter(|n| !too_broad(n))?,
+        until: parse_end_time(text("until")?)?,
+    })
 }
 
 /// One backend for a path of the app and everything below it; the app's own upstream answers the
@@ -321,6 +391,31 @@ impl ConfigDecoder {
             let mut on = !pc.body_spool_off;
             self.boolean(v, &mut on, "body_spool");
             pc.body_spool_off = !on;
+        } else if key_matches(k, "fingerprint_headers_any_peer") {
+            let mut on = !pc.fingerprint_any_peer_off;
+            self.boolean(v, &mut on, "fingerprint_headers_any_peer");
+            pc.fingerprint_any_peer_off = !on;
+        } else if key_matches(k, "verify_crawler_addresses") {
+            self.boolean(
+                v,
+                &mut pc.verify_crawler_addresses,
+                "verify_crawler_addresses",
+            );
+        } else if key_matches(k, "block_details") {
+            let mut on = !pc.block_details_off;
+            self.boolean(v, &mut on, "block_details");
+            pc.block_details_off = !on;
+        } else if key_matches(k, "bot_block") {
+            // No type error: a value this version does not know must not refuse the app.
+            match v {
+                Value::Bool(b) => pc.bot_block = Some(*b),
+                Value::Null => {}
+                _ => tracing::warn!(
+                    "proxy_config: bot_block is not true or false; the bot score only records"
+                ),
+            }
+        } else if key_matches(k, "bot_exempt") {
+            pc.bot_exempt = read_bot_exempt(v);
         }
     }
 }

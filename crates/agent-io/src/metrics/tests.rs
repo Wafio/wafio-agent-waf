@@ -107,6 +107,45 @@ async fn listen_refuses_public_and_serves_loopback() {
     assert!(other.starts_with("HTTP/1.1 404"), "{other}");
 }
 
+#[tokio::test]
+async fn a_seventeenth_connection_waits_for_a_free_one() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ln = listen("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let _srv = serve(ln, Arc::new(Registry::new()));
+    let mut silent = Vec::new();
+    for _ in 0..16 {
+        silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut status = [0u8; 12];
+    let early = tokio::time::timeout(Duration::from_millis(500), c.read_exact(&mut status)).await;
+    assert!(early.is_err(), "answered while 16 connections were open");
+    drop(silent.pop());
+    tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut status))
+        .await
+        .expect("answered once one is free")
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+}
+
+#[tokio::test]
+async fn a_head_over_8_kib_is_cut() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ln = listen("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let _srv = serve(ln, Arc::new(Registry::new()));
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // A head that never ends. The write may fail once the server has closed.
+    let _ = c.write_all(&[b'a'; 10 << 10]).await;
+    let mut b = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), c.read(&mut b))
+        .await
+        .expect("closed at the limit, not at the read timeout");
+    assert_eq!(n.unwrap_or(0), 0);
+}
+
 #[test]
 fn histogram_window_quantiles() {
     let clock = Arc::new(AtomicI64::new(1_000_000 * 1_000_000_000));

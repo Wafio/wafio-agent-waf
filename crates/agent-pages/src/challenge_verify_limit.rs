@@ -1,7 +1,8 @@
 //! Per-client-IP limit of `POST /_wafio/challenge/verify`. The endpoint is answered before the
-//! WAF pipeline and the L7 flood limiter, and each wrong answer can leave a pinned spent token
-//! behind, so it has its own limit: a fixed window per address in a bounded LRU (an IPv6 client
-//! counts by its /64). Process-wide, like the stores in `challenge_replay`.
+//! WAF pipeline and the L7 flood limiter, so it has its own: a fixed window per address in a
+//! bounded LRU (an IPv6 client counts by its /64). Wrong answers count against the limit, all
+//! answers against ten times the limit, so that many visitors behind one address get through.
+//! Process-wide, like the stores in `challenge_replay`.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -13,6 +14,8 @@ use crate::challenge_handler::PageResponse;
 use crate::challenge_replay::parse_limit_setting;
 
 pub const DEFAULT_VERIFY_LIMIT: i64 = 120;
+/// All answers, as a multiple of the limit for wrong ones.
+pub const ALL_ANSWERS_FACTOR: i64 = 10;
 pub const VERIFY_WINDOW_SECS: i64 = 60;
 /// Bounds the table; an evicted address starts a fresh window.
 pub const VERIFY_TABLE_CAP: usize = 50_000;
@@ -21,6 +24,18 @@ pub const VERIFY_TABLE_CAP: usize = 50_000;
 struct Window {
     start: i64,
     count: i64,
+    wrong: i64,
+}
+
+impl Window {
+    fn roll(&mut self, now: i64) {
+        if now - self.start >= VERIFY_WINDOW_SECS {
+            *self = Window {
+                start: now,
+                ..Window::default()
+            };
+        }
+    }
 }
 
 /// Verify POSTs per client address in fixed windows of [`VERIFY_WINDOW_SECS`].
@@ -31,22 +46,28 @@ impl VerifyLimiter {
         VerifyLimiter(Cache::new(capacity))
     }
 
-    /// Counts one verify POST from `client_ip` at `now` (unix seconds) and reports whether it is
-    /// within `limit` per window (<= 0 = off).
+    /// Counts one verify POST from `client_ip` at `now` (unix seconds) and reports whether it
+    /// may go on: fewer than `limit` wrong answers so far and at most ten times `limit` answers
+    /// in all, per window (`limit` <= 0 = off).
     pub fn admit(&self, limit: i64, client_ip: &[u8], now: i64) -> bool {
         if limit <= 0 {
             return true;
         }
         let mut within = true;
         self.0.update(&client_key(client_ip), |w, _| {
-            if now - w.start >= VERIFY_WINDOW_SECS {
-                w.start = now;
-                w.count = 0;
-            }
+            w.roll(now);
             w.count += 1;
-            within = w.count <= limit;
+            within = w.wrong < limit && w.count <= limit.saturating_mul(ALL_ANSWERS_FACTOR);
         });
         within
+    }
+
+    /// Counts an admitted answer that was wrong.
+    pub fn wrong(&self, client_ip: &[u8], now: i64) {
+        self.0.update(&client_key(client_ip), |w, _| {
+            w.roll(now);
+            w.wrong += 1;
+        });
     }
 }
 
@@ -80,6 +101,11 @@ pub fn set_verify_limit(n: i64) {
     VERIFY_LIMIT.store(n, Ordering::Relaxed);
 }
 
+/// Counts a wrong answer on the process-wide table.
+pub(crate) fn count_wrong_answer(client_ip: &[u8], now: i64) {
+    LIMITER.wrong(client_ip, now);
+}
+
 /// Counts one verify POST on the process-wide table and limit and reports whether it may go on.
 pub fn verify_post_allowed(client_ip: &[u8], now: i64) -> bool {
     let within = LIMITER.admit(VERIFY_LIMIT.load(Ordering::Relaxed), client_ip, now);
@@ -96,12 +122,14 @@ pub fn verify_refused_total() -> u64 {
 
 /// The answer to a refused verify POST: sent before any verify work.
 pub fn verify_limited_response() -> PageResponse {
-    PageResponse {
+    let mut resp = PageResponse {
         status: 429,
         headers: vec![("Retry-After", VERIFY_WINDOW_SECS.to_string().into_bytes())],
         body: b"too many requests".to_vec(),
         ..Default::default()
-    }
+    };
+    resp.mark_challenge_answer();
+    resp
 }
 
 #[cfg(test)]
@@ -111,21 +139,29 @@ mod tests {
     const T0: i64 = 1_800_000_000;
 
     #[test]
-    fn window_counts_per_address() {
+    fn wrong_answers_close_the_window() {
         let l = VerifyLimiter::new(64);
         let ip = b"198.51.100.1";
-        for (i, want) in [true, true, false, false].into_iter().enumerate() {
-            assert_eq!(l.admit(2, ip, T0 + i as i64), want, "request {}", i + 1);
+        for i in 0..120 {
+            assert!(l.admit(120, ip, T0), "wrong answer {}", i + 1);
+            l.wrong(ip, T0);
         }
+        assert!(!l.admit(120, ip, T0 + 59), "wrong answer 121 is refused");
+        assert!(l.admit(120, ip, T0 + 60), "a new window starts at 60 s");
         assert!(
-            !l.admit(2, ip, T0 + 59),
-            "inside the window, must stay refused"
-        );
-        assert!(l.admit(2, ip, T0 + 60), "a new window starts at 60 s");
-        assert!(
-            l.admit(2, b"198.51.100.2", T0),
+            l.admit(120, b"198.51.100.2", T0),
             "another address has its own count"
         );
+    }
+
+    #[test]
+    fn right_answers_have_ten_times_the_limit() {
+        let l = VerifyLimiter::new(64);
+        let ip = b"198.51.100.1";
+        for i in 0..1200 {
+            assert!(l.admit(120, ip, T0), "answer {}", i + 1);
+        }
+        assert!(!l.admit(120, ip, T0));
     }
 
     #[test]
@@ -171,8 +207,10 @@ mod tests {
     #[test]
     fn one_ipv6_network_shares_a_window() {
         let l = VerifyLimiter::new(64);
-        assert!(l.admit(2, b"2001:db8:1:2::1", T0));
-        assert!(l.admit(2, b"2001:db8:1:2::2", T0));
+        for ip in [&b"2001:db8:1:2::1"[..], b"2001:db8:1:2::2"] {
+            assert!(l.admit(2, ip, T0));
+            l.wrong(ip, T0);
+        }
         assert!(!l.admit(2, b"2001:db8:1:2::3", T0));
         assert!(
             l.admit(2, b"2001:db8:1:3::1", T0),
@@ -199,7 +237,14 @@ mod tests {
     fn refusal_answer() {
         let r = verify_limited_response();
         assert_eq!(r.status, 429);
-        assert_eq!(r.headers, vec![("Retry-After", b"60".to_vec())]);
+        assert_eq!(
+            r.headers,
+            vec![
+                ("Retry-After", b"60".to_vec()),
+                ("X-Robots-Tag", b"noindex".to_vec()),
+                ("X-WAFio-Mitigated", b"challenge".to_vec()),
+            ]
+        );
         assert_eq!(r.body, b"too many requests");
     }
 }

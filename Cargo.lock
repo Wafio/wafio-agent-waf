@@ -2740,6 +2740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3347,6 +3358,9 @@ dependencies = [
  "tracing",
  "wafio-bytetext",
  "wafio-domain",
+ "wafio-engine-api",
+ "wafio-engine-fake",
+ "wafio-engine-rules",
  "wafio-lru",
 ]
 
@@ -3376,6 +3390,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "miniz_oxide",
+ "tokio",
  "tracing",
  "wafio-bytetext",
  "wafio-domain",
@@ -3388,6 +3403,8 @@ dependencies = [
  "memchr",
  "regex",
  "regex-syntax",
+ "serde_json",
+ "sha1",
  "sha2",
  "unicode-normalization",
 ]
@@ -3397,6 +3414,9 @@ name = "wafio-control"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hyper-util",
+ "libc",
+ "pingora-rustls",
  "prost",
  "serde",
  "serde_json",
@@ -3546,6 +3566,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "flate2",
  "http",
  "http-body",
  "instant-acme",
@@ -3571,6 +3592,7 @@ dependencies = [
  "wafio-control",
  "wafio-domain",
  "wafio-engine-api",
+ "wafio-engine-fake",
  "wafio-engine-loader",
  "wafio-engine-rules",
  "wafio-geo",

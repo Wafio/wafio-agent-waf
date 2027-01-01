@@ -4,6 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use wafio_domain::IncomingRequest;
 
+use crate::bot::BotModel;
+use crate::browser_check::{BrowserCheck, PlainCheck};
 use crate::config::{SemanticConfig, SemanticScanResult};
 use crate::coverage::ScanCoverage;
 use crate::tier::Tier;
@@ -156,6 +158,16 @@ pub trait Engine: Send + Sync {
 
     /// A new, empty baseline of query parameter names.
     fn new_param_baseline(&self) -> Arc<dyn ParamBaseline>;
+
+    /// A bot score with nothing counted yet; None for an engine without one, and the agent then
+    /// scores no request.
+    fn new_bot_model(&self) -> Option<Arc<dyn BotModel>> {
+        None
+    }
+
+    fn new_browser_check(&self) -> Arc<dyn BrowserCheck> {
+        Arc::new(PlainCheck)
+    }
 }
 
 /// The engine of a build without detection: every scan finds nothing and says so in its coverage.

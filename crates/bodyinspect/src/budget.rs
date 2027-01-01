@@ -1,9 +1,12 @@
-//! The process-wide in-flight decode memory budget. A reservation that does not fit is
-//! never waited for: decoding is skipped and the body is marked `decompress_budget`.
+//! The process-wide in-flight decode memory budget. A request waits for [`Room`] in it before it
+//! takes a detection slot. A decode without room that does not fit is skipped and the body is
+//! marked `decompress_budget`.
 
 use std::sync::Once;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
+use tokio::sync::{Mutex, Notify};
+use wafio_domain::request::Headers;
 use wafio_domain::text_helpers::{to_lowercase, trim_whitespace};
 
 /// The process-wide budget when neither the env nor
@@ -150,6 +153,90 @@ impl ByteBudget {
     pub(crate) fn release(&self, n: i64) {
         if n > 0 {
             self.in_use.fetch_sub(n, Ordering::SeqCst);
+            FREED.notify_waiters();
         }
     }
+}
+
+/// Woken at every release.
+static FREED: Notify = Notify::const_new();
+/// Held by the request that takes room next: the others wait behind it in the order in which they came, so that a small
+/// one does not overtake a large one for ever.
+static NEXT: Mutex<()> = Mutex::const_new(());
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many requests wait for room.
+pub fn waiting_for_room() -> usize {
+    WAITING.load(Ordering::SeqCst)
+}
+
+/// Takes `n` bytes of `budget`, or all of it when that is less, as soon as they are free. What was taken.
+pub(crate) async fn wait_for(budget: &ByteBudget, n: i64) -> i64 {
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            WAITING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let take = || {
+        let most = budget.capacity.load(Ordering::SeqCst);
+        let n = if most > 0 { n.min(most) } else { n };
+        budget.try_acquire(n).then_some(n)
+    };
+    if let Ok(_next) = NEXT.try_lock()
+        && let Some(taken) = take()
+    {
+        return taken;
+    }
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    let _waiting = Waiting;
+    let _next = NEXT.lock().await;
+    loop {
+        // Listen before the try, so that a release in between is not lost.
+        let freed = FREED.notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        if let Some(taken) = take() {
+            return taken;
+        }
+        freed.await;
+    }
+}
+
+/// Room in the decode memory budget that one request holds until it has been judged.
+#[derive(Default)]
+pub struct Room(AtomicI64);
+
+impl Room {
+    pub(crate) fn held(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Keeps `n` bytes: gives back the rest, or takes more when there is room.
+    pub(crate) fn keep(&self, n: i64) {
+        let held = self.held();
+        if n <= held {
+            shared_budget().release(held - n);
+        } else if !shared_budget().try_acquire(n - held) {
+            return;
+        }
+        self.0.store(n, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        shared_budget().release(self.held());
+    }
+}
+
+/// Waits for the room that reading `body` takes, however long that is: a body is not left unread because others are
+/// being read. Who holds room waits for nothing that a waiting request has. A body that is neither compressed nor written
+/// in another encoding takes none.
+pub async fn room_for(headers: &Headers, body: &[u8], output_limit: i64) -> Room {
+    let need = crate::room_needed(headers, body, output_limit);
+    if need <= 0 {
+        return Room::default();
+    }
+    Room(AtomicI64::new(wait_for(shared_budget(), need).await))
 }

@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pingora::connectors::TransportConnector;
 use pingora::connectors::http::Connector;
+use wafio_agent_io::shared_room::{MESSAGES, SharedRoom};
 use wafio_domain::ip_address::{IpAddress, parse_ip_address};
 
 use super::*;
+use crate::body_reader::BODIES;
 use crate::config::{AppSpec, build_route};
+use crate::connections::Connections;
 use crate::edge_stats::EdgeStats;
 use crate::static_files::DiskGate;
 
@@ -406,10 +409,9 @@ fn a_request_may_fill_when_it_is_a_get_without_a_range() {
 fn a_visitor_who_is_signed_in_is_never_looked_up_or_filled_unless_a_rule_opens_the_path() {
     let spec = with_rules(vec![keep("/docs/", 60, true), keep("/blog/", 60, false)]);
     let s = site(Some(spec), "", &["MyAuth"]);
-    // Signed in: by `Authorization`, by a name the agent knows, by a name the app gave, by the
-    // userinfo of an absolute-form target.
+    // Signed in: by `Authorization`, by a name the agent knows, by a name the app gave.
     let signed_in = |path: &str| -> Vec<InboundRequest> {
-        let mut all: Vec<InboundRequest> = [
+        [
             "Authorization: Bearer t\r\n",
             "Cookie: PHPSESSID=1\r\n",
             "Cookie: myauth=1\r\n",
@@ -417,12 +419,7 @@ fn a_visitor_who_is_signed_in_is_never_looked_up_or_filled_unless_a_rule_opens_t
         ]
         .iter()
         .map(|head| get(path, head))
-        .collect();
-        all.push(InboundRequest::from_head(
-            format!("GET http://u:p@shop.test{path} HTTP/1.1\r\nHost: shop.test\r\n\r\n")
-                .as_bytes(),
-        ));
-        all
+        .collect()
     };
     for path in ["/", "/blog/a"] {
         for req in signed_in(path) {
@@ -975,7 +972,7 @@ fn a_stored_head_has_no_cookie_no_connection_header_and_no_per_answer_header() {
             ("X-Hop", "1"),
             ("Keep-Alive", "timeout=5"),
             ("Age", "3"),
-            ("Date", "Mon, 02 Jan 2006 15:04:05 GMT"),
+            ("Date", "Tue, 14 Nov 2023 22:13:20 GMT"),
             ("X-Cache", "HIT"),
             ("X-Keep", "yes"),
             ("Content-Encoding", "identity"),
@@ -1064,7 +1061,7 @@ fn copy_saying(lines: &[&str]) -> Loaded {
                 .map(|l| (b"Cache-Control".to_vec(), l.as_bytes().to_vec()))
                 .collect(),
         },
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         size: 0,
     }
 }
@@ -1248,10 +1245,14 @@ async fn a_request_that_leads_keeps_the_copy_enter_read_and_reads_nothing_again(
     let req = get("/p", "");
     let ask = ask(plan(&route, &req, "allow", false, &client()));
     let (settings, app) = route.cache_active().unwrap();
-    // A copy that ended its life a minute ago and has a tag to ask about.
+    // A copy that ended its life a minute ago and has a tag to ask about. It may stand in for an
+    // application in error for longer than that, so no clean of the start takes it away.
     let past = answer(
         200,
-        &[("Cache-Control", "max-age=30"), ("ETag", "\"v1\"")],
+        &[
+            ("Cache-Control", "max-age=30, stale-if-error=600"),
+            ("ETag", "\"v1\""),
+        ],
         b"body",
     );
     let p = decide(settings, &ask, &req, &past, store::now() - 90).unwrap();
@@ -1272,15 +1273,28 @@ async fn a_request_that_leads_keeps_the_copy_enter_read_and_reads_nothing_again(
         decisions: Arc::new(|_| {}),
         ip_rep: None,
         good_bots: None,
+        crawler_lists_current: Default::default(),
+        bot_model: None,
         captcha: None,
         connector: Connector::new(None),
         transport: TransportConnector::new(None),
+        ws_sessions: Default::default(),
+        ws_messages: SharedRoom::new(MESSAGES),
+        bodies: SharedRoom::new(BODIES),
+        connections: Connections::new(100, 0, 100),
         book: Arc::default(),
         edge: EdgeStats::default(),
-        disk: DiskGate::new(4, Duration::from_secs(5)),
+        // A read that takes longer is a miss; the test is not about the speed of the disk.
+        disk: DiskGate::new(4, Duration::from_secs(60)),
         site_roots: DiskGate::new(4, Duration::from_secs(5)),
         cache: None,
         spool: None,
+        answers: crate::answer_room::AnswerRoom::default(),
+        rewritten: crate::answer_room::AnswerRoom::default(),
+        unchallenged: Default::default(),
+        scheme_unsaid: Default::default(),
+        real_ip_disagreed: Default::default(),
+        addresses_hidden: Default::default(),
     });
     let peer = client();
     let cx = Ctx {

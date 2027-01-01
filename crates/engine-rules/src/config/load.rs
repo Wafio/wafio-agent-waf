@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use wafio_domain::text_helpers::trim_whitespace_str;
+use wafio_domain::text_helpers::{eq_ignore_case, quote, trim_whitespace_str};
 
-use super::bot_protection::{BotProtectionConfig, DEFAULT_BOT_SCORE_THRESHOLD, decode_bot};
+use super::bot_protection::{
+    BotProtectionConfig, DEFAULT_BOT_SCORE_THRESHOLD, decode_bot, read_good_bots,
+};
 use super::challenge::{
     CHALLENGE_TYPE_JS, ChallengeConfig, DEFAULT_GOOD_BOT_AGENTS, decode_challenge,
 };
@@ -32,6 +34,27 @@ pub struct IgnoredValue {
     pub value: String,
     pub want: String,
     pub fallback: String,
+}
+
+/// A stored value as a log line shows it.
+pub(super) fn shown(v: &Value) -> String {
+    match v {
+        Value::String(s) => quote(s),
+        Value::Number(n) => String::from_utf8_lossy(n).into_owned(),
+        other => other.type_name().into(),
+    }
+}
+
+/// The member `name` of an object, matched as the decoder matches a field.
+fn member<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Object(members) = v else {
+        return None;
+    };
+    let found = members
+        .iter()
+        .rev()
+        .find(|(k, _)| eq_ignore_case(name.as_bytes(), k));
+    found.map(|(_, v)| v)
 }
 
 /// LoadResult holds the WAF options of a rules JSON.
@@ -83,7 +106,9 @@ fn read_rule_map_json(data: &[u8]) -> Result<LoadResult, JsonDecodeError> {
     let l7_flood = raw
         .remove("l7_flood")
         .and_then(|v| read_l7_flood(v, &mut ignored));
-    let bot_protection = raw.remove("bot_protection").and_then(read_bot_protection);
+    let bot_protection = raw
+        .remove("bot_protection")
+        .and_then(|v| read_bot_protection(v, &mut ignored));
 
     let mut semantic_policies = None;
     if let Some(v) = raw.remove("semantic_policies") {
@@ -100,7 +125,9 @@ fn read_rule_map_json(data: &[u8]) -> Result<LoadResult, JsonDecodeError> {
             switch_off_engines_of(sp, &zero);
         }
     }
-    let challenge = raw.remove("challenge").and_then(read_challenge);
+    let challenge = raw
+        .remove("challenge")
+        .and_then(|v| read_challenge(v, &mut ignored));
 
     let mut content_scan = None;
     if let Some(v) = raw.remove("content_scan") {
@@ -161,6 +188,8 @@ fn read_block_policy(v: &Value) -> Option<BlockPolicyConfig> {
                 "key_field",
                 "key_fields",
                 "target",
+                "ipv6_network",
+                "count_window_sec",
             ],
             |d, i, v| {
                 match i {
@@ -169,7 +198,9 @@ fn read_block_policy(v: &Value) -> Option<BlockPolicyConfig> {
                     2 => json_decode::int(d, v, &mut b.block_duration_sec),
                     3 => json_decode::string(d, v, &mut b.key_field),
                     4 => json_decode::strings(d, v, &mut b.key_fields)?,
-                    _ => json_decode::string(d, v, &mut b.target),
+                    5 => json_decode::string(d, v, &mut b.target),
+                    6 => json_decode::boolean(d, v, &mut b.ipv6_network),
+                    _ => json_decode::int(d, v, &mut b.count_window_sec),
                 }
                 Ok(())
             },
@@ -229,12 +260,17 @@ fn read_geo(v: &Value) -> Option<GeoConfig> {
                 "allow_countries",
                 "block_ips",
                 "allow_ips",
+                "block_unknown_country",
             ],
             |d, i, v| match i {
                 0 => json_decode::strings(d, v, &mut g.block_countries),
                 1 => json_decode::strings(d, v, &mut g.allow_countries),
                 2 => json_decode::strings(d, v, &mut g.block_ips),
-                _ => json_decode::strings(d, v, &mut g.allow_ips),
+                3 => json_decode::strings(d, v, &mut g.allow_ips),
+                _ => {
+                    json_decode::boolean(d, v, &mut g.block_unknown_country);
+                    Ok(())
+                }
             },
         )
     })?;
@@ -292,11 +328,57 @@ fn read_l7_flood(v: &Value, ignored: &mut Vec<IgnoredValue>) -> Option<L7FloodCo
     }
     f.compiled_allow_nets = Some(parse_ip_networks(&valid));
     f.allow_ips = valid;
+    // Read by itself: a value of the wrong kind must not switch the whole block off.
+    f.ipv6_network = member(v, "ipv6_network") == Some(&Value::Bool(true));
+    match member(v, "max_requests_per_address") {
+        None | Some(Value::Null) => {}
+        Some(other) => {
+            let count = match other {
+                Value::Number(n) => json_decode::parse_int(n).filter(|n| *n >= 0),
+                _ => None,
+            };
+            match count {
+                Some(n) => f.max_requests_per_address = n,
+                None => ignored.push(IgnoredValue {
+                    key: "l7_flood.max_requests_per_address".into(),
+                    value: shown(other),
+                    want: "0 or a number of requests".into(),
+                    fallback: "no limit by address alone".into(),
+                }),
+            }
+        }
+    }
     Some(f)
 }
 
-fn read_bot_protection(v: &Value) -> Option<BotProtectionConfig> {
-    let mut b = decode_struct::<BotProtectionConfig>(v, decode_bot)?;
+fn read_bot_protection(v: &Value, ignored: &mut Vec<IgnoredValue>) -> Option<BotProtectionConfig> {
+    let mut b = match v {
+        // Key by key: a value of the wrong kind must not drop the others, the good bots among them.
+        Value::Object(members) => {
+            let mut b = BotProtectionConfig::default();
+            for (key, value) in members {
+                let one = Value::Object(vec![(key.clone(), value.clone())]);
+                let mut next = b.clone();
+                match json_decode::decode_value_into(&one, &mut next, decode_bot) {
+                    Ok(()) => b = next,
+                    Err(_) => ignored.push(IgnoredValue {
+                        key: format!(
+                            "bot_protection.{}",
+                            String::from_utf8_lossy(key).escape_default()
+                        ),
+                        value: shown(value),
+                        want: "a value of the kind the key takes".into(),
+                        fallback: "the key is not set".into(),
+                    }),
+                }
+            }
+            b
+        }
+        _ => decode_struct(v, decode_bot)?,
+    };
+    if let Some(list) = member(v, "good_bots") {
+        b.good_bots = read_good_bots(list, ignored);
+    }
     if b.mode.is_empty() {
         b.mode = "log".into();
     }
@@ -321,25 +403,43 @@ fn read_semantic_policies(
         .map_err(|e| e.wrap("semantic_policies"))?;
     read_base_scores_of_zero(sp.slots());
     ignored.extend(discard_unknown_actions("semantic_policies", sp.slots()));
-    if !matches!(
-        sp.on_uninspected.as_str(),
-        "" | UNINSPECTED_POLICY_LOG | UNINSPECTED_POLICY_BLOCK
-    ) {
-        ignored.push(IgnoredValue {
-            key: "semantic_policies.on_uninspected".into(),
-            value: wafio_domain::text_helpers::quote(sp.on_uninspected.as_bytes()),
-            want: r#""log" or "block""#.into(),
-            fallback: "log".into(),
-        });
-        sp.on_uninspected.clear();
+    for (key, value) in [
+        ("on_uninspected", &mut sp.on_uninspected),
+        ("on_decompress_limit", &mut sp.on_decompress_limit),
+    ] {
+        if !matches!(
+            value.as_str(),
+            "" | UNINSPECTED_POLICY_LOG | UNINSPECTED_POLICY_BLOCK
+        ) {
+            ignored.push(IgnoredValue {
+                key: format!("semantic_policies.{key}"),
+                value: wafio_domain::text_helpers::quote(value.as_bytes()),
+                want: r#""log" or "block""#.into(),
+                fallback: "log".into(),
+            });
+            value.clear();
+        }
     }
     Ok(sp)
 }
 
-fn read_challenge(v: &Value) -> Option<ChallengeConfig> {
+fn read_challenge(v: &Value, ignored: &mut Vec<IgnoredValue>) -> Option<ChallengeConfig> {
     let mut c = decode_struct::<ChallengeConfig>(v, decode_challenge)?;
-    // Any other value (empty, "js", a typo) is served and verified as the JS challenge by the
-    // agent's default branches: make that explicit so the stage-2 puzzle check agrees.
+    c.page_status = match member(v, "page_status") {
+        None | Some(Value::Null) => 200,
+        Some(Value::Number(n)) if n == b"200" => 200,
+        Some(Value::Number(n)) if n == b"403" => 403,
+        Some(other) => {
+            ignored.push(IgnoredValue {
+                key: "challenge.page_status".into(),
+                value: shown(other),
+                want: "200 or 403".into(),
+                fallback: "200".into(),
+            });
+            200
+        }
+    };
+    // Any other value (empty, "js", a typo) is the browser check: say so.
     if !matches!(
         c.type_.as_str(),
         "turnstile" | "hcaptcha" | "click_puzzle" | "adaptive"

@@ -4,9 +4,12 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
-use wafio_bytetext::strings::{eq_ignore_case, to_lowercase_cow, to_uppercase, trim_whitespace};
+use wafio_bodyinspect::declared_codings;
+use wafio_bytetext::strings::{to_lowercase_cow, to_uppercase, trim_whitespace};
+use wafio_domain::charset::{body_rewriting_charset, body_unread_charset, rewriting_charset};
+use wafio_domain::multipart::{names_long_part_header, names_two_boundaries};
 use wafio_domain::{
     ANALYZE_METHOD_BODY_LIMIT, ANALYZE_METHOD_BOT, ANALYZE_METHOD_CONTENT_SCAN,
     ANALYZE_METHOD_CUSTOM_RULE, ANALYZE_METHOD_GEO, ANALYZE_METHOD_POLICY, ANALYZE_METHOD_SEMANTIC,
@@ -14,17 +17,21 @@ use wafio_domain::{
 };
 use wafio_engine_api::{ScanOutcome, ScanRequest, engine};
 
+use super::exempt::{exemptions, name_refused_fields, scan};
+use super::readings::{Pass, rules_for_bytes};
 use super::{
-    AnalyzeConfig, Defers, MALWARE_HASH_SCORE, block, block_response_for_semantic_reason, cat,
-    composite_block_key, decode_or_keep_url_escapes_cow, exact_match_value, first_header_value,
-    geo_client_ip, message_for_categories, path_readings, rule_context_for_request,
-    run_script_rules_on_paths, set_taxonomy, smuggling_indicator, strip_port,
+    AnalyzeConfig, Defers, MALWARE_HASH_SCORE, block, block_client,
+    block_response_for_semantic_reason, cat, composite_block_key, decode_or_keep_url_escapes_cow,
+    exact_match_value, geo_client_ip, message_for_categories, path_readings,
+    rule_context_for_request, run_script_rules_on_paths, set_taxonomy, smuggling_indicator,
+    strip_port,
 };
 use crate::coverage::{PARTIAL_COVERAGE_REQUESTS, coverage_marker};
 use crate::deps::engine::*;
 use crate::geo::ip_in_list;
 use crate::gui_rules::{bypass_message, verdict_for_gui_rule};
-use crate::login_protection::evaluate_login_protection;
+use crate::login_protection::client_network_key;
+use crate::login_protection::{account_mark, evaluate_login_protection, holds_password};
 use crate::script_rules::mark_script_incomplete;
 use crate::uninspected::{UnscannedContentFloor, apply_uninspected_action};
 
@@ -61,9 +68,15 @@ impl<'a> PathRules<'a> {
         rules
     }
 
-    /// The exceptions whose block and IP rules apply: the one for the path, then the one for its script.
-    fn access_rules(&self) -> impl Iterator<Item = &'a PathExceptionConfig> {
-        self.exc.into_iter().chain(self.script_exc)
+    /// The exceptions whose block or IP rules apply: the one for the path, the one for its script,
+    /// then those above them that hold below (`below`).
+    fn access_rules<'s>(
+        &'s self,
+        cfg: &'a AnalyzeConfig,
+        below: &'s [usize],
+    ) -> impl Iterator<Item = &'a PathExceptionConfig> + 's {
+        let below = below.iter().map(|&i| &cfg.path_exceptions[i]);
+        self.exc.into_iter().chain(self.script_exc).chain(below)
     }
 }
 
@@ -97,6 +110,7 @@ impl RuleContexts {
 pub(super) fn inspect_request(
     req: &IncomingRequest,
     cfg: &AnalyzeConfig,
+    pass: &mut Pass,
     d: &mut Defers,
 ) -> AnalysisResult {
     let size = effective_body_size(req);
@@ -106,17 +120,27 @@ pub(super) fn inspect_request(
     if let Some(res) = check_smuggling(req) {
         return res;
     }
-    if let Some(res) = check_graphql_batch(req, cfg, d) {
+    if !pass.in_file
+        && let Some(res) = check_graphql_batch(req, cfg, d)
+    {
         return res;
     }
 
     let rp = path_readings(req);
     let paths = PathRules::find(&rp, cfg);
-    if let Some(res) = check_path_limits(req, cfg, &paths, size) {
+    if !paths.inspection_off
+        && let Some(res) = check_body_charset(req)
+    {
         return res;
     }
-    if let Some(res) = check_l7_flood(req, cfg) {
-        return res;
+    // What counts a request counted it on the first reading.
+    if !pass.extra {
+        if let Some(res) = check_path_limits(req, cfg, &paths, size) {
+            return res;
+        }
+        if let Some(res) = check_l7_flood(req, cfg) {
+            return res;
+        }
     }
     let (key, window) = block_policy_window(req, cfg);
     if let Some(res) = window {
@@ -131,10 +155,16 @@ pub(super) fn inspect_request(
     }
 
     let mut rules = RuleContexts::build(req, cfg, &rp);
+    let for_bytes = pass.as_sent.then(|| rules_for_bytes(&cfg.custom_gui_rules));
+    let gui_rules = for_bytes.as_deref().unwrap_or(&cfg.custom_gui_rules);
     d.rule_body = rules.waf.as_ref().and_then(|c| c.parsed.clone());
     d.rule_body_owned = !req.body_scan_skipped.is_empty() && content_scan_on(cfg);
     d.body_budgets = rules.waf.as_ref().and_then(|c| c.body_budgets.clone());
-    let (gui, gui_block) = evaluate_gui(cfg, &rules, &rp, d);
+    let (gui, gui_block) = evaluate_gui(gui_rules, &rules, &rp, d);
+    // That a rule could not read the bytes as sent says nothing about the request.
+    if pass.as_sent {
+        d.rule_body = None;
+    }
     if let Some(res) = gui_block {
         return res;
     }
@@ -146,14 +176,15 @@ pub(super) fn inspect_request(
 
     // Regex conditions skipped for lack of budget make the verdict incomplete.
     let regex_incomplete = rules.waf.as_ref().is_some_and(regex_exhausted);
-    if regex_incomplete {
+    // The decision also says where only the second reading of a text went unread, which changes nothing else.
+    if regex_incomplete || rules.waf.as_ref().is_some_and(regex_exhausted_again) {
         d.regex_budget = true;
     }
 
-    if let Some(res) = check_path_ip_rules(req, &paths) {
+    if let Some(res) = check_path_ip_rules(req, cfg, &paths) {
         return res;
     }
-    if let Some(res) = check_path_login(req, cfg, &paths) {
+    if let Some(res) = check_path_login(req, cfg, &paths, pass) {
         return res;
     }
     // A GUI allow rule ends inspection after the path access controls, unless a regex went without its
@@ -166,7 +197,14 @@ pub(super) fn inspect_request(
     if gui.action == "allow" && !regex_incomplete && !budgets_spent && !body_unread {
         return verdict_for_gui_rule(&gui);
     }
-    if let Some(res) = scan_uploads(req, cfg, d) {
+    // The upload checks read one body for the request, on the first reading.
+    if !pass.extra
+        && let Some(res) = scan_uploads(req, cfg, d)
+    {
+        return res;
+    }
+    let skips_engines = paths.inspection_off || tuning_inspection_off || tuning_skip_semantic;
+    if let Some(res) = check_unpack_limit(req, cfg, skips_engines) {
         return res;
     }
     if let Some(res) =
@@ -178,13 +216,20 @@ pub(super) fn inspect_request(
     let normalized_input = decoded_request_uri(req);
 
     if paths.inspection_off {
-        return inspection_off_verdict(cfg, rules.waf.as_mut(), &rp);
+        let scripts = rules.waf.as_mut().filter(|_| !pass.as_sent);
+        return inspection_off_verdict(cfg, scripts, &rp);
     }
 
     let semantic_config = semantic_config_for(cfg, paths.exc, plan, tuning_skip_semantic);
     d.engines_off = keys_switched_off(&semantic_config);
 
-    let mut scan = engine().scan_request(&ScanRequest {
+    // Another reading of the body than the first is read in full by every engine.
+    let exemptions = if pass.extra {
+        Vec::new()
+    } else {
+        exemptions(req, plan)
+    };
+    let all = ScanRequest {
         request: req,
         config: &semantic_config,
         normalized_input: &normalized_input,
@@ -193,38 +238,61 @@ pub(super) fn inspect_request(
         scan_all_headers: cfg.inspects_all_headers(),
         regex_incomplete,
         run_scan: !tuning_skip_semantic,
-        track_params: cfg.param_anomaly.as_deref(),
-    });
+        track_params: cfg.param_anomaly.as_deref().filter(|_| !pass.extra),
+    };
+    let mut scan = scan(&all, &exemptions);
     d.engine_absent = scan.coverage.engine_absent;
+    // Bytes that are a compressed stream have no text for an engine to miss.
+    if pass.as_sent {
+        scan.coverage.binary_text = false;
+        scan.coverage.body_skipped.clear();
+    }
+    // An application that reads a charset the checks do not know may read other text.
+    if !pass.extra
+        && !req.body.is_empty()
+        && scan.coverage.transport.is_empty()
+        && let Some(name) = body_unread_charset(&req.content_type, &req.body)
+    {
+        scan.coverage.transport = format!("charset:{name:.32}");
+    }
     let semantic_ran = !tuning_skip_semantic;
-    note_coverage(req, cfg, &scan.coverage, semantic_ran, d);
+    note_coverage(req, cfg, &scan.coverage, semantic_ran, pass.extra, d);
 
+    // A hit in a file is logged only, so it is no block of the client.
+    let counts = !pass.in_file;
     if scan.tier == Tier::Strong {
-        return strong_verdict(cfg, &scan, &key);
+        let mut out = strong_verdict(req, cfg, &scan, &key, counts);
+        if !pass.extra {
+            name_refused_fields(&mut out, &all, &exemptions, &scan);
+        }
+        return out;
     }
     let log_only_key = take_held_detection(&mut scan);
 
-    if let Some(res) = clean_verdict(req, cfg, rules.waf.as_mut(), &rp, &scan, semantic_ran) {
+    let scripts = rules.waf.as_mut().filter(|_| !pass.as_sent);
+    if let Some(res) = clean_verdict(req, cfg, scripts, &rp, &scan, semantic_ran) {
         return res;
     }
 
     let (bot_score, mut blocked) = bot_score_outcome(cfg, &bot_result);
     let mut out = base_verdict(req, cfg, &bot_result, bot_score, blocked);
     record_logged_detection(&mut out, cfg, &mut scan, log_only_key, blocked);
-    if apply_script_rules(
-        &mut out,
-        cfg,
-        rules.waf.as_mut(),
-        &rp,
-        bot_score,
-        &scan.coverage,
-        d,
-    ) {
+    if !pass.as_sent
+        && apply_script_rules(
+            &mut out,
+            cfg,
+            rules.waf.as_mut(),
+            &rp,
+            bot_score,
+            &scan.coverage,
+            d,
+        )
+    {
         blocked = true;
     }
     name_tuning_rules(&mut out, plan);
-    if blocked {
-        finish_block(&mut out, cfg, &key);
+    if blocked && counts {
+        finish_block(req, &mut out, cfg, &key);
     }
     out
 }
@@ -250,16 +318,45 @@ fn check_body_limit(cfg: &AnalyzeConfig, size: i64) -> Option<AnalysisResult> {
 
 /// Request-smuggling lock: non-bypassable.
 fn check_smuggling(req: &IncomingRequest) -> Option<AnalysisResult> {
-    let detail = smuggling_indicator(&req.headers);
-    if detail.is_empty() {
-        return None;
-    }
+    let (detail, source) = match smuggling_indicator(&req.headers) {
+        // Readers of the request would split its body in different places.
+        "" if names_two_boundaries(&req.content_type) => {
+            ("multipart_two_boundaries", "header:content-type")
+        }
+        // Behind what is read of a part header, a reader still finds the names.
+        "" if names_long_part_header(&req.content_type, &req.body) => {
+            ("multipart_part_header_too_long", "body:multipart")
+        }
+        "" => return None,
+        detail => (detail, "header:fraction"),
+    };
     Some(AnalysisResult {
         match_detail: detail.as_bytes().to_vec(),
-        match_source: b"header:fraction".to_vec(),
+        match_source: source.as_bytes().to_vec(),
         status_code: 400,
         ..block(
             b"Request smuggling indicators",
+            "ProtocolAttack",
+            ANALYZE_METHOD_POLICY,
+        )
+    })
+}
+
+/// A charset that gives the application other text than the engines read: in the body, and in the query
+/// for an application that decodes it with the charset of the request (Django).
+fn check_body_charset(req: &IncomingRequest) -> Option<AnalysisResult> {
+    let charset = body_rewriting_charset(&req.content_type, &req.body)?;
+    let source: &[u8] = if rewriting_charset(&req.content_type).is_some() {
+        b"header:content-type"
+    } else {
+        b"body:content-type"
+    };
+    Some(AnalysisResult {
+        match_detail: format!("unreadable_charset:{charset}").into_bytes(),
+        match_source: source.to_vec(),
+        status_code: 400,
+        ..block(
+            b"Request body charset is not supported",
             "ProtocolAttack",
             ANALYZE_METHOD_POLICY,
         )
@@ -312,7 +409,7 @@ fn check_path_limits(
     size: i64,
 ) -> Option<AnalysisResult> {
     check_path_body_size(cfg, paths, size)
-        .or_else(|| check_path_block(paths))
+        .or_else(|| check_path_block(cfg, paths))
         .or_else(|| check_path_rate_limit(req, cfg, paths))
 }
 
@@ -331,9 +428,9 @@ fn check_path_body_size(
     })
 }
 
-fn check_path_block(paths: &PathRules) -> Option<AnalysisResult> {
+fn check_path_block(cfg: &AnalyzeConfig, paths: &PathRules) -> Option<AnalysisResult> {
     let (pe, b) = paths
-        .access_rules()
+        .access_rules(cfg, &paths.limits.block)
         .find_map(|pe| Some((pe, pe.block.as_ref()?)))?;
     let status = if b.status == 0 { 403 } else { b.status };
     let msg = if b.message.is_empty() {
@@ -343,6 +440,8 @@ fn check_path_block(paths: &PathRules) -> Option<AnalysisResult> {
     };
     Some(AnalysisResult {
         match_source: cat(&[b"path:", pe.path.as_bytes()]),
+        // The operator's reason, for the record.
+        match_detail: b.message.as_bytes().to_vec(),
         status_code: status,
         ..block(msg.as_bytes(), "PathBlock", ANALYZE_METHOD_POLICY)
     })
@@ -354,7 +453,7 @@ fn check_path_rate_limit(
     cfg: &AnalyzeConfig,
     paths: &PathRules,
 ) -> Option<AnalysisResult> {
-    if paths.limits.rate_limit.is_empty() {
+    if req.skip_rate_limits || paths.limits.rate_limit.is_empty() {
         return None;
     }
     let store = cfg.rate_limit_store.as_ref()?;
@@ -370,13 +469,12 @@ fn check_path_rate_limit(
             .as_ref()
             .expect("rate limit exception without rate_limit");
         let scope = cat(&[b"path_rl:", exc.path.as_bytes()]);
-        if !store.allow(
-            &scope,
-            &strip_port(&req.remote_address),
-            rl.max_requests,
-            rl.window_sec,
-        ) && over.is_none()
-        {
+        let client = if rl.ipv6_network {
+            client_network_key(req)
+        } else {
+            strip_port(&req.remote_address)
+        };
+        if !store.allow(&scope, &client, rl.max_requests, rl.window_sec) && over.is_none() {
             over = Some(exc);
         }
     }
@@ -391,27 +489,50 @@ fn check_path_rate_limit(
     })
 }
 
-/// L7 HTTP flood; `l7_flood.allow_ips` exempts trusted clients from this check only.
+/// Counts a request that is not analyzed toward the flood limits, by the same key and exemptions.
+pub fn count_toward_flood(req: &IncomingRequest, cfg: &AnalyzeConfig) {
+    let _ = check_l7_flood(req, cfg);
+}
+
+/// L7 HTTP flood; `l7_flood.allow_ips` exempts trusted clients from this check only. The limit
+/// on the address alone (`max_requests_per_address`) holds whatever the other key fields say.
 fn check_l7_flood(req: &IncomingRequest, cfg: &AnalyzeConfig) -> Option<AnalysisResult> {
-    let f = cfg.l7_flood.as_ref().filter(|f| f.enabled)?;
+    let f = cfg
+        .l7_flood
+        .as_ref()
+        .filter(|f| f.enabled && !req.skip_rate_limits)?;
     let store = cfg.rate_limit_store.as_ref()?;
-    if f.key_fields.is_empty() || f.exempts_ip(&String::from_utf8_lossy(&req.remote_address)) {
+    if f.exempts_ip(&String::from_utf8_lossy(&req.remote_address)) {
         return None;
     }
-    let client_key = composite_block_key(req, &f.key_fields);
     let scope = if cfg.project_id.is_empty() {
         "default"
     } else {
         cfg.project_id.as_str()
-    };
-    if store.allow(scope.as_bytes(), &client_key, f.max_requests, f.window_sec) {
-        return None;
     }
-    Some(block(
-        b"L7 HTTP flood: request rate exceeded",
-        "L7Flood",
-        ANALYZE_METHOD_POLICY,
-    ))
+    .as_bytes();
+    // Both limits count every request, also one the other refuses.
+    let over_key = !f.key_fields.is_empty()
+        && !store.allow(
+            scope,
+            &composite_block_key(req, &f.key_fields, f.ipv6_network),
+            f.max_requests,
+            f.window_sec,
+        );
+    let over_address = f.max_requests_per_address > 0
+        && !store.allow(
+            &cat(&[b"l7_address:", scope]),
+            &client_network_key(req),
+            f.max_requests_per_address,
+            f.window_sec,
+        );
+    (over_key || over_address).then(|| {
+        block(
+            b"L7 HTTP flood: request rate exceeded",
+            "L7Flood",
+            ANALYZE_METHOD_POLICY,
+        )
+    })
 }
 
 /// The block policy key of the client (empty when no policy is on), and the verdict when the client's
@@ -427,13 +548,13 @@ fn block_policy_window(
     else {
         return (Vec::new(), None);
     };
-    let key = composite_block_key(req, &bp.key_fields);
+    let key = composite_block_key(req, &bp.key_fields, bp.ipv6_network);
     let store = cfg
         .block_store
         .as_ref()
         .expect("block policy without a block store");
     if let Some(until) = store.block_until(&key)
-        && SystemTime::now() < until
+        && Instant::now() < until
     {
         let res = AnalysisResult {
             block_until: Some(until),
@@ -450,9 +571,10 @@ fn block_policy_window(
 
 /// Geoblocking, before the semantic scan.
 fn check_geo(req: &IncomingRequest, cfg: &AnalyzeConfig) -> Option<AnalysisResult> {
-    cfg.geo.as_ref()?;
-    let (blocked, msg) = enforce_country_rules(req, cfg);
-    blocked.then(|| block(msg.as_bytes(), "Geo", ANALYZE_METHOD_GEO))
+    let (msg, detail) = refused_by_country_rules(req, cfg)?;
+    let mut refused = block(msg.as_bytes(), "Geo", ANALYZE_METHOD_GEO);
+    refused.match_detail = detail.into();
+    Some(refused)
 }
 
 /// Bot protection (UA, headers, JA3/JA4): the classification, and the verdict in block mode.
@@ -468,16 +590,19 @@ fn check_bot(
     else {
         return (BotResult::default(), None);
     };
+    // The heuristics look for headers that a browser sends and a script does not.
+    let headers = req.head_headers();
     let breq = BotRequest {
         method: &req.method,
         uri: &req.uri,
         user_agent: &req.user_agent,
         ja3: &req.ja3,
         ja4: &req.ja4,
-        headers: &req.headers,
+        headers: &headers,
+        plain_http: req.plain_http,
     };
     let bot_result = classify_bot(&breq, Some(bp));
-    if bot_result.score > 0 && bp.mode == "block" {
+    if bot_result.score > 0 && bp.mode == "block" && !req.skip_bot_block {
         let mut out = AnalysisResult {
             score: bot_result.score,
             match_detail: bot_result.match_detail.clone(),
@@ -491,7 +616,7 @@ fn check_bot(
         if let Some(pol) = enabled_block_policy(cfg)
             && !key.is_empty()
         {
-            out.block_until = record_policy_block(cfg, pol, key);
+            out.block_until = record_policy_block(req, cfg, pol, key);
         }
         return (bot_result, Some(out));
     }
@@ -501,19 +626,19 @@ fn check_bot(
 /// The custom GUI rules: the matched log and challenge rules are kept for the end of the walk, a block rule
 /// ends it. The outcome is returned for the allow check.
 fn evaluate_gui(
-    cfg: &AnalyzeConfig,
+    gui_rules: &[CustomGuiRule],
     rules: &RuleContexts,
     rp: &RequestPathReadings,
     d: &mut Defers,
 ) -> (GuiRuleOutcome, Option<AnalysisResult>) {
     let mut gui = GuiRuleOutcome::default();
-    if cfg.custom_gui_rules.is_empty() {
+    if gui_rules.is_empty() {
         return (gui, None);
     }
     let Some(ctx) = &rules.waf else {
         return (gui, None);
     };
-    gui = evaluate_gui_rules_on_paths(&cfg.custom_gui_rules, ctx, rules.alt.as_ref(), rp);
+    gui = evaluate_gui_rules_on_paths(gui_rules, ctx, rules.alt.as_ref(), rp);
     // Only allow and block end inspection.
     if !gui.log_rule_id.is_empty() || !gui.challenge_rule_id.is_empty() {
         d.gui = Some(gui.clone());
@@ -545,14 +670,18 @@ fn tuning_plan_for(
     if let Some(pe) = path_exc
         && let Some(t) = &pe.tuning
     {
-        plan = Some(merge_effect_into_plan(plan, &t.effect));
+        plan = Some(merge_effect_into_plan(plan, &t.effect, &t.target));
     }
     plan
 }
 
-fn check_path_ip_rules(req: &IncomingRequest, paths: &PathRules) -> Option<AnalysisResult> {
+fn check_path_ip_rules(
+    req: &IncomingRequest,
+    cfg: &AnalyzeConfig,
+    paths: &PathRules,
+) -> Option<AnalysisResult> {
     for ipr in paths
-        .access_rules()
+        .access_rules(cfg, &paths.limits.ip_rules)
         .filter_map(|pe| pe.ip_rules.as_ref())
         .filter(|ipr| !ipr.ips.is_empty())
     {
@@ -574,10 +703,33 @@ fn check_path_ip_rules(req: &IncomingRequest, paths: &PathRules) -> Option<Analy
     None
 }
 
+/// What stands for the account a post logs in with, empty when it names none; None for a request
+/// that is no login post. A post to a path under login protection is one, and so is any post with
+/// a value in a password field. The value tells one account from another and holds no name.
+pub fn login_attempt(req: &IncomingRequest, cfg: &AnalyzeConfig) -> Option<Vec<u8>> {
+    if !req.method.eq_ignore_ascii_case(b"POST") {
+        return None;
+    }
+    let rp = path_readings(req);
+    let protected = PathRules::find(&rp, cfg)
+        .limits
+        .login
+        .iter()
+        .filter_map(|&i| cfg.path_exceptions[i].login_protection.as_ref())
+        .find(|lp| allows_method(&lp.methods, &req.method));
+    let field = match protected {
+        Some(lp) => lp.identifier_field.as_str(),
+        None if holds_password(req) => "",
+        None => return None,
+    };
+    Some(account_mark(req, field))
+}
+
 fn check_path_login(
     req: &IncomingRequest,
     cfg: &AnalyzeConfig,
     paths: &PathRules,
+    pass: &mut Pass,
 ) -> Option<AnalysisResult> {
     let login: Vec<&PathExceptionConfig> = paths
         .limits
@@ -585,7 +737,7 @@ fn check_path_login(
         .iter()
         .map(|&i| &cfg.path_exceptions[i])
         .collect();
-    evaluate_login_protection(req, &login, cfg)
+    evaluate_login_protection(req, &login, cfg, pass)
 }
 
 /// What `content_scan.on_incomplete` makes of a scan that could not cover everything: log unless it says
@@ -618,23 +770,55 @@ fn scan_uploads(
                     && to_lowercase_cow(&req.content_type).starts_with(b"multipart/")))
     })?;
     let body: &[u8] = req.content_scan_body.as_deref().unwrap_or(&req.body);
-    let encoding = trim_whitespace(first_header_value(&req.headers, b"Content-Encoding"));
+    let codings = declared_codings(&req.head_headers());
+    let coded = !codings.is_empty();
     let not_scanned = |reason: &str| FileScanResult {
         status: "not_scanned".into(),
         reason: reason.into(),
         ..Default::default()
     };
-    let (files, matched) = if !encoding.is_empty() && !eq_ignore_case(encoding, b"identity") {
-        (vec![not_scanned("unsupported_content_encoding")], None)
-    } else if req.body_size > body.len() as i64 {
-        (vec![not_scanned("transport_truncated")], None)
-    } else {
+    let scan = |bytes| {
         scan_uploaded_files(
             &req.content_type,
-            body,
+            bytes,
             cs,
             cfg.malware_hash_engine.as_deref(),
         )
+    };
+    // The bytes as sent first, since an application may keep them, then the copy that was unpacked in full.
+    let sent = (req.body_size <= body.len() as i64).then(|| scan(body));
+    let (files, matched) = match sent {
+        Some(sent) if !coded || sent.1.is_some() => sent,
+        sent => {
+            let copy = match req.body.is_empty() {
+                true => req.unpacked_upload.as_deref(),
+                false => Some(&req.body[..]),
+            };
+            let in_full = req.content_scan_body.is_some() && req.body_scan_skipped.is_empty();
+            match copy.filter(|_| coded && in_full).map(scan) {
+                Some(unpacked) if unpacked.1.is_some() => unpacked,
+                Some((mut files, matched)) if let Some((sent, _)) = sent => {
+                    // What the bytes as sent left unanswered stays unanswered.
+                    files
+                        .extend(sent.into_iter().filter(|f| {
+                            f.status == "not_scanned" || f.reason == "incomplete_part"
+                        }));
+                    // Another reader may take the first member only, or undo only one layer.
+                    if req.several_members || codings.len() > 1 {
+                        files.push(not_scanned("unsupported_content_encoding"));
+                    }
+                    (files, matched)
+                }
+                _ => {
+                    let reason = if coded {
+                        "unsupported_content_encoding"
+                    } else {
+                        "transport_truncated"
+                    };
+                    (vec![not_scanned(reason)], None)
+                }
+            }
+        }
     };
     if files.is_empty() {
         return None;
@@ -667,6 +851,35 @@ fn scan_uploads(
     }
     d.scan_result = Some(scan_result);
     None
+}
+
+/// A compressed body past a limit of unpacking was not read in full:
+/// `semantic_policies.on_decompress_limit` refuses it. A request no engine is to read is left alone.
+fn check_unpack_limit(
+    req: &IncomingRequest,
+    cfg: &AnalyzeConfig,
+    skips_engines: bool,
+) -> Option<AnalysisResult> {
+    let refuses = cfg
+        .semantic_policies
+        .as_ref()
+        .is_some_and(|sp| sp.on_decompress_limit == UNINSPECTED_POLICY_BLOCK);
+    if !refuses || !req.past_unpack_limit || skips_engines {
+        return None;
+    }
+    let reason = &req.body_scan_skipped;
+    Some(AnalysisResult {
+        match_detail: format!("body_scan_incomplete:{reason}").into_bytes(),
+        match_source: b"body".to_vec(),
+        coverage: format!("body_{reason}"),
+        // As for the uninspected floor: it never counts toward the IP jail.
+        coverage_raised: true,
+        ..block(
+            format!("inspection_incomplete:body_{reason}").as_bytes(),
+            "ContentScanIncomplete",
+            ANALYZE_METHOD_CONTENT_SCAN,
+        )
+    })
 }
 
 /// Body the transport could not hand over complete: `content_scan.on_incomplete` decides.
@@ -762,11 +975,14 @@ fn semantic_config_for(
     semantic_config
 }
 
-/// Content scanning is on, so it answers for a body that was withheld.
+/// Content scanning is on, so it answers for a body that was withheld. Not under `on_uninspected: block`: the
+/// stricter of the two applies.
 fn content_scan_on(cfg: &AnalyzeConfig) -> bool {
-    cfg.content_scan
-        .as_ref()
-        .is_some_and(|cs| cs.enabled && cs.mode != "disabled")
+    apply_uninspected_action(cfg.semantic_policies.as_ref()) != UNINSPECTED_POLICY_BLOCK
+        && cfg
+            .content_scan
+            .as_ref()
+            .is_some_and(|cs| cs.enabled && cs.mode != "disabled")
 }
 
 /// Registers what the end of the walk needs to know about the scan's coverage: the marker the BLOCK and LOG
@@ -776,6 +992,7 @@ fn note_coverage(
     cfg: &AnalyzeConfig,
     coverage: &ScanCoverage,
     semantic_ran: bool,
+    extra: bool,
     d: &mut Defers,
 ) {
     if !semantic_ran {
@@ -784,7 +1001,10 @@ fn note_coverage(
     // Partial coverage: counted, and BLOCK/LOG verdicts say so.
     let marker = coverage_marker(coverage);
     if !marker.is_empty() {
-        PARTIAL_COVERAGE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        // The counter counts requests, not readings.
+        if !extra {
+            PARTIAL_COVERAGE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
         d.marker = Some(marker);
     }
     d.floor = Some(UnscannedContentFloor {
@@ -792,14 +1012,22 @@ fn note_coverage(
         withheld: req.body_scan_skipped.clone(),
         content_scan_owns: content_scan_on(cfg),
         body_gap: coverage.body_uninspected(),
-        other_gap: coverage.other_uninspected(),
+        // Rules that went without a test for lack of budget left their text uninspected too.
+        other_gap: coverage.other_uninspected()
+            || d.body_budgets.as_ref().is_some_and(|b| b.values_spent()),
         semantic_marked: !coverage.complete(),
         ..Default::default()
     });
 }
 
 /// The BLOCK verdict of a strong detection; under a block policy it may open the client's block window.
-fn strong_verdict(cfg: &AnalyzeConfig, scan: &ScanOutcome, key: &[u8]) -> AnalysisResult {
+fn strong_verdict(
+    req: &IncomingRequest,
+    cfg: &AnalyzeConfig,
+    scan: &ScanOutcome,
+    key: &[u8],
+    counts: bool,
+) -> AnalysisResult {
     let mut out = semantic_block_result(
         &scan.reason,
         &scan.detail,
@@ -807,8 +1035,8 @@ fn strong_verdict(cfg: &AnalyzeConfig, scan: &ScanOutcome, key: &[u8]) -> Analys
         scan.source_exact,
         &scan.value,
     );
-    if let Some(bp) = enabled_block_policy(cfg)
-        && let Some(until) = record_policy_block(cfg, bp, key)
+    if let Some(bp) = enabled_block_policy(cfg).filter(|_| counts)
+        && let Some(until) = record_policy_block(req, cfg, bp, key)
     {
         out.block_until = Some(until);
         out.message = b"Request blocked; temporary block applied (exceeded threshold).".to_vec();
@@ -1020,9 +1248,9 @@ fn name_tuning_rules(out: &mut AnalysisResult, plan: Option<&TuningPlan>) {
 
 /// A block that is not a strong detection: it counts toward the block policy and gets a message when no
 /// stage gave one.
-fn finish_block(out: &mut AnalysisResult, cfg: &AnalyzeConfig, key: &[u8]) {
+fn finish_block(req: &IncomingRequest, out: &mut AnalysisResult, cfg: &AnalyzeConfig, key: &[u8]) {
     if let Some(bp) = enabled_block_policy(cfg)
-        && let Some(until) = record_policy_block(cfg, bp, key)
+        && let Some(until) = record_policy_block(req, cfg, bp, key)
     {
         out.block_until = Some(until);
         out.message = b"blocked; temporary block applied (exceeded threshold)".to_vec();
@@ -1038,7 +1266,7 @@ fn decoded_request_uri(req: &IncomingRequest) -> Cow<'_, [u8]> {
 }
 
 /// Engine keys of `SemanticConfig.disabled_engines` that tuning can skip.
-const SEMANTIC_ENGINE_KEYS: &[&str] = &[
+pub(super) const SEMANTIC_ENGINE_KEYS: &[&str] = &[
     "sql",
     "xss",
     "cmd",
@@ -1102,6 +1330,14 @@ fn regex_exhausted(ctx: &RequestRuleContext) -> bool {
         .is_some_and(|b| b.lock().unwrap_or_else(|e| e.into_inner()).exhausted())
 }
 
+fn regex_exhausted_again(ctx: &RequestRuleContext) -> bool {
+    ctx.regex_budget.as_ref().is_some_and(|b| {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exhausted_again()
+    })
+}
+
 /// What the `graphql` key says for this request: whether it is off, and whether it only logs. Both are read from
 /// the project's rules, the path exception that matches (`semantic_override` names the key either way) and a
 /// tuning rule's `skip_semantic`. The batch check runs before the path and the tuning rules are read, so this
@@ -1143,7 +1379,7 @@ fn graphql_switches(req: &IncomingRequest, cfg: &AnalyzeConfig) -> (bool, bool) 
         plan = compute_tuning_plan_on_paths(&cfg.custom_tuning_rules, &ctx, alt.as_ref(), &rp);
     }
     if let Some(t) = exc.and_then(|e| e.tuning.as_ref()) {
-        plan = Some(merge_effect_into_plan(plan, &t.effect));
+        plan = Some(merge_effect_into_plan(plan, &t.effect, &t.target));
     }
     let off = off
         || plan
@@ -1152,50 +1388,84 @@ fn graphql_switches(req: &IncomingRequest, cfg: &AnalyzeConfig) -> (bool, bool) 
     (off, log_only)
 }
 
-fn enforce_country_rules(req: &IncomingRequest, cfg: &AnalyzeConfig) -> (bool, &'static str) {
-    let Some(g) = &cfg.geo else {
-        return (false, "");
-    };
+/// The message of the refusal, and the detail its decision records where the message does not say enough.
+fn refused_by_country_rules(
+    req: &IncomingRequest,
+    cfg: &AnalyzeConfig,
+) -> Option<(&'static str, &'static str)> {
+    let g = cfg.geo.as_ref()?;
     let client_ip = geo_client_ip(req);
     if client_ip.is_empty() {
-        return (false, "");
+        return None;
     }
     let parsed = ip_network::parse_ip(&String::from_utf8_lossy(&client_ip));
     if let Some(ip) = &parsed
         && !g.allow_ips.is_empty()
         && g.allows_ip(ip)
     {
-        return (false, "");
+        return None;
     }
     if let Some(ip) = &parsed
         && !g.block_ips.is_empty()
         && g.blocks_ip(ip)
     {
-        return (
-            true,
+        return Some((
             "Request blocked: geoblocking (IP or range not allowed).",
-        );
+            "",
+        ));
     }
-    let Some(lookup) = &cfg.geo_lookup else {
-        return (false, "");
-    };
-    let Ok(country) = lookup.country(&client_ip) else {
-        return (false, "");
+    let lookup = cfg.geo_lookup.as_ref()?;
+    // A lookup that fails says nothing about the address, so no country rule applies to the request.
+    let country = match lookup.country(&client_ip) {
+        Ok(country) => country,
+        Err(e) => {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::warn!(
+                    "country lookup failed, the request passes the country rules (logged once): {e}"
+                );
+            });
+            return None;
+        }
     };
     let country = String::from_utf8_lossy(&to_uppercase(trim_whitespace(&country))).into_owned();
     if country.is_empty() {
-        return (false, "");
+        if g.block_unknown_country
+            && !g.allow_countries.is_empty()
+            && lookup.is_loaded()
+            && is_public_address(&client_ip)
+        {
+            return Some((
+                "Request blocked: geoblocking (country not allowed).",
+                "No country is known for this address (geo.block_unknown_country)",
+            ));
+        }
+        return None;
     }
     if !g.allow_countries.is_empty() {
         if g.allows_country(&country) {
-            return (false, "");
+            return None;
         }
-        return (true, "Request blocked: geoblocking (country not allowed).");
+        return Some(("Request blocked: geoblocking (country not allowed).", ""));
     }
     if !g.block_countries.is_empty() && g.blocks_country(&country) {
-        return (true, "Request blocked: geoblocking (country not allowed).");
+        return Some(("Request blocked: geoblocking (country not allowed).", ""));
     }
-    (false, "")
+    None
+}
+
+/// Not loopback, private, link-local, unspecified or carrier-grade NAT (100.64.0.0/10).
+fn is_public_address(ip: &[u8]) -> bool {
+    wafio_bytetext::net::parse_ip(ip).is_some_and(|ip| {
+        let shared = ip
+            .to_ipv4_octets()
+            .is_some_and(|v4| v4[0] == 100 && v4[1] & 0xc0 == 64);
+        !(shared
+            || ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local_unicast()
+            || ip.is_unspecified())
+    })
 }
 
 fn enabled_block_policy(cfg: &AnalyzeConfig) -> Option<&BlockPolicyConfig> {
@@ -1205,19 +1475,22 @@ fn enabled_block_policy(cfg: &AnalyzeConfig) -> Option<&BlockPolicyConfig> {
 /// Records a block under the block policy; Some(until) when it opened a
 /// temporary block window.
 fn record_policy_block(
+    req: &IncomingRequest,
     cfg: &AnalyzeConfig,
     bp: &BlockPolicyConfig,
     key: &[u8],
-) -> Option<SystemTime> {
+) -> Option<Instant> {
     // A missing block store panics here (fail open).
     let store = cfg
         .block_store
         .as_ref()
         .expect("block policy without a block store");
-    store.record_block(key);
+    let window = (bp.count_window_sec > 0).then(|| Duration::from_secs(bp.count_window_sec as u64));
+    store.record_block(key, window);
+    store.note_client(key, &block_client(req, bp.ipv6_network));
     let count = store.block_count(key);
     if count >= bp.block_after_n_blocks {
-        let until = SystemTime::now() + Duration::from_secs(bp.block_duration_sec.max(0) as u64);
+        let until = Instant::now() + Duration::from_secs(bp.block_duration_sec.max(0) as u64);
         store.set_block_until(key, until);
         return Some(until);
     }

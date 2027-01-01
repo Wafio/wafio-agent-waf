@@ -1,9 +1,11 @@
 //! The named text transformations of custom rule conditions.
 
-use crate::base64::{STANDARD, STANDARD_NO_PAD};
-use crate::{CodePoint, hex, literal, strings, unicode, utf8};
+use crate::base64::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use crate::html_entities::LONGEST_UNTERMINATED_ENTITY;
+use crate::{CodePoint, earlier, hex, html, literal, strings, unicode, utf8};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::borrow::Cow;
 
 pub type Transform = fn(&[u8]) -> Vec<u8>;
 
@@ -34,7 +36,7 @@ fn transform_length(s: &[u8]) -> Vec<u8> {
 
 /// The valid transform names with their functions, in name order.
 pub const ALLOWED_TRANSFORMS: &[(&str, Transform)] = &[
-    ("base64_decode", base64_decode),
+    ("base64_decode", base64_decode_whole),
     ("cmd_line", normalize_command_line),
     ("compress_whitespace", compress_whitespace),
     ("css_decode", css_decode),
@@ -69,6 +71,45 @@ pub fn transform_by_name(name: &str) -> Option<Transform> {
         .binary_search_by(|(n, _)| (*n).cmp(name))
         .ok()
         .map(|i| ALLOWED_TRANSFORMS[i].1)
+}
+
+/// Whether `name` is one of the four decoders that decode more now than in earlier releases.
+pub fn has_two_readings(name: &str) -> bool {
+    matches!(
+        name,
+        "base64_decode" | "html_entity_decode" | "js_decode" | "url_decode_uni"
+    )
+}
+
+/// What the named transform makes of `s`, and what it made in earlier releases where that is another text. An unknown
+/// name changes nothing. A decoder that finds nothing to decode gives `s` itself, without a copy.
+pub fn transform_readings<'a>(s: &'a [u8], name: &str) -> (Cow<'a, [u8]>, Option<Cow<'a, [u8]>>) {
+    let (now, before) = match name {
+        "base64_decode" => match base64_strict(s) {
+            Some(out) => return (Cow::Owned(out), None),
+            None => (
+                base64_broken(s).map_or(Cow::Borrowed(s), Cow::Owned),
+                Cow::Borrowed(s),
+            ),
+        },
+        "html_entity_decode" => (html_entities(s), earlier::html_entity_decode(s)),
+        "js_decode" => match decode_js(s, true) {
+            (now, true) => (now, decode_js(s, false).0),
+            (now, false) => return (now, None),
+        },
+        "url_decode_uni" => match decode_uni(s, true) {
+            (now, true) => (now, decode_uni(s, false).0),
+            (now, false) => return (now, None),
+        },
+        "url_decode" => return (percent_decode(s), None),
+        _ => {
+            let made = transform_by_name(name).map(|transform| Cow::Owned(transform(s)));
+            return (made.unwrap_or(Cow::Borrowed(s)), None);
+        }
+    };
+    // Where neither decoded anything, both are `s`.
+    let same = matches!((&now, &before), (Cow::Borrowed(_), Cow::Borrowed(_))) || now == before;
+    (now, (!same).then_some(before))
 }
 
 /// Applies the named transforms in order; an unknown name aborts with `unknown transform "<name>"`.
@@ -138,191 +179,254 @@ pub fn is_valid_code_point(v: i64) -> bool {
 
 /// Decodes %XX; '+' is kept and invalid escapes stay verbatim.
 pub fn url_decode(s: &[u8]) -> Vec<u8> {
-    if !s.contains(&b'%') {
-        return s.to_vec();
-    }
-    let mut b = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] == b'%' && i + 3 <= s.len() {
-            if let (Some(h1), Some(h2)) = (parse_hex_digit(s[i + 1]), parse_hex_digit(s[i + 2])) {
-                b.push(h1 << 4 | h2);
-                i += 3;
-                continue;
-            }
-        }
-        b.push(s[i]);
-        i += 1;
-    }
-    b
+    percent_decode(s).into_owned()
 }
 
-/// Decodes `%uHHHH` escapes, then `%XX` escapes.
-pub fn decode_percent_escapes_with_unicode(s: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] == b'%' && i + 6 <= s.len() && (s[i + 1] == b'u' || s[i + 1] == b'U') {
-            if let Some(v) = parse_fixed_hex_digits(&s[i + 2..], 4) {
-                if is_valid_code_point(v) {
-                    utf8::push_code_point(&mut b, v as CodePoint);
-                    i += 6;
-                    continue;
-                }
-            }
+/// The places of '%' in `s`. Where they stand close, a look at the next byte costs less than a search.
+fn percents(s: &[u8]) -> impl Iterator<Item = usize> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        if s.get(from) != Some(&b'%') {
+            from += memchr::memchr(b'%', s.get(from..)?)?;
         }
-        b.push(s[i]);
-        i += 1;
-    }
-    url_decode(&b)
-}
-
-pub fn html_named_entity(name: &[u8]) -> Option<CodePoint> {
-    Some(match name {
-        b"amp" => '&' as CodePoint,
-        b"lt" => '<' as CodePoint,
-        b"gt" => '>' as CodePoint,
-        b"quot" => '"' as CodePoint,
-        b"apos" => '\'' as CodePoint,
-        b"nbsp" => 0x00A0,
-        b"copy" => 0x00A9,
-        b"reg" => 0x00AE,
-        b"trade" => 0x2122,
-        b"hellip" => 0x2026,
-        b"mdash" => 0x2014,
-        b"ndash" => 0x2013,
-        b"laquo" => 0x00AB,
-        b"raquo" => 0x00BB,
-        b"euro" => 0x20AC,
-        b"pound" => 0x00A3,
-        b"yen" => 0x00A5,
-        b"cent" => 0x00A2,
-        b"sect" => 0x00A7,
-        b"para" => 0x00B6,
-        b"middot" => 0x00B7,
-        b"bull" => 0x2022,
-        b"dagger" => 0x2020,
-        b"deg" => 0x00B0,
-        b"plusmn" => 0x00B1,
-        b"frac12" => 0x00BD,
-        b"times" => 0x00D7,
-        b"divide" => 0x00F7,
-        _ => return None,
+        from += 1;
+        Some(from - 1)
     })
 }
 
-/// Decodes common named entities and numeric references (with ';').
-pub fn html_entity_decode(s: &[u8]) -> Vec<u8> {
-    if !s.contains(&b'&') {
-        return s.to_vec();
+fn percent_decode(s: &[u8]) -> Cow<'_, [u8]> {
+    let mut out = Decoded::new(s);
+    for at in percents(s) {
+        if let [_, h1, h2, ..] = s[at..]
+            && let (Some(h1), Some(h2)) = (parse_hex_digit(h1), parse_hex_digit(h2))
+        {
+            out.replace(at, 3).push(h1 << 4 | h2);
+        }
     }
-    let mut b = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] != b'&' {
-            b.push(s[i]);
-            i += 1;
-            continue;
-        }
-        let mut end: Option<usize> = None;
-        let mut j = i + 1;
-        while j < s.len() && j <= i + 10 {
-            if s[j] == b';' {
-                end = Some(j);
-                break;
-            }
-            if s[j] == b'&' {
-                break;
-            }
-            j += 1;
-        }
-        let Some(end) = end else {
-            b.push(b'&');
-            i += 1;
-            continue;
-        };
-        let name = &s[i + 1..end];
-        if let Some(r) = html_named_entity(name) {
-            utf8::push_code_point(&mut b, r);
-            i = end + 1;
-            continue;
-        }
-        if name.len() > 1 && name[0] == b'#' {
-            let v = if name[1] == b'x' || name[1] == b'X' {
-                parse_fixed_hex_digits(&name[2..], name.len() - 2)
-            } else {
-                literal::parse_int(&name[1..], 10, 32)
-                    .ok()
-                    .filter(|&v| v >= 0)
-            };
-            if let Some(v) = v {
-                if is_valid_code_point(v) {
-                    utf8::push_code_point(&mut b, v as CodePoint);
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        b.push(b'&');
-        i += 1;
-    }
-    b
+    out.finish()
 }
 
-/// Decodes \xHH, \uHHHH and the single-char escapes; unknown escapes drop the backslash.
-pub fn js_decode(s: &[u8]) -> Vec<u8> {
-    if !s.contains(&b'\\') {
-        return s.to_vec();
+/// The text a decoder makes, which stays the text it reads until something in it decodes.
+pub(crate) struct Decoded<'a> {
+    read: &'a [u8],
+    made: Vec<u8>,
+    /// Where the bytes of `read` begin that are not in `made` yet; 0 while nothing has decoded.
+    from: usize,
+}
+
+impl<'a> Decoded<'a> {
+    pub(crate) fn new(read: &'a [u8]) -> Self {
+        Decoded {
+            read,
+            made: Vec::new(),
+            from: 0,
+        }
     }
-    let mut b = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] != b'\\' || i + 1 >= s.len() {
-            b.push(s[i]);
-            i += 1;
+
+    /// Takes the `len` bytes at `at` for an escape, and returns the text to push what they stand for to. `len` is
+    /// positive, and `at` is not before the end of the escape taken last.
+    pub(crate) fn replace(&mut self, at: usize, len: usize) -> &mut Vec<u8> {
+        if self.from == 0 {
+            self.made.reserve(self.read.len());
+        }
+        self.made.extend_from_slice(&self.read[self.from..at]);
+        self.from = at + len;
+        &mut self.made
+    }
+
+    /// Whether the byte at `at` lies in an escape that is taken.
+    pub(crate) fn has_taken(&self, at: usize) -> bool {
+        at < self.from
+    }
+
+    pub(crate) fn finish(mut self) -> Cow<'a, [u8]> {
+        if self.from == 0 {
+            return Cow::Borrowed(self.read);
+        }
+        self.made.extend_from_slice(&self.read[self.from..]);
+        Cow::Owned(self.made)
+    }
+}
+
+/// Decodes `%uHHHH` escapes, then `%XX` escapes. The full width forms, `%uFF01` to `%uFF5E`, give the ASCII character, as
+/// classic ASP reads them.
+pub fn decode_percent_escapes_with_unicode(s: &[u8]) -> Vec<u8> {
+    decode_uni(s, true).0.into_owned()
+}
+
+/// The text, and whether a full width form in it gave the ASCII character.
+fn decode_uni(s: &[u8], full_width_as_ascii: bool) -> (Cow<'_, [u8]>, bool) {
+    let mut out = Decoded::new(s);
+    let mut folded = false;
+    for at in percents(s) {
+        let [_, b'u' | b'U', ref digits @ ..] = s[at..] else {
+            continue;
+        };
+        let Some(mut v) = parse_fixed_hex_digits(digits, 4).filter(|&v| is_valid_code_point(v))
+        else {
+            continue;
+        };
+        if full_width_as_ascii && (0xFF01..=0xFF5E).contains(&v) {
+            v -= 0xFEE0;
+            folded = true;
+        }
+        utf8::push_code_point(out.replace(at, 6), v as CodePoint);
+    }
+    let unicode = out.finish();
+    let decoded = match percent_decode(&unicode) {
+        Cow::Owned(decoded) => Some(decoded),
+        Cow::Borrowed(_) => None,
+    };
+    (decoded.map_or(unicode, Cow::Owned), folded)
+}
+
+/// Decodes the character references of HTML, named or numeric, with or without ';'. A name without ';' stays where
+/// the text after it can go on as a parameter name (a letter, a digit, `=`, `_`, `-`, `.`, `[`, `%` or `+`), so
+/// `&notify_url=` in a query string is left alone. A number that is no code point stays as written.
+pub fn html_entity_decode(s: &[u8]) -> Vec<u8> {
+    html_entities(s).into_owned()
+}
+
+fn html_entities(s: &[u8]) -> Cow<'_, [u8]> {
+    let mut out = Decoded::new(s);
+    // A reference holds no second '&', so none of these lies inside the one before.
+    for at in memchr::memchr_iter(b'&', s) {
+        if let Some((first, second, len)) = character_reference(&s[at + 1..]) {
+            let made = out.replace(at, 1 + len);
+            utf8::push_code_point(made, first);
+            if second != 0 {
+                utf8::push_code_point(made, second);
+            }
+        }
+    }
+    out.finish()
+}
+
+/// The longest name of the HTML table, without ';'.
+const LONGEST_ENTITY_NAME: usize = 31;
+
+/// The reference that `s`, the bytes after '&', starts with: its one or two code points (the second 0 when there is one)
+/// and its length.
+fn character_reference(s: &[u8]) -> Option<(CodePoint, CodePoint, usize)> {
+    if let [b'#', number @ ..] = s {
+        let (value, len) = numeric_reference(number)?;
+        return Some((value, 0, len + 1));
+    }
+    // Most '&' stop here: no name begins with the two bytes that follow.
+    let names = html::names_beginning(s);
+    if names.is_empty() {
+        return None;
+    }
+    let n = s
+        .iter()
+        .take(LONGEST_ENTITY_NAME + 1)
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    let next = s.get(n).copied();
+    if next == Some(b';')
+        && let Some((first, second)) = html::find_entity(names, &s[..=n])
+    {
+        return Some((first, second, n + 1));
+    }
+    if n > LONGEST_UNTERMINATED_ENTITY
+        || matches!(next, Some(b'=' | b'_' | b'-' | b'.' | b'[' | b'%' | b'+'))
+    {
+        return None;
+    }
+    html::find_entity(html::short_names_beginning(s), &s[..n])
+        .map(|(first, second)| (first, second, n))
+}
+
+/// A numeric reference, `s` being what follows "&#": its code point and its length.
+fn numeric_reference(s: &[u8]) -> Option<(CodePoint, usize)> {
+    let hex = matches!(s.first(), Some(b'x' | b'X'));
+    let radix = if hex { 16 } else { 10 };
+    // A decimal number may have a sign where ';' ends it.
+    let sign = s.first().copied().filter(|c| matches!(c, b'+' | b'-'));
+    let start = usize::from(hex || sign.is_some());
+    let digits = s[start..]
+        .iter()
+        .take_while(|&&c| char::from(c).is_digit(radix))
+        .count();
+    let end = start + digits;
+    let terminated = s.get(end) == Some(&b';');
+    // Without digits only "&#x;" is a number, and it is 0.
+    if (!terminated && (sign.is_some() || digits == 0)) || (digits == 0 && !hex) {
+        return None;
+    }
+    let value = s[start..end].iter().try_fold(0u32, |value, &c| {
+        let value = value * radix + char::from(c).to_digit(radix)?;
+        (value <= 0x10FFFF).then_some(value)
+    })?;
+    if (sign == Some(b'-') && value != 0) || !is_valid_code_point(i64::from(value)) {
+        return None;
+    }
+    Some((value as CodePoint, end + usize::from(terminated)))
+}
+
+/// Decodes \xHH, \uHHHH, \u{…} and the single-char escapes; unknown escapes drop the backslash.
+pub fn js_decode(s: &[u8]) -> Vec<u8> {
+    decode_js(s, true).0.into_owned()
+}
+
+/// The text, and whether an escape in braces was read in it.
+fn decode_js(s: &[u8], braces: bool) -> (Cow<'_, [u8]>, bool) {
+    let mut out = Decoded::new(s);
+    let mut braced = false;
+    for at in memchr::memchr_iter(b'\\', s) {
+        // The second backslash of an escaped one belongs to the first.
+        if out.has_taken(at) {
             continue;
         }
-        let c = s[i + 1];
+        let Some(&c) = s.get(at + 1) else {
+            break;
+        };
         match c {
-            b'n' => b.push(b'\n'),
-            b't' => b.push(b'\t'),
-            b'r' => b.push(b'\r'),
-            b'b' => b.push(0x08),
-            b'f' => b.push(0x0C),
-            b'v' => b.push(0x0B),
-            b'0' => b.push(0),
-            b'\\' | b'\'' | b'"' | b'/' => b.push(c),
             b'x' => {
-                if i + 4 <= s.len() {
-                    if let (Some(h1), Some(h2)) =
-                        (parse_hex_digit(s[i + 2]), parse_hex_digit(s[i + 3]))
-                    {
-                        b.push(h1 << 4 | h2);
-                        i += 4;
-                        continue;
-                    }
+                if let Some(&[h1, h2]) = s.get(at + 2..at + 4)
+                    && let (Some(h1), Some(h2)) = (parse_hex_digit(h1), parse_hex_digit(h2))
+                {
+                    out.replace(at, 4).push(h1 << 4 | h2);
                 }
-                b.push(b'\\');
-                i += 1;
-                continue;
             }
             b'u' => {
-                if let Some(v) = parse_fixed_hex_digits(&s[i + 2..], 4) {
-                    if is_valid_code_point(v) {
-                        utf8::push_code_point(&mut b, v as CodePoint);
-                        i += 6;
-                        continue;
-                    }
+                if let Some((v, n)) = js_unicode_escape(&s[at + 2..], braces) {
+                    braced |= s[at + 2] == b'{';
+                    utf8::push_code_point(out.replace(at, 2 + n), v);
                 }
-                b.push(b'\\');
-                i += 1;
-                continue;
             }
-            _ => b.push(c),
+            _ => out.replace(at, 2).push(match c {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'b' => 0x08,
+                b'f' => 0x0C,
+                b'v' => 0x0B,
+                b'0' => 0,
+                c => c,
+            }),
         }
-        i += 2;
     }
-    b
+    (out.finish(), braced)
+}
+
+/// Reads what follows "\u": four hex digits, or, with `braces`, `{…}` with any number of them. The code point and the
+/// bytes read.
+fn js_unicode_escape(s: &[u8], braces: bool) -> Option<(CodePoint, usize)> {
+    let (v, n) = match s {
+        [b'{', rest @ ..] if braces => {
+            let len = rest.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            if len == 0 || rest.get(len) != Some(&b'}') {
+                return None;
+            }
+            let v = rest[..len].iter().try_fold(0, |v, &c| {
+                Some(v << 4 | i64::from(parse_hex_digit(c)?)).filter(|&v| v <= 0x10FFFF)
+            })?;
+            (v, len + 2)
+        }
+        _ => (parse_fixed_hex_digits(s, 4)?, 4),
+    };
+    is_valid_code_point(v).then_some((v as CodePoint, n))
 }
 
 /// Decodes \HHHHHH (1–6 hex digits, one following whitespace consumed) and \<char>.
@@ -372,17 +476,61 @@ pub fn css_decode(s: &[u8]) -> Vec<u8> {
 
 /// Decodes standard base64, padded or raw, of the trimmed input; returns s on failure.
 pub fn base64_decode(s: &[u8]) -> Vec<u8> {
+    base64_strict(s).unwrap_or_else(|| s.to_vec())
+}
+
+fn base64_strict(s: &[u8]) -> Option<Vec<u8>> {
     let trimmed = strings::trim_whitespace(s);
     if trimmed.is_empty() {
-        return s.to_vec();
+        return None;
     }
-    if let Ok(out) = STANDARD.decode(trimmed) {
-        return out;
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+/// The `base64_decode` transform. It decodes only where the whole value is base64: the standard or the URL alphabet, with
+/// or without padding, and with white space or line breaks between groups of four. Anything else stays as it is.
+fn base64_decode_whole(s: &[u8]) -> Vec<u8> {
+    base64_strict(s)
+        .or_else(|| base64_broken(s))
+        .unwrap_or_else(|| s.to_vec())
+}
+
+/// The forms `base64_strict` does not take: the URL alphabet, and white space or line breaks inside.
+fn base64_broken(s: &[u8]) -> Option<Vec<u8>> {
+    // These forms count only where they give text, so that a phrase of plain words does not turn into noise.
+    let mut pieces = s
+        .split(|&c| is_whitespace_byte(c))
+        .filter(|piece| !piece.is_empty())
+        .peekable();
+    let mut digits = Vec::new();
+    while let Some(piece) = pieces.next() {
+        // Words are not base64: only the last piece may hold part of a group of four.
+        if !piece.len().is_multiple_of(4) && pieces.peek().is_some() {
+            return None;
+        }
+        digits.extend_from_slice(piece);
     }
-    if let Ok(out) = STANDARD_NO_PAD.decode(trimmed) {
-        return out;
+    let padding = digits.iter().rev().take_while(|&&c| c == b'=').count();
+    if padding > 2 || (padding > 0 && !digits.len().is_multiple_of(4)) {
+        return None;
     }
-    s.to_vec()
+    digits.truncate(digits.len() - padding);
+    let variant = if digits.iter().any(|&c| matches!(c, b'-' | b'_')) {
+        &URL_SAFE_NO_PAD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    let is_text = |t: &str| {
+        !t.chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    };
+    match variant.decode(&digits) {
+        Ok(out) if !out.is_empty() && std::str::from_utf8(&out).is_ok_and(is_text) => Some(out),
+        _ => None,
+    }
 }
 
 /// Decodes an even-length hex string; anything else is returned unchanged.
@@ -422,10 +570,13 @@ pub fn sql_hex_decode(s: &[u8]) -> Vec<u8> {
 /// Collapses duplicate slashes and resolves "." / ".." (the win variant
 /// converts backslashes first).
 pub fn resolve_path_segments(s: &[u8], win: bool) -> Vec<u8> {
-    let src = if win {
-        strings::replace_all(s, b"\\", b"/")
-    } else {
-        s.to_vec()
+    // Byte by byte: a search for each '\\' costs several times as much where they stand close.
+    let src: Vec<u8> = match win {
+        true => s
+            .iter()
+            .map(|&c| if c == b'\\' { b'/' } else { c })
+            .collect(),
+        false => s.to_vec(),
     };
     if src.is_empty() || !src.contains(&b'/') {
         return src;
@@ -491,30 +642,43 @@ pub fn replace_nulls(s: &[u8]) -> Vec<u8> {
     s.iter().map(|&c| if c == 0 { b' ' } else { c }).collect()
 }
 
-static COMMENT_MARKERS: LazyLock<strings::MultiReplacer> =
-    LazyLock::new(|| strings::MultiReplacer::new(&[b"/*", b"", b"*/", b"", b"--", b"", b"#", b""]));
+// Both comment transforms go over the bytes once. A search set up for each place of a marker costs several times as
+// much where they stand close.
 
 /// Removes the comment markers `/*`, `*/`, `--` and `#` and keeps the content.
 pub fn strip_comment_markers(s: &[u8]) -> Vec<u8> {
-    COMMENT_MARKERS.replace(s)
+    let mut b = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match s[i..] {
+            [b'#', ..] => i += 1,
+            [b'/', b'*', ..] | [b'*', b'/', ..] | [b'-', b'-', ..] => i += 2,
+            _ => {
+                b.push(s[i]);
+                i += 1;
+            }
+        }
+    }
+    b
 }
 
 /// Replaces whole C-style comments with one space; unterminated ones are kept.
 pub fn replace_comments(s: &[u8]) -> Vec<u8> {
-    if !strings::contains(s, b"/*") {
-        return s.to_vec();
-    }
+    let find = |from: usize, pair: &[u8]| {
+        let at = s[from..].windows(2).position(|w| w == pair)?;
+        Some(from + at)
+    };
     let mut b = Vec::with_capacity(s.len());
-    let mut s = s;
-    while let Some(start) = strings::find(s, b"/*") {
-        let Some(rel) = strings::find(&s[start + 2..], b"*/") else {
+    let mut done = 0;
+    while let Some(start) = find(done, b"/*") {
+        let Some(end) = find(start + 2, b"*/") else {
             break;
         };
-        b.extend_from_slice(&s[..start]);
+        b.extend_from_slice(&s[done..start]);
         b.push(b' ');
-        s = &s[start + 2 + rel + 2..];
+        done = end + 2;
     }
-    b.extend_from_slice(s);
+    b.extend_from_slice(&s[done..]);
     b
 }
 
@@ -618,7 +782,7 @@ pub fn md5_hex(s: &[u8]) -> Vec<u8> {
     hex::encode(&crate::digest::md5(s))
 }
 pub fn sha1_hex(s: &[u8]) -> Vec<u8> {
-    hex::encode(&crate::digest::sha1(s))
+    hex::encode(&Sha1::digest(s))
 }
 pub fn sha256_hex(s: &[u8]) -> Vec<u8> {
     hex::encode(&Sha256::digest(s))

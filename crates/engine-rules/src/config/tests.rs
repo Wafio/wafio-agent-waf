@@ -87,3 +87,41 @@ fn folded_duplicates_rejected() {
         "duplicate key BASE_SCORE (also base_score) in rules_json at semantic_policies.sql; keys in one object may not differ only in case"
     );
 }
+
+#[test]
+fn an_exemption_by_ending_needs_the_script_too() {
+    let doc = br#"{"path_exceptions":[{"path":"\\.css$","match":"regex","inspection_off":true,"match_script":true}]}"#;
+    let cfg = load_rules_json(doc).unwrap();
+    let found = |runs: Option<&str>| {
+        let mut rp = crate::forwarded_path::readings_for_proxy_request(b"/x.css");
+        rp.runs = runs.map(|r| r.as_bytes().to_vec());
+        let readings = request_path_readings(&rp);
+        first_exception_on_reading(&rp, &readings, &cfg.path_exceptions, false)
+    };
+    assert_eq!(found(None), Some(0), "no FastCGI script runs");
+    assert_eq!(found(Some("/static/x.css")), Some(0));
+    assert_eq!(found(Some("/index.php")), None);
+    assert_eq!(found(Some("")), None, "the script cannot be told");
+}
+
+#[test]
+fn which_patterns_are_file_endings() {
+    for (path, want) in [
+        (r"\.css$", true),
+        (r"\.jpe?g$", true),
+        (r".*\.(?:css|js)$", true),
+        (r"\.(css|js|woff2?)$", true),
+        (r"^/api/", false),
+        (r"\.css", false),
+        (r"\.$", false),
+        (r"\.(css|js)/$", false),
+    ] {
+        let doc = serde_json::json!({"path_exceptions": [{"path": path, "match": "regex", "inspection_off": true}]});
+        let cfg = load_rules_json(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            cfg.path_exceptions[0].matches_a_file_ending(),
+            want,
+            "{path}"
+        );
+    }
+}

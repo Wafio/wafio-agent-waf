@@ -41,7 +41,8 @@ The agent speaks the protocol defined in wafio-cp-backend (`shared/proto`). A co
   `linux/x86_64`.
 - `docker` on the build host for `scripts/build-dist.sh --container`, which builds a release input; that host needs no Rust.
 - `bash` for the scripts, `gitleaks` 8.30.1 for the gate, `go` only for `tools/core-gen`.
-- A checkout of uddin-lang-rs next to this one (`../uddin-lang-rs`). The agent runs script rules with its crate `uddin-waf`, which
+- A checkout of uddin-lang-rs next to this one (`../uddin-lang-rs`), at the commit in `uddin-lang-rs.rev`, which CI checks
+  out and the gate expects. The agent runs script rules with its crate `uddin-waf`, which
   `Cargo.toml` takes by path for now. uddin-lang-rs has the tag v0.1.0; a git dependency on a tag replaces the path later.
 - No `protoc`: the build compiles the proto file with `protox`.
 
@@ -81,9 +82,12 @@ x86-64-v3 binary that needs AVX2 and dies with SIGILL on an older CPU. Next to t
 crate sources; the crates it links from other repositories (uddin-lang-rs), the code adapted from other projects, the
 copyright lines found only in source headers and the runtime data the agent downloads, from `scripts/notices/`),
 `SBOM.spdx.json` (the same crates as SPDX JSON, made by `gen-notices.py --spdx` from the build's own dependency tree, so it holds
-no dev-dependency and no build tool), `SHA256SUMS` of the binaries it built and `VERSION` with the stamped version. They go to `target/dist/` of the checkout, not to `build/`, which on a shared build host can be a link
-to a directory several checkouts use; `WAFIO_DIST_DIR` overrides it. Release builds do not run on a host
-that serves downloads.
+no dev-dependency and no build tool), `SHA256SUMS` of the binaries it built, `VERSION` with the stamped version and
+`UDDIN_COMMIT` with the interpreter commit. A version other than `dev` is compiled into emptied target directories and is built
+only when the interpreter is known to be at the pinned commit with no uncommitted change. A copy of uddin-lang-rs without `.git`
+cannot be asked: whoever copies it sets `WAFIO_UDDIN_COMMIT` to the commit, with `-dirty` after it for uncommitted changes. They go
+to `target/dist/` of the checkout, not to `build/`, which on a shared build host can be a link to a directory several checkouts
+use; `WAFIO_DIST_DIR` overrides it. Release builds do not run on a host that serves downloads.
 
 `--container` runs the same script inside the AlmaLinux 8 image `quay.io/pypa/manylinux_2_28_x86_64` (glibc 2.28,
 gcc 14), pinned by digest in `build-dist.sh`. The checkout is mounted read-only, rustup installs the Rust version of
@@ -116,6 +120,9 @@ and scans the files for secrets instead of the history; run `scripts/check-ai.sh
 The feature `test-tls` of `wafio-waf-agent` lets `WAFIO_TEST_TLS_DIR` name the key directory, so that the tests of the binary can use a
 directory that the user they run as owns (the fixed path needs the user of the unit); `tests/tls_bundle.rs` and `tests/control_plane.rs`
 are built only with it. No release build enables it.
+
+The feature `test-good-bot-sources`, which `test-tls` turns on, lets `WAFIO_TEST_GOODBOT_SOURCES` name the sources of the good-bot
+ranges, so that the tests of the binary do not call the real ones. No release build enables it.
 
 The feature `test-response-cache` lets `WAFIO_TEST_CACHE_DIR` name the response cache directory, for the same reason (the fixed
 `/var/cache/wafio-waf` belongs to the user of the unit); `tests/control_plane.rs` and `tests/cache_perf.rs` are built only with it. No
@@ -200,7 +207,10 @@ reports them in `EdgeStatus`, see "Main host name and path prefix", "Compression
 sends `edge_cache` even when its cache directory cannot be used, because the control plane reads a missing feature as an agent that
 is too old and the refusal reaches it through `EdgeStatus`), `path_upstreams` (it sends some paths of an app to a backend of their
 own, see "Backends by path"), `body_spool` (it writes long request bodies to files and keeps those of an app with
-`proxy_config.body_spool: false` in memory), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
+`proxy_config.body_spool: false` in memory), `fingerprint_headers` (it takes
+`proxy_config.fingerprint_headers_any_peer`, see "Client headers and the challenge"), `crawler_addresses` (it takes
+`proxy_config.verify_crawler_addresses`), `rule_long_text` (a regex of a custom rule reads a request head or field past the
+request's regex budget), `bot_score` (the engine gives each request a bot score, see "Bot score"), `tls_certificates` (it takes `CertificateInstall` and sends `CertificateStatus`, see
 "HTTPS from the agent") and, only when no engine is installed, `no_semantic_engine`. The official agent never sends the last
 one. `tls_certificates` goes in every Hello of an agent that could use its key directory at start; without one the start logs a
 warning that names the directory and the cause, the feature is left out, and the `tls` objects of the bundles are ignored. The
@@ -251,8 +261,8 @@ connections.
   event stream is open-ended, like a session, and would keep the backend busy through the whole maintenance window.
 - Every other streamed body (a chunked download, an export, a streamed API answer) finishes. It is a request that started before
   maintenance; cutting it hands the visitor a broken file, and the upstream timeout already ends a stalled one. Answers with a
-  `Content-Length` of at most 8 MiB (or the app's cache `max_object_bytes`, when larger) are read whole before they are sent and
-  are not affected; a longer one is streamed and finishes like the others. A request that is still waiting for its answer (a long
+  `Content-Length` of at most 8 MiB (or the app's cache `max_object_bytes`, when larger), and FastCGI replies of that size, are read
+  whole before they are sent and are not affected; a longer one is streamed and finishes like the others. A request that is still waiting for its answer (a long
   poll, for example) gets it, within the app's upstream timeout.
 - When the listener stops, which a reload (SIGUSR2) and a shutdown do and removing the app from the bundle does, every open WebSocket
   session gets close 1001 with the reason `Going away`. After a reload the old process never learns of a later bundle, so it closes
@@ -288,6 +298,59 @@ them. The counter `wafio_waf_maintenance_responses_total` counts the answers, pr
 The agent accepts control messages of at most 4 MiB, a bundle included (tonic's limit, set explicitly). The control plane keeps a bundle
 under it; a larger one would end the stream and the agent would keep its last bundle.
 
+A dial to the control plane gives the TCP connect, the TLS handshake and the answer to the stream 60 seconds each. A control
+plane that takes the connection and then says nothing is given up after that and dialled again.
+
+With `HTTPS_PROXY` set, and no `NO_PROXY` entry for the control plane, the dial goes through the proxy with `CONNECT`. A proxy
+given as `https://` is spoken to over TLS, checked against the platform's root certificates, and a certificate that is not
+trusted ends the dial. For a proxy with a certificate of an authority of your own, add that authority to the system's
+certificate store. `SSL_CERT_FILE` does not add to the store: it replaces it, for the agent's downloads too, so a file named
+there has to hold the public authorities as well. Many addresses say `https://` for a proxy that speaks plain HTTP: when the
+answer to the TLS handshake is not TLS, the connection is closed or nothing comes for 15 seconds, the agent goes on in plain
+HTTP and logs one warning, unless the address has a user name and password. With them it does not, so they do not cross the
+network in clear, and the dial fails with the same advice: write such a proxy as `http://`. A proxy URL without a port means
+port 443, whatever its scheme, and SOCKS is not used for this link. The agent's downloads and certificate orders have no such
+way back: through a plain proxy written as `https://` they fail, and the error says to write `http://`.
+
+## Request targets, `Host` and trailers
+
+- A target that starts with `/` is a path, whatever follows. An absolute URL needs a scheme and a host, and the application
+  gets that host as `Host`. Rules on the header read that host, and the engines scan the header as written.
+- A user name in the target (`http://user@host/`) and an `@` in `Host` are answered 400.
+- An HTTP/1.0 request without a `Host` goes to an HTTP application under the address of the upstream. `OPTIONS *` goes to it
+  as written.
+- The trailer lines of a chunked body are analysed and recorded in events, and no application gets them. What rules read of
+  them is under [What custom rules read of a body](#what-custom-rules-read-of-a-body).
+
+## WebSocket frames
+
+A binary frame that is not text is scanned by its runs of printable text. A run with line breaks is scanned whole and then
+line by line. Runs past the app's text size limit, or past an engine's own limit, are not scanned. Such a frame is relayed
+whatever `semantic_policies.on_uninspected` and the content scan's `on_incomplete` say, and the first one of a connection is
+logged as `ws_scan_incomplete:value_truncated`.
+
+A message is held whole until it is scanned and handed on. What messages hold beyond their first 4 KiB shares 64 MiB for the whole
+agent, in both directions:
+
+- An address (an IPv6 one with its /64) holds no more than what is left free, so one alone gets at most half.
+- A message that finds no room waits for it. For one from a client that is up to 20 seconds, then the connection is closed with code
+  1013, `Try again later`. One from the application waits as long as the connection may be idle, and the application with it. A message
+  is never relayed without its scan.
+- While messages of clients with up to 4 MiB of the room wait, a client that sends or takes less than 64 KiB of a message in 3 seconds loses its connection: with
+  the same code when it sends, without a close frame when it takes. A slow application costs no client its connection.
+- One message at a time goes past the room: one over 32 MiB, where a limit of the app allows it, or one that came in parts and holds
+  some of them.
+
+The log says `no memory in time for the message`, at most once a minute.
+
+`websocket.limits.max_connections` in an app's `rules_json` is the most WebSocket connections of the app open at once. A
+handshake over it is answered 503 with the code `ws_connection_limit` and recorded as a blocked request, in monitor mode too,
+like the other limits. Absent or 0 means no limit. `max_conns` of `proxy_config` counts the connections the agent opens for HTTP
+requests, not WebSocket connections. When all of them are in use, a request waits, and a connection that becomes free goes to
+the waiting client address that holds the fewest, among those to the one that got one longest ago: the requests of one address
+do not keep those of others waiting behind them. An eighth of the connections stays free for addresses that hold none; an
+address that is the only one using the app leaves a quarter of that eighth.
+
 ## Request body limits
 
 `proxy_config.max_body_bytes` of the app (default 64 MiB) holds in block and monitor mode: a longer body gets 413 and a decision
@@ -303,34 +366,45 @@ policy refusal this lasts as long as the read timeout of the request allows (30 
 ends after 5 s without data. A 403 for a declared length then keeps the connection; any other refusal closes it. A body the
 agent has no memory to hold gets 503.
 
-For a declared length the agent claims the whole room once a sixteenth of the body has arrived. Such claims of all arriving
-bodies together stay under 256 MiB; past that a body takes memory as it arrives, and none is refused for it.
+What bodies hold in memory beyond their first 4 KiB shares 64 MiB for the whole agent, from their first byte until they are handed on:
+
+- An address (an IPv6 one with its /64) holds no more than what is left free, so one alone gets at most half. Behind a proxy that the app
+  trusts, the address is the visitor's.
+- A body that finds no room goes to a file in pieces of 4 KiB (see below).
+- When no file takes it either, it waits up to 20 seconds for memory and then gets 503, whatever `semantic_policies.on_uninspected`
+  says. One body at a time may be longer than the share of its address, and the turn goes round between addresses. No body is passed on without its inspection for lack of room.
+- While bodies of clients with up to 4 MiB of the room wait and no file has room, a body that brings less than 64 KiB in 3 seconds gets
+  408. An app that keeps uploads in memory needs its read timeout, which ends every other slow body.
 
 A request that a `decrypt_aes` field rule applies to is read whole before the policy limit is applied, which counts the plaintext.
 Behind a FastCGI backend any decrypt rule of the app counts, whatever its path.
 
 Long request bodies take little memory when many arrive at once. A body longer than 64 KiB that has a declared length stays in
 memory only while such bodies together fit 80 MiB, so a single upload of 64 MiB does not touch the disk. The agent decides
-that when a sixteenth of the body, at most 1 MiB, has arrived. Past that, and for a chunked body
-past 64 KiB, the body is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
+that when 64 KiB have arrived. Past that, and for a chunked body past 64 KiB, the body is written to a temporary file while it arrives, as nginx does. The file has no name (`O_TMPFILE`, mode
 0600) and lies in the cache directory `/var/cache/wafio-waf`, so nothing is left after a restart. Before the verdict the agent
 reads the body back into memory and inspects it as before; the application gets nothing until then, and then gets it from the
 file. Bodies read back at the same time take at most 128 MiB together, and a longer one is inspected alone. The agent
 keeps those buffers for the next body while bodies are in files. A body that a
 decrypt or encrypt field rule rewrites is sent from memory. The files together take at most 4 GiB (`WAFIO_BODY_SPOOL_BYTES`, in
-bytes; `0` keeps every body in memory), and the file system keeps 1 GiB or 5 % free, whichever is less. Files only save memory:
-past a limit, or when a file cannot be written (a full or read-only file system), the body stays in memory as without files,
-and the agent logs one line a minute. A request gets 503 only when there is no memory for its body, when what was written
-of it cannot be read back for inspection, or when the disk stops answering while the body arrives. A file that cannot be
+bytes; `0` keeps every body in memory), shared between addresses like the memory, and the file system keeps 1 GiB or 5 % free,
+whichever is less. Long FastCGI replies
+that wait for their client use these files too (see "FastCGI upstreams").
+Past a limit, or when a file cannot be written (a full or read-only file system), the body goes back to memory if the 64 MiB
+have room for all of it, and the agent logs one line a minute. A request gets 503 when they have none, when what was written
+of its body cannot be read back for inspection, or when the disk stops answering while the body arrives. A file that cannot be
 read while its body goes to the application gives 502. An agent that cannot use the cache directory, or cannot make a file in
-it, keeps bodies in memory. A disk that fills while long uploads arrive therefore leaves each of them in memory, up to
-`max_body_bytes`, as without files: twenty uploads of 40 MiB can then take 800 MiB.
+it, keeps bodies in memory, within the same 64 MiB.
+
+When many large downloads from a PHP application run at once and the disk is slow, all its PHP workers wait until the agent has written
+their replies, so its small PHP pages wait too, and long uploads, which go to the same disk, are slower. Other requests of other applications
+are not held up. Give the path of the large downloads a second PHP-FPM pool (see "Backends by path"), or put `/var/cache/wafio-waf` on a
+faster disk or on a tmpfs (the response cache is there too).
 
 An app can turn the files off with `proxy_config.body_spool: false`; absent or `null` means on. Its bodies then stay in memory and
-are never written to a file, whatever their number, with the same limits as before. The price is memory: every body that is
-arriving or being sent takes its full length, so twenty uploads of 64 MiB at once take more than 1 GiB. When the system refuses
-the agent that memory the request gets 503, and on a small machine Linux may end the agent before that. Turn it off when request
-bodies must not reach the disk and the machine has memory for the uploads that can arrive at once.
+are never written to a file. Its long FastCGI replies are not written to a file either. The price is that long uploads at the
+same time wait for one another in the shared 64 MiB, and get 503 after 20 seconds. Turn the files off only when request bodies must
+not reach the disk.
 
 ## FastCGI upstreams
 
@@ -352,6 +426,23 @@ names. For any other path the agent looks in the doc root, once for each request
   "Backends by path") with the same address and doc root and `wp-admin/index.php` as its index.
 - `/a.php/` and `/a.php/b.php` run `/a.php`: PHP-FPM goes back along the path to the first file it finds (`cgi.fix_pathinfo`, on by
   default). `/a.php/b` names no script and runs `fcgi_index`.
+- A path that ends like a script but leads through a file that is no script, such as `/docs/a.txt/x.php`, is a `404`, when the agent
+  can see the files (see above). When it cannot, as with PHP-FPM on another host or in a container, keep `security.limit_extensions`
+  of the PHP-FPM pool at its default, `.php .phar`.
+
+**Rules below a path, and fields that must be encrypted.** The `block` and `ip_rules` of a path exception with
+`access_below` also hold where a more specific exception decides the path, unless that one has its own or says
+`access_open`.
+
+**Exemptions by file ending.** On a FastCGI application `/x.css` and `/index.php/x.css` run `index.php`. A path
+exception with `match_script` whose `match` is `regex` and whose path ends in a file ending (`\.css$`, `\.jpe?g$`,
+`\.(css|js)$`) therefore holds only when the path of the script that runs matches it too, and not when the agent cannot
+tell that script. Without the key the request path alone decides. Rules with `block` or `ip_rules`, other patterns and
+HTTP backends are not affected.
+
+A field rule with `on_failure: "refuse"` refuses, in block mode, a request whose field it cannot encrypt.
+With a `source` it refuses only a body of that type by its `Content-Type`, one without a `Content-Type`, or one that
+is JSON or a form under another type and holds the field. The body preview of a decision shows the value of no field that has a rule.
 
 **Rules and the script that runs.** When the path does not name the script (a folder, or more path after a script), the rules see both:
 
@@ -363,6 +454,8 @@ names. For any other path the agent looks in the doc root, once for each request
 - A script rule runs once for each path, and a block, a challenge or a log from either run counts. A script that blocks every path but a list
   it holds must have the script in that list too (`/admin/index.php` next to `/admin/`).
 - Exemptions, allow rules and tuning look at the path that was asked for only.
+- A path with parameters (`/shop;v=1/cart`) is also read without them, as servlet containers do, unless a script runs for it. Custom and script
+  rules that block, log or challenge hold for either reading; exemptions, allow rules and tuning need both.
 - Field rules of the script apply when the path has none; next to field rules of the path, only its `mask` rules do. A cache rule that never keeps
   the script covers the folder.
 - `fcgi_index` in the doc root answers every path that names nothing, the front page included. Rules on `/index.php` are not tested on those
@@ -384,6 +477,88 @@ pooled or reused. These checks narrow the risk. They do not replace the PHP upda
 
 With the option on or off, the agent never sends a request again after a write to PHP-FPM failed: the script may already be running,
 and a second copy could run a POST twice.
+
+**Replies.** A reply with a body of at most 8 MiB (or the app's cache `max_object_bytes`, when larger) is read whole before it is
+sent, so compression and the response cache work on it. A longer one has no size limit: it is sent on as the FastCGI server writes it,
+with the `Content-Length` the script set, or in chunks without one.
+
+- A slow client does not hold a PHP-FPM worker: the agent takes the reply as fast as PHP writes it. What the client has not taken
+  yet waits in memory, up to 8 MiB (64 KiB once eight replies wait that way), and past that in a file with no name in the
+  directory of large request bodies (see "Request body limits" for that directory and `WAFIO_BODY_SPOOL_BYTES`). One reply takes
+  at most 1 GiB there, and all replies together at most half of `WAFIO_BODY_SPOOL_BYTES` (2 GiB by default).
+- Past a limit, or when no file can be written, the agent reads on at the client's pace and the PHP-FPM worker waits, as it does
+  for an event stream, for a reply with `X-Accel-Buffering: no` and for an app with `proxy_config.body_spool: false`. Slow clients
+  of such replies can hold every worker of a pool: size `pm.max_children` for them, and give `request_terminate_timeout`, when it
+  is set, room for the slowest.
+- A script that declares a longer `Content-Length` than it writes: up to the size above, the client gets what was written, with
+  that length, as a whole reply. Over it, the client gets the declared length, a body that breaks off and a closed connection.
+  Bytes past a declared length are dropped.
+- A reply that breaks off, or that the server ends as not completed, is a `502` while nothing has been sent. Later it closes the
+  client connection with the body incomplete. An HTTP/1.0 client cannot tell such a body from a whole one unless it has a
+  `Content-Length`.
+- The FastCGI server has `upstream_ms` for the part that is held, and then for each read. The client has `write_ms` for each piece
+  of at most 64 KiB, and 60 seconds when the app has no write timeout.
+- A path with `response_decrypt_aes` or `response_field_rules` is read whole, up to 64 MiB. A longer reply there is a `502`.
+
+**Memory for answers.** The answers over 64 KiB that are held whole, over HTTP and FastCGI, share 64 MiB for the whole agent.
+
+- An answer that finds no room is sent as it arrives, without compression and without being kept in the cache. It then has the
+  application's own `ETag`, no `Vary: Accept-Encoding`, and a visitor who already has it gets it again and no `304`.
+- An answer that a rule of its path rewrites is never sent without the rule. Those share 64 MiB of their own. When that is full, one
+  at a time goes past it, and one whose turn does not come within 20 seconds is answered 502.
+- What a client has not taken after a second goes to a file in the directory of large request bodies, under the limits of long replies.
+  With `proxy_config.body_spool: false`, or when no file can be written, it stays in memory and keeps its room. A client that then
+  takes less than 32 KiB in 3 seconds is disconnected while less than an eighth of the room, or of the 128 MiB for cached copies on
+  their way, is free. A rest of at most 64 KiB needs no room, and the client has 60 seconds to take it. The same holds for the client of a long FastCGI reply that has not taken the part that was held.
+- When every connection of `max_conns` is taken, the rest of an answer of up to 64 MiB with a known length is read into
+  such a file before a slow client takes it. For a client that takes nothing it is not. A client whose answer still comes in over
+  one of the connections, because it takes nothing or because the answer cannot be put in a file, is disconnected when it takes less
+  than 32 KiB in 3 seconds of being waited for and less than 64 KiB in the last 6 (11 KiB a second, and up to twice that over HTTPS),
+  so that others are served. One that took nothing before is disconnected after 3 seconds. Every connection counts as taken when
+  only those kept for new addresses, an eighth, are free.
+- The kernel holds at most about 32 KiB of an answer for a client beyond what is on its way, and 128 KiB for a client on the same
+  machine, such as an nginx in front of the agent.
+
+## How a multipart body is read
+
+Applications read the same multipart body in different ways. The agent reads it as its own strict reader, PHP,
+python-multipart and other CRLF readers, Django and Werkzeug do, and every check gets the parts of all of them: the
+engine, custom rules, login protection, the upload hash scan and the masks of stored bodies. An honest body reads the
+same to all, one entry per part. A part is a field value when one of these readers hands it to the application as one, so
+a part whose only file name is `filename*` is read as a value and as a file. A part with a `quoted-printable` or `base64`
+label is read as sent and decoded, and a byte that is not valid in the encoding is passed over.
+
+A request whose `multipart` Content-Type names more than one boundary for these readers (two `boundary` parameters, a
+space after `boundary=`, a `,` in an unquoted value, or text after a quoted value) is answered 400 with
+`multipart_two_boundaries`, and in monitor mode logged. An unquoted value such as `boundary=----=_Part_1`, and a blank
+before the next `;`, are one boundary. The boundary token that Werkzeug and
+`@fastify/busboy` stop at is read as well and never refused.
+
+A part header longer than 16 KiB is answered 400 with `multipart_part_header_too_long`, and in monitor mode logged. Each
+reader takes up to 4,096 parts: a body with more counts as malformed, so the engine also scans it whole and login
+protection counts it as incomplete. A part with a file name and no `Content-Type` is a file, and formidable also hands
+it to the application as a field: the engine reads its text and logs what it finds there, without blocking for it.
+
+Where the readers take a body differently, a rule on names or values holds when it holds on what the strict reader takes
+(one name, one file name and one value for each part) or on what all of them take together. A condition that says what a
+value is not (`not_equals`, `not_in`, `not_contains`, `not_cidr`, or a negated one) is asked of the strict reader's
+parts alone. A GUI `allow` rule and a tuning rule need their condition to hold on both. A script rule runs on both
+readings: either run can block, challenge or log, and both must allow.
+
+## Body charsets
+
+Some charsets give ASCII bytes another meaning: the EBCDIC code pages (`ibm037`, `cp500` and the like),
+`unicode_escape`, `raw_unicode_escape`, `punycode`, `hz`, `mac_arabic` and `mac_farsi`. The engines do not read them, so a
+request whose `Content-Type`, or the `Content-Type` of one of its multipart parts, names one is answered 400 with
+`unreadable_charset:<name>`, and in monitor mode logged. A path with inspection off is not checked. UTF-8, UTF-16,
+UTF-32 and UTF-7, ASCII, ISO-8859, windows-125x and the other code pages of PCs and Macs, KOI8 and the East Asian
+charsets pass. A body that names a charset of no such family is inspected as it is and carries `body_charset:<name>`,
+so that `semantic_policies.on_uninspected` decides: `log` (the default) or `block`.
+
+When an ISO 2022 charset is declared (`iso-2022-jp` and its variants, `iso-2022-kr`, `iso-2022-cn`), the engine and the
+custom rules also read each text of the body and the query without its escape sequences and shift codes, as the decoder
+of the application does.
+The application gets the bytes as they came.
 
 ## What custom rules read of a body
 
@@ -414,7 +589,7 @@ paragraph). Over 1 MiB the agent tells the format from the first 64 KiB.
 
 When other data follows a JSON document, the decision is marked, except for newline-delimited JSON. A rule that blocks,
 challenges or logs, and a script rule, holds when it holds with the first document read or with nothing of the body read,
-since some frameworks ignore what follows. A tuning rule reads such a body as empty. `application/connect+json`,
+since some frameworks ignore what follows. A script's `allow` needs both readings. A tuning rule reads such a body as empty. `application/connect+json`,
 `application/grpc+json`, `application/grpc-web+json` and `application/grpc-web-text+json` are streams of binary frames:
 they are read up to 64 KiB, as one document, and never marked.
 
@@ -424,7 +599,21 @@ dotted names (`a.10` comes before `a.2`). Where two paths have one dotted name, 
 that text has both values, a second text has only the later one, a rule that blocks, challenges or logs holds on either,
 and an allow rule needs both. Names that differ only in case are different names, and a `json:` pointer reads all of them.
 A query parameter or form field with more than one value is its values joined with commas, a header or cookie is one of
-its values, and `multipart:filename` and `multipart:content_type` show the last part of each field.
+its values, and `multipart:filename` and `multipart:content_type` show the last part of each field. A part can have more
+than one file name (`filename` and `filename*`): a condition that reads single values tests each of them.
+
+A rule on a named form field (conditions, field rules) and login protection take a name as PHP binds it: leading spaces are
+dropped, it ends at a NUL, `cmd[x]` is a value of `cmd`, and `user[name` is `user_name`.
+
+`header:Host` is the host the application gets: of an absolute URL, the URL's. A trailer line of a chunked body is a `header:`
+value too in a GUI rule that blocks, challenges or logs, except for a condition that says what a value is not (`not_equals`,
+`not_in`, `not_contains`, `not_cidr`, or a negated one). A script rule runs on the header lines and again with the trailer
+lines added: either run can block, challenge or log, and only the first can allow. Allow and tuning rules read no trailer
+line.
+
+A `wildcard` condition matches the whole value: `*` stands for any run of characters without a `/`, `?` for one of them
+and `[a-z]` for one of a set. `/admin/*` therefore covers `/admin/x` and not `/admin/x/y`, and `*.php` covers no path,
+since a path starts with `/`. For paths, `starts_with`, `ends_with` and `matches` cross the `/`.
 
 A condition with `each_value` set to true also reads each value by itself. In a GUI rule that blocks, challenges or logs,
 such a condition that looks for something (`contains`, `starts_with`, `ends_with`, `equals`, `matches`, `wildcard`,
@@ -433,28 +622,94 @@ when it holds for the text or for any one value behind `json`, `json:`, `param:`
 `header:` or `cookie:`, of every repeated name. A position in an array is not a value, the member names of an object are
 values only with the body scope `key`, and a blank value never holds. The flag is off in a rule that does not set it.
 
+A header has the value of its first line. A name is met in every spelling an application may read as that name: CGI and
+PHP take `X_Role` and `X.Role` for `X-Role`. Set `each_value` to true to have a condition of a rule that blocks,
+challenges or logs read every line in every spelling. A condition of an `allow` or tuning rule must hold for every line
+in every spelling.
+
 Negated conditions, `len_eq`, `len_lt` and `exists` never read single values. When a JSON body repeats a name, such a
 condition of a rule that blocks, challenges or logs holds if it holds with the last value of each name or with every
 value, and a condition of an `allow` or tuning rule, of any kind, must hold for both. None of this applies to script
 rules: `waf_field()` and `waf_json()` have the last value of a repeated name, and `waf_values()` lists the values that
-reader has first and then the others.
+reader has first and then the others, for a repeated header or cookie too.
 
-Regex conditions have two budgets for one request. Text of a JSON body is matched by a lazy DFA and has its own, 128 Mi,
-about one unit a byte of each text it reads. A condition that also tests the single values reads their bytes too, so 64 to
-128 patterns read a body of 1 MiB. A pattern that grows past the cache of its DFA costs 16 Mi more, and its own matcher
-then reads only a short text, one whose length times the compiled instructions is at most 512 Ki. A condition on JSON text
-that cannot be paid for does not hold and the decision carries `regex_budget`. On a body up to 64 KiB this counts as any
-other text that could not be paid for: a GUI `allow` rule does not apply and `on_uninspected: block` may block. On a body
+The transforms `url_decode_uni`, `html_entity_decode`, `js_decode` and `base64_decode` decode more than in v2.3.0. Where
+one of them gives another text than it did then, a GUI or tuning condition reads both. In a GUI rule that blocks,
+challenges or logs, it holds when it holds for either text, and a condition of an `allow` or tuning rule must hold for
+both, negated or not. So such a rule matches what it matched before, and an exemption takes no request that it did not.
+`base64_decode` allows white space only where every piece but the last has a length divisible by four, so a phrase of
+words stays as it is.
+
+The second text has budgets of its own, each as large as the first: for regex, for single values and for the transforms of
+a long JSON body. So the text of v2.3.0 is tested as far as it would be alone. What the second budgets leave unread is
+logged with `regex_budget` or `rule_value_limit` and changes no decision: a rule that blocks, challenges or logs has what
+the first text says, and an `allow` or tuning condition that was not read both ways is not met.
+
+Regex conditions have budgets for one request. Most patterns also run as a lazy DFA, which reads one byte a step whatever
+the pattern. Two kinds are not sure to: a pattern with `\B` that can match nothing has no DFA, and a text can need more
+states of a DFA than it keeps (a long counted gap, such as `a.{100}b`, can). The pattern's own matcher is sure to answer,
+at up to compiled instructions times bytes.
+
+All text that is not from a JSON body, which is the head of the request (path, query, headers, cookies and the rest) and
+a form, multipart or raw body, is read by the pattern's own matcher while 512 Ki, counted as compiled instructions times
+bytes read, cover it. Past that the DFA reads it, from a budget of 256 Mi: one unit a byte it reads and 8 for each byte
+of states it builds, so a condition is read at the end of a long head as at its start. 256 Mi is 200 conditions that each
+read a head of 1 MiB, the longest an agent takes, or 12,800 that each read 16 KiB, with the states of ordinary patterns.
+A text that leads a DFA to a new state at most bytes costs far more than its length, up to 16 Mi for one condition on a
+text that stops it. When neither matcher reads a condition, it does not hold, the decision carries `regex_budget`, a GUI
+`allow` rule does not apply, and `on_uninspected: block` may block.
+
+Text of a JSON body is matched by the DFA and has a budget of its own, 160 Mi, counted the same way. The single values
+that `each_value` tests, those of the head too, are read from it as well, so 64 to 128 patterns read a body of 1 MiB. A
+text that stops a DFA, and every text of a pattern without one, goes to the pattern's own matcher only when it is short:
+its length times the compiled instructions at most 512 Ki, at 16 units for each of those. A condition on JSON text that
+cannot be paid for does not hold and the decision carries `regex_budget`. On a body up to 64 KiB this counts as any
+other text that could not be read: a GUI `allow` rule does not apply and `on_uninspected: block` may block. On a body
 over 64 KiB it only logs, and a rule that blocks, challenges or logs reads such a target as if nothing of the body had
 been read, so a condition that says what a value is not still holds. On such a body a `wildcard` with `?`, `[` or `\`
-after a `*` is paid for from the same budget, the length of that part times the bytes read. All other text has 512 Ki,
-counted as compiled instructions times bytes read: past it the decision carries `regex_budget`, a GUI `allow` rule does
-not apply, and `on_uninspected: block` may block. Testing single values has a budget too, about two million short values
-for one request. Past it conditions compare the joined text only and the decision carries `rule_value_limit`, which only
-logs. The transforms of conditions on the text of a JSON body over 64 KiB may read 192 Mi bytes for one request, a
-`sha256` counting as four of the others. Past that such a condition is taken like one whose regex cannot be paid for, and
-the decision carries `rule_value_limit`. After any of these budgets ran out a GUI `allow` rule does not apply, whatever the
-length of the body: a rule before it may have gone without its test.
+after a `*` is paid for from the same budget, the length of that part times the bytes read.
+
+A request whose regex conditions may read 8 KiB of it or more, each condition counted over the part it reads (the
+request target, the header it names, the body), is inspected off the connection's worker thread, as a body of 32 KiB or
+more is.
+
+Testing single values has a budget too, for one request about eight million short values without a transform and over
+a million and a half under three, so that 100 rules test each of 15,000 numbers. A value under `md5` or `sha1`, which
+take several times as long, and a value that the transforms read in two ways cost more: four for the test and eight
+for each transform (`sha256` 32), so about 700,000 short values under one. Past it conditions compare the joined text
+only and the decision carries `rule_value_limit`. That is logged, and `on_uninspected: block` refuses the request. The
+transforms of conditions on the text of a JSON body over 64 KiB may read 192 Mi bytes for one request, a `sha256`
+counting as four of the others. Past that such a condition is taken like one whose regex cannot be paid for, and the
+decision carries `rule_value_limit`. After any of these budgets ran out a GUI `allow` rule does not apply, whatever
+the length of the body: a rule before it may have gone without its test.
+
+## Upload hash scan
+
+With `content_scan` on in `rules_json`, the agent takes the SHA-256 of each uploaded file and looks it up in the malware
+database and in the project's own lists. A listed file is blocked, or logged when the scan's `mode` is `log`. A part of a
+multipart body is a file when it has a `Content-Type`, or when its `Content-Disposition` names a file in any form or does
+not parse. With `scan_raw_body`, a body that is not multipart is one file.
+
+A part sent as `7bit`, `8bit` or `binary` is hashed as it is. A part sent as `quoted-printable` or `base64` is hashed
+both as sent and unpacked, and a match of either counts; one that does not unpack is marked as not scanned. A part
+with another `Content-Transfer-Encoding` is hashed as sent, so a listed file is blocked, and is still marked as not
+scanned. The scan goes on with the next part. The scan stops where the parts together pass `max_scan_size_bytes` and
+after 128 parts. The strict reader's parts are counted for themselves; of what only other readers take, bytes read twice
+count once. In a body that is not well formed every part that one of the readers above finds is hashed, and the
+body is marked. A request with something that was not scanned (also a body with a `Content-Encoding`, or no malware
+database) is marked `ContentScanIncomplete`. `on_incomplete` decides: `log` (the default) logs it, `block` refuses it,
+except in `log` mode, which never blocks, and `allow` lets it through. A body with a `Content-Encoding` is hashed as sent
+first, so a listed file is found whatever the header says, and then unpacked. It counts as not scanned only when the agent
+cannot unpack it in full and nothing in the bytes as sent is listed. It also stays marked when the bytes as sent leave a
+file or part unread, and when the body has more than one coding or more than one gzip member.
+`semantic_policies.on_uninspected` `block` still refuses a body the agent could not decode, whatever content scanning
+is set to.
+
+The agent unpacks a compressed request body to at most 8 MiB, or `max_body_bytes` when that is smaller, to at most 100
+times its size once above 256 KiB, and at most 3 codings deep (`body_decompress_limit`).
+`semantic_policies.on_decompress_limit: block` refuses a body past one of these limits in block mode; `log`, the
+default, forwards it. A body that the shared decode memory cuts, or that cannot be read for another reason, is not
+affected, and neither is a path that is not inspected or a body of a binary content type whose unpacked start is no text.
 
 ## Script rules
 
@@ -502,7 +757,7 @@ configuration with the policy, the path override and the tuning skips already ap
 what was not covered, out), one per WebSocket frame (`scan_value`, after `frame_fields` has cut the payload into values), and a few small ones: the GraphQL
 batch limit, which detectors a configuration switches off, where an undecided verdict points, whether a header value looks hostile (for
 the snippets of a decision event), the stack budget of a detection thread, the engine's counters, the JA4 fingerprints it ships for the
-bot check, and a new baseline of query parameters. An engine is a static object behind one pointer, so the
+bot check, the bot score and the browser check, and a new baseline of query parameters. An engine is a static object behind one pointer, so the
 boundary adds one indirect call per request and copies nothing.
 
 A finding has a tier: strong (the decision is a BLOCK) or weak (a LOG). No score, threshold, base score or score scale
@@ -612,7 +867,8 @@ engine library (see "The engine in a library"). Required (the agent stops at
 start and names every missing one): `--grpc-server` (`WAFIO_GRPC_SERVER`), `--client-cert`, `--client-key`,
 `--ca-cert`, `--agent-name`, `--geo-country-db`, `--geo-city-db`, `--geo-asn-db`, `--bot-ua-file`, and one of
 `--bot-ja4-file` or `--bot-ja3-file` (when `--bot-ja4-file` is empty the agent uses the first non-empty `ja4.txt` it finds under
-`security-data/ja4/`, `/etc/wafio/security-data/ja4/` and `/usr/local/share/wafio/ja4/`). Optional ones include `--host-key`,
+`security-data/ja4/`, `/etc/wafio/security-data/ja4/` and `/usr/local/share/wafio/ja4/`; the first is under the working
+directory and counts only when the file and those two folders belong to root or to the user the agent runs as). Optional ones include `--host-key`,
 `--state-dir`, `--bundle-cache-max-age` (default `168h0m0s`), the IP reputation and
 jail files, `--pid-file` and `--acme-directory` (`WAFIO_ACME_DIRECTORY`, the directory certificates are ordered from for apps
 whose source is `acme`; an https address only, the agent stops at start for any other; default
@@ -624,13 +880,45 @@ reports what is in it and can ask the agent to refresh it. An install of version
 `WAFIO_CRS_DEFAULT_DIR` instead; the agent still reads it (a trailing `/rules`, then `/coreruleset`, then `/crs` is
 stripped from the value), logs one warning naming the new setting, and uses the new setting when both are set.
 
+The IP reputation lists come from `--iprep-level1-file` and `--iprep-level2-file`, or without them are downloaded at start and
+every 24 hours. A list replaces the one in use only when it was read whole and, for a download, the answer is 200 and holds at
+least one address or network. After a list that could not be read the agent tries again in 5 minutes, then with twice the pause
+each time, up to the 24 hours. A file in which no line is one (an error page) is not taken either; an empty file, or one of
+comments only, is an empty list. While a list cannot be downloaded and none was downloaded since the start, the agent
+reads the copy in `firehol/` of the security-data directory, and goes on trying the download.
+
+When the settings of one application in a bundle cannot be used (a value of the wrong kind in `proxy_config`, rules that do
+not pass the check, an upstream that is no address), that application keeps the settings it ran with, or is not served when it is
+new, and every other application takes the bundle. The same holds for the applications that take the rules of the project when
+those do not pass. The agent logs it and reports the application in its `EdgeStatus` as the feature `app`, state `refused`,
+with the field and the cause. The bundle cache keeps what is in force, so a restart serves the same.
+
+An application that runs and gets a listen address that cannot be bound keeps listening where it did, and takes every other
+setting of that bundle and of later ones. One that was to change between HTTP and HTTPS stays as it was until the new address
+can be bound. The same holds for a redirect address. Here the feature `app` has the code `listen_refused`. An application
+that was not running, or whose old address another application takes, is not served until it can have its address.
+
 State lives in `--state-dir` (`/var/lib/wafio-waf-agent` under systemd): the last applied bundle, so a restart while
 the control plane is down still serves the protected applications, and the challenge secret. Certificates, the ACME account and the
 certificate state live in `/var/lib/wafio-waf-agent/tls/`, a fixed path that `--state-dir` does not change (see "HTTPS from the
 agent"). `--tls-sites-file` no longer exists; the variable `WAFIO_TLS_SITES_FILE` is ignored with one warning.
 
+The agent starts from the cached bundle, `last-bundle.json`, when it is a regular file that not every user can write and
+that belongs to root, to the user the agent runs as, or to the owner of the state directory. The last of these counts only
+when not every user can write the directory, or the directory has the sticky bit. A file that fails this is logged as an
+error with what to do, and the agent starts as if there were no cache. A file that its group can write, or a directory
+that other users can write, gives one warning and the file is used.
+
 `WAFIO_METRICS_ADDR` (no flag) opens the OpenMetrics listener. It must be a loopback IP literal and port, and the agent stops at start
-for any other address; a reload's successor reads the same variable.
+for any other address; a reload's successor reads the same variable. It asks for no login, serves 16 connections at once (the
+next one waits) and reads a request head of at most 8 KiB.
+
+| Setting | What it does |
+|---|---|
+| `--grpc-server-name` (`WAFIO_GRPC_SERVER_NAME`) | Name checked in the control plane's gRPC certificate; default the host of `--grpc-server` |
+| `HTTPS_PROXY`, `HTTP_PROXY` | Proxy for the connections the agent opens itself, such as those to the control plane and for downloads: `https` requests use the first, `http` requests the second. Lower-case spellings work too |
+| `NO_PROXY` | Comma-separated hosts, domains and networks reached directly; `*` for all. Loopback is always direct |
+| `WAFIO_WAF_STORE_MAX_ENTRIES` | Entries each in-memory rate-limit and block store may hold; default 100000, at least 1000, an unreadable or smaller value gives the default |
 
 The agent acks a bundle without waiting for the cache write, which a thread of its own does (temp file, fsync, rename).
 A slow disk therefore does not hold up the commands that come after the bundle. A bundle that arrives while a write runs
@@ -640,6 +928,9 @@ queued when it starts, so a control plane that keeps sending bundles cannot hold
 apply short waits once more, after that apply has ended, for the write the apply queued. If the process dies between the ack
 and the write, the file still holds the bundle before it, and the control plane sends the current one when the agent connects
 again.
+
+`ssrf.ssrf_blocklist_path` in an app's `rules_json` names a list file on this host, one host or `.suffix` per line. It must be a
+regular file of at most 16 MB. When it cannot be read, the application runs without it and the log says so.
 
 systemd: the unit is wafio-release `deploy/systemd/wafio-waf-agent.service`, the only copy.
 It is `Type=notify`, `NotifyAccess=all`, runs the binary from
@@ -655,6 +946,85 @@ unit file lists, with what stays writable. The Rust
 agent has not been started under the unit on a real systemd yet: test a start, a reload and a script rule on a test host
 before a production host.
 
+The log goes to stderr, written by a thread of its own, so a start and the requests served go on when stderr takes nothing
+(a journal that hangs, a file on a busy disk). Up to 1 MiB of lines wait for it; the lines after that are left out, and one
+line says how many. A process that ends, with an error too, gives the log up after 5 seconds without a line written.
+
+## Connection limit
+
+One number holds for the whole agent, over every listener (plain, HTTPS and redirect). The control plane sets it for each
+agent (`max_connections` in the bundle, 1,000 to 262,144); without one it is automatic: 2,000 for each GiB of the memory
+of the host or of the agent's cgroup, the memory rounded up to half a GiB (2 GB gives 4,000, 8 GB gives 16,000), and
+4,000 where the memory cannot be read. A new number needs no restart and closes nothing that is open.
+
+When the table is full, a waiting connection of the address with the most of them ends and the new one is served. Among
+equals the one with the earliest time goes. An idle connection (kept alive between two requests, or a WebSocket since the
+last message of the visitor) counts from the moment it became idle. One in the middle of something counts from 6 seconds
+after that began (an answer that is held up from 12), and a body that keeps the pace from 9 seconds after its last such moment, an answer from 12. So idle ones end
+first, then those that make no progress, and steady transfers last. An idle connection can be lost while new ones arrive;
+a browser opens another, and a page with a WebSocket has to connect again. A connection waits whenever the agent waits for its client, and while its request stands in a
+queue:
+
+- during the TLS handshake and until the first request head is whole. The next head of a kept-alive connection counts as
+  idle until it is whole;
+- while a request body is not whole, from its first missing byte. It keeps the pace with 22 KiB in a second;
+- once a write of an answer was held up by the client for 100 ms, or for one and a half round trips to it, at most 500 ms: until its next request, or until no write was held up
+  that long for 3 seconds. A client that takes 22 KiB for each second keeps the pace, also when it takes
+  them in parts up to 6 seconds apart, as a program that reads slowly does. A client that takes
+  everything as it comes never waits for this;
+- an established WebSocket, always;
+- while its request waits for a free connection to the application, for the inspection to get to it, for memory for its
+  body, or for another request to fetch the page it asked for into the cache.
+
+An answer that a client takes slowly costs the most memory, so only an eighth of the number may be in the third state above
+at once (500 of 4,000), of the automatic number when that is larger; WebSockets do not count. One more closes one of them. A client
+that takes 64 KiB in a second, and one that was held up for the first time in the last 1.5 seconds, comes after the slower ones,
+unless its address or its IPv6 /48 has more than an eighth of these places, or its address has 8 or more while such clients have
+more than half of them. Those held up for the first time go before the slower ones
+while they have more than half of the places, the address with the most of them first, or, when none has 8, the one that left most of them untaken in the last 5 to 10 seconds. Of the slower ones an address with 8 or more goes first,
+then the one that has kept no pace for longest; a client that takes less than 22 KiB a second has its time set ahead by less, in proportion. Closed ones count like those of a full table, with a log line of their own.
+
+The limit keeps the memory of the agent within bounds. It does not replace protection of the network in front of the
+server against floods from very many addresses.
+
+A connection is served while the agent, the engine or the application works, and is then not ended, with two exceptions:
+a WebSocket, and a client that was slow with its answer a moment ago. The latter closes as if the client had
+left. A request ended in a queue never reaches the application. Requests to a slow page hold only as many places of
+served connections as the application may have connections (`max_conns`, 512 by default). An ended answer of a known length or in chunks
+is cut short of it, so the client sees that it is not whole. IPv6 addresses count by their /56. A trusted proxy is not
+counted as one address for a request to an app that trusts it, and before its first request only when every app of the
+listener does: its WebSockets count for the visitor it names, and its connections end only when no other waits. When
+nothing waits, a new connection gets 503, or is closed on an HTTPS listener. WebSockets of all apps together take half of
+the number at most; past it a waiting one ends. The handshake gets 503 `ws_connection_limit` only when none waits, which
+is while the others are still being opened.
+
+A proxied connection takes two file descriptors, so the limit on open files bounds the number in force to
+(`Max open files` - 1024) / 2: 261,632 with `LimitNOFILE=524288`. The agent warns when the number asked for is larger.
+Reaching the limit is logged once a minute at most, counted in `wafio_waf_connection_limit_closed_total` and reported in
+the heartbeat.
+
+## Country rules
+
+`geo.allow_countries` of an app's `rules_json` refuses a client from any other country, `geo.block_countries` one from a
+listed country; `allow_ips` and `block_ips` are read first. An address the country database has no country for passes.
+With `geo.block_unknown_country` `true` and `allow_countries` set, such an address is refused when it is public, and the
+decision says that no country is known for it. With no country database loaded, no country rule applies. A lookup that
+fails, as with a database of another type, lets the request pass and is logged once. The rules of a new project have the
+key set; an older document has none.
+
+A NAT64 address (`64:ff9b::/96`) is looked up as it stands, and a country database has no country for it: the IPv4 address
+inside is not read. Where clients arrive through NAT64, add `64:ff9b::/96` to `allow_ips` or leave the key off.
+
+## Block pages
+
+With `proxy_config.block_details` `false`, the page of a blocked request does not say what was found: a stock page has
+no score, category, method, match detail or CWE, and in a template of the project those placeholders show a dash (`null`
+for the score in JSON). The message is `Request blocked by WAF.`. Policy and geo pages are unchanged. Without the key
+the details are shown, as before; the control plane creates new apps with `false`.
+
+A block page names the request with ten letters and digits, which the decision event carries too: in the header
+`X-WAFio-Request-Id`, on the stock pages, and wherever a template of the project says `{{WAFIO_REQUEST_ID}}`.
+
 ## Block policy and the host firewall
 
 The `block_policy` of an app's `rules_json` counts blocks per client and opens a block window (`block_after_n_blocks`
@@ -663,10 +1033,26 @@ blocks, `block_duration_sec` long). Its `target` says where the window applies:
 - `"waf"` (the default, also when `target` is missing or empty): the agent refuses the client's requests while the window
   is open, and nothing else happens.
 - `"kernel"`: the agent also pushes the client address to the host agent's XDP jail for the time left in the window (at
-  least one second), so the kernel drops its packets on every port of the host. A window is pushed once. An app in
-  monitor mode never pushes.
+  least one second). The kernel then drops what the address sends on every port of the host, except answers to
+  connections this host opened to it. A window is pushed once, and again, with the time then left, while requests of
+  the client still arrive more than 30 seconds after the last push; these repeated pushes are logged once in 5 minutes
+  with a count. An app in monitor mode never pushes.
 
 Any other value is refused when the rules load: `block_policy.target must be waf or kernel`.
+
+With `count_window_sec` (3600 to 2592000) the count of blocked requests of a client starts again when that long has passed
+since it began. Without the key, or with 0, it never does: the count ends only with a block window, an unblock, a restart
+of the agent, or the eviction of the record from a full store. The agent keeps the counts in memory.
+
+With `ipv6_network` on the block policy, on `l7_flood` or on the rate limit of a path, an IPv6 client counts by its /64.
+An unblock of the block policy by client address clears every record of that address, whatever the `key_fields` hold.
+
+A client is named by the `key_fields` of the block policy, and of `l7_flood` for the flood limit: `remote_addr`,
+`user_agent`, `host` and `header:Name`, joined, `remote_addr` alone when the list is empty. A request for which every
+listed part is empty is counted by its client address. `request_id`, which an older policy may name, is never filled.
+
+`l7_flood.max_requests_per_address` is a second limit of the same window on the client address alone, an IPv6 client
+counting by its /64. It holds whatever the `key_fields` say, so a client gets no new count by sending a new value.
 
 The address is the client address of the request. If it came from forwarded headers, it is pushed only when the TCP peer
 is loopback (a web server on the same host). Behind any other proxy the push is skipped and counted as
@@ -680,8 +1066,139 @@ With an empty `--jail-url` the agent logs once that the kernel target has nothin
 applies. With an unreadable token the pushes are skipped and the skip is logged every five minutes.
 
 `--jail-threshold N` is a separate, agent-wide jail: after N blocks of one address within `--jail-window-sec` (default
-60) it is jailed for `--jail-duration-sec` (default 3600) on every app, whatever the block policy says. It is off by default
-(0). Before v2.2.1 the default was 5.
+60) it is jailed for `--jail-duration-sec` (default 3600) on every app, whatever the block policy says. Requests to an app in monitor mode do
+not count. It is off by default (0). Before v2.2.1 the default was 5.
+
+## Request headers to the upstream
+
+The agent writes `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` itself. A client's lines of these four, and its
+`Proxy` lines (httpoxy), are not sent on, in any spelling an application reads as the same name: any letter case, and `_`, `.` or a space
+for `-`. `X-Forwarded-Host` is the host of the request, for HTTP and FastCGI applications. One case differs, so that a FastCGI application
+keeps the public name of a proxy in front: with the response cache off, it gets the `X-Forwarded-Host` of a proxy the route trusts
+(`trust_forwarded` and `trusted_proxies`) as the proxy sent it.
+
+The header rules of an app (`proxy_config.req_headers`) run after that. "remove" takes every line of a name, in the same spellings. "set"
+takes them too and writes its own line. `Cookie` is the exception: "set" keeps the visitor's cookies and adds the rule's value to them, in
+one line. A cookie the visitor sends under the same name stands before the rule's, and PHP reads that one: an application must not take the
+cookie of a rule as proof of anything.
+
+For a FastCGI application the rules act on the parameters made from request headers (`HTTP_*` and `CONTENT_TYPE`). A rule cannot
+replace a parameter that no header makes, such as `SCRIPT_FILENAME`. A rule that sets `X-Forwarded-Proto` to `https` also sets
+`HTTPS=on`.
+
+## Client headers and the challenge
+
+`proxy_config.trust_forwarded` and `trusted_proxies` say which peers are proxies: `X-Forwarded-For` and `X-Real-IP` are read only
+from them. When both arrive, `X-Forwarded-For` is used and `X-Real-IP` is not read. A proxy in front must therefore set
+`X-Forwarded-For` itself or remove it: one that sets only `X-Real-IP` passes on the chain the client wrote, and that chain
+is what counts. The agent logs once for an app when the two name different clients.
+
+`proxy_config.fingerprint_headers_any_peer` says who else may send the JA4 and JA3 headers. Unless it is `false`, they are read from
+any client of an app the agent does not serve over TLS, whatever `trust_forwarded` says, so a client can name its own fingerprint.
+With `false` they are read from a trusted proxy only. An app stored before this key has none and keeps reading them from any client;
+the control plane creates new apps with `false`. An app with a `tls` object reads them from a trusted proxy only, and the
+fingerprint of its own handshake comes first.
+
+The agent reads `CF-JA4-Hash`, `CF-JA4`, `X-JA4`, `X-JA4-Fingerprint`, `JA4`, `CF-JA3-Hash`, `X-JA3`, `X-JA3-Fingerprint` and
+`JA3`. A proxy that sets one of them has to clear the others it does not set, or a client's own value arrives beside it. When the
+headers of a request disagree, a block list matches if any value is on it, and an allow list only if every value is.
+
+A visitor who passes a check comes back to the address of the request as a `GET`: the body of a challenged `POST` is lost,
+and so is the `#fragment` of a URL.
+
+The bot challenge lets a crawler of `challenge.good_bot_allowlist` through by its User-Agent, and any address in a published
+IPv4 range of Googlebot or Bingbot whatever its User-Agent says. With `proxy_config.verify_crawler_addresses` on, an entry that
+names Googlebot or Bingbot also needs the client address to be in that crawler's published ranges when its User-Agent says it is
+that crawler. The check is enforced for each host name on its own: only while the app has had that crawler from one of its
+published addresses, with the same `Host`, within the last 7 days. Until then, and again after a restart of the agent, the crawler
+passes by its name on that host name. So a proxy that hides every client address does not get the real crawler challenged, also
+when the server answers directly under another name. The `Host` counts without port and final dot, in any case of letters. The
+agent keeps up to 64 host names for an app; while that many are held, another one is not checked, and the agent logs that once for
+the app. The names tell visitors apart only when a proxy in front passes on the visitor's `Host`: one that sends the same `Host` for
+every request has to be listed in `trusted_proxies`. An app stored before this key has none and is not checked; the control plane creates new apps with it on. Behind a CDN or another proxy, turn on `trust_forwarded`
+and list the proxy in `trusted_proxies`, or the check never starts. The decision of a challenge that was served because of the
+address carries the category `CrawlerAddress`. When ten requests that say they are such a crawler have come from outside the ranges
+and none from inside, the agent logs once for the app that a proxy may hide their address. Bing's advertising crawler
+(`adidxbot`) passes by its name.
+
+The ranges come from the control plane (`googlebot_cidrs`, `bingbot_cidrs`) and from the lists the agent fetches every 24 hours.
+A crawler whose list does not load (an answer other than 200, or without a range) keeps the ranges it had, and the agent tries
+again in 5 minutes, then with twice the pause each time, up to the 24 hours.
+With no range of the address's family loaded, the address is not checked and the User-Agent decides; the agent logs that once. Bing
+publishes no IPv6 ranges, so an IPv6 client that says it is Bingbot is not checked.
+
+The `on_bot_detect` trigger of the challenge and the client hints check of `bot_protection` take a request with a browser's
+User-Agent and neither fetch metadata nor Client Hints for a program. Browsers send neither over plain HTTP, so this does not
+count on a visit known to be plain HTTP: a
+connection without TLS from a peer that is not a trusted proxy, or a trusted proxy that sends `X-Forwarded-Proto: http`. Have
+the proxy in front set `X-Forwarded-Proto` to the visitor's scheme, `http` or `https`, in place of what the client sent; of a
+list the first value counts. When a trusted proxy sends no `X-Forwarded-Proto` (`X-Forwarded-Ssl` is not read), the missing
+headers count, and the agent logs that once for the app. From any other peer the header counts only when it says `https`.
+
+`challenge.allow_local_ips` (on when absent) challenges no client that connects from a local address. Behind a proxy on this host
+or a private network that `trust_forwarded` does not cover, every client is such a client and nobody is challenged. When a request
+from a local address carries `X-Forwarded-For` or `X-Real-IP` in that setting, the agent logs it once for the app. Turn on
+`trust_forwarded` and list the proxy in `trusted_proxies`.
+
+## The browser check
+
+The challenge types `js_challenge` and `click_puzzle` show one check page: a proof of work and a script of the engine that
+looks at the browser. `click_puzzle` asks for the press of a button where it asked for a puzzle before. Turnstile and
+hCaptcha work as before. The page loads its worker from `GET /_wafio/challenge/worker.js`, which the agent answers before the
+gate. A page of the project's own keeps its `{{WAFIO_INJECT}}` place, and a built-in page of an earlier version that a project
+saved unchanged counts as the built-in one. A correct answer gets the cookie `_wafio_ch2`.
+
+Without `proxy_config.bot_block` the check only records: every answer passes, and a browser that says it is driven gets the
+button first. With the key, set to either value, the verdict counts:
+
+- A browser that the check takes to be driven by a program, or to be no browser, gets no cookie, and the page says why.
+- A browser in doubt is asked to press the button. A press that the check takes for a program's, or cannot tell, leads to
+  a wait of 10 seconds or to another try.
+- A browser that passes while in doubt gets a cookie of lower worth, good for 100 pages or 15 minutes.
+
+The cookie then belongs to the User-Agent and network that passed, and a visitor who changes either runs the check again
+under the same ID. Posts and requests of a page's scripts take the cookie as before, so that nothing a visitor typed is lost.
+
+The bot score decides who is asked. Only a request that can show the check gets it: a `GET` for a page, not for a file, not
+from a script of a page, not a WebSocket. A `GET` that did not name `text/html` gets it when the application answers with an
+HTML document. Under "only on bot detection", a request that cannot show it passes and is recorded as `check.not_shown`. What
+the check saw is recorded as `check.<name>` items of `bot_signs`, with `check.refused` where it refused the visitor, or would
+have. Without an engine there is no score, and the page is the plain check.
+
+With `challenge.follow_mode`, an app in monitor mode shows no check: the request is forwarded and its event says
+`bot_challenge; monitor_mode`. Without the key the check runs in monitor mode as in block mode.
+
+## Bot score
+
+An engine can give each request a bot score: how much it looks like a program, by what it says of itself and by what the
+client did before. The decision event carries it in `bot_score`, with the signs it was made of in `bot_signs`, and `signed_in`
+when a cookie has the name of a session cookie. What the score does is up to `proxy_config.bot_block`:
+
+- absent, as in apps stored before this key: the score is only recorded, and the challenge works as before.
+- `false`: the score is in use and refuses nobody.
+- `true`: a request the score takes for a bot gets the block page with `403`, and the event says `analyze_method` `bot`.
+  Such a refusal counts for neither the IP jail nor the host firewall. In monitor mode the score only records.
+
+Addresses in `proxy_config.bot_exempt` are never refused by the score. A `GET` that did not name `text/html` and got an HTML
+document is scored again, as a request for a page. When most requests of an app come from local or proxy addresses, what
+clients did before cannot be told apart and is not counted, and the agent logs that once an hour for the app.
+
+The score also hears of logins. A `POST` logs somebody in when its path has login protection, or when it has a password field
+(`password`, `passwd`, `pwd`, `pass`, `user.password`). Whether it failed or worked is read from the application's
+answer, and an answer that does not say counts as unknown. The answer goes to the visitor as it comes.
+
+### Good bots
+
+`bot_protection.good_bots` lists programs an app lets in. An entry has a proof, address ranges or a secret header over
+HTTPS, or goes by a User-Agent alone, which anybody can send. Proven, a program gets what the entry names of: no score,
+no check, no rate limits, no page limits. By name alone it skips only the check of every visitor, the score's signs of
+its name and headers, and the page limits when the entry says so; when the score asks for the check, it gets it. No
+entry skips the engines, the upload scan, path blocks, custom rules, body limits, login protection or the IP reputation
+list. The secret header and its value appear in no event and no log. The older allowlists count as entries by name.
+
+With `verify_crawler_addresses`, a client with the name of a Google crawler from outside Google's addresses counts against it
+only while the agent's bundle comes from the control plane, the link to it was up in the last 48 hours, and no header the agent
+does not trust names another address for the client.
 
 ## HTTPS from the agent
 
@@ -708,6 +1225,9 @@ exactly as before.
   refusal: nothing is served for that app, and a certificate it was served before is dropped with its file. A bundle that cannot
   bind an address of its apps (another program still holds port 443, say) is tried again every minute, for as long as it takes.
   That holds for the cached bundle an agent starts from while the control plane is out of reach, until a live bundle arrives.
+- A connection that ends without a TLS handshake gets no answer. The agent counts these and logs the counts at most once a minute for
+  each listener: closed by the client, not finished in 10 seconds, refused (no TLS, no certificate for the name, no protocol or
+  cipher in common) and over the connection limit. Port scans and TCP health checks cause such lines too.
 - The certificates are files of the key directory, `/var/lib/wafio-waf-agent/tls/` (the unit's `StateDirectory` is its parent; it does
   not follow `--state-dir`). The agent makes it 0700 if it is missing and uses it only when it is a directory, not a link, owned by
   the user the agent runs as; group and other access is cleared and logged. Otherwise the start logs a warning that names the
@@ -801,7 +1321,7 @@ exactly as before.
   of the answer (seconds, or a date in the form `Sun, 06 Nov 1994 08:49:37 GMT`; one that is missing, malformed, in the past or in one
   of the two obsolete date forms asks for nothing) and at most 7 days, so an authority cannot park an app for good. A new request id does
   not lift that wait, and neither does a change of source: the status under the new id is `failed` with its time. An app that leaves
-  the bundle or gateway mode loses its record, the wait included. At each look the agent drops a wait that has passed and cuts
+  the bundle or gateway mode loses its record, except that wait, which is kept until it has passed. At each look the agent drops a wait that has passed and cuts
   one that reaches further than it ever sets (the authority's to 7 days, its own to a day), so a clock that was set ahead and back parks
   no app. A renewal that fails keeps serving the certificate the app has, expired or not, and reports `failed` with that chain. A
   certificate that is due for renewal the moment the authority gives it, or within a minute of that (a host clock far ahead, or an
@@ -868,8 +1388,10 @@ exactly as before.
   no real certificate yet. A `GET /.well-known/acme-challenge/<token>` for a name with that HTTP-01 validation pending gets `200` and
   the key authorization, here and on the HTTPS listener, before the request is routed.
 - The agent computes the JA4 fingerprint from the ClientHello of each TLS connection, and the bot checks use it. For an app
-  with a `tls` object, the JA4 and JA3 headers of a proxy in front are read only from a peer that `proxy_config` trusts as a proxy; `X-Forwarded-Proto`
-  is `https` for a TLS connection. A ClientHello that spans two TLS records gets no JA4.
+  with a `tls` object, the JA4 and JA3 headers of a proxy in front are read only from a peer that `proxy_config` trusts as a proxy (see "Client headers and the challenge"); `X-Forwarded-Proto`
+  is `https` for a TLS connection. A ClientHello that spans two TLS records gets no JA4. JA4 leaves out the random filler
+  values (GREASE) a browser puts among its ciphers, extensions and signature algorithms, so a browser has one value for each
+  protocol. A list entry copied from a value that changed with each connection of such a client has to be made again.
 - Every TLS connection counts against the listener's connection limit, and the handshake has 10 seconds. A failed handshake closes
   without an answer.
 
@@ -954,8 +1476,8 @@ to the answers the agent reads whole from an HTTP or FastCGI application.
   only when it is smaller.
 - What is compressed: `text/*` except `text/event-stream`, JSON, JavaScript, XML, WebAssembly, any `+json` or `+xml` type,
   `image/svg+xml` and the fonts `font/ttf`, `font/otf` and `application/vnd.ms-fontobject`, when the answer has a body of at least
-  `min_bytes` and at most 8 MiB. Not compressed: a streamed answer (no length up front, or a length over 8 MiB that
-  the app's cache would not keep; only counted), the agent's own pages, answers
+  `min_bytes` and at most 8 MiB. Not compressed: a streamed answer (over HTTP, one with no length up front or a length over 8 MiB
+  that the app's cache would not keep; over FastCGI, a body over that size; only counted), the agent's own pages, answers
   to `HEAD`, `1xx`, `204`, `206`, `304`, an answer with `Content-Range`, `Cache-Control: no-transform` or a `Content-Encoding` other
   than `identity`, and any other type (images, video, archives, PDF).
 - A compressed answer has its `Content-Length` computed again, a strong `ETag` made weak (`W/`), `Accept-Ranges` dropped and
@@ -964,7 +1486,7 @@ to the answers the agent reads whole from an HTTP or FastCGI application.
 - An answer over 64 KiB is compressed on a blocking thread, one for each core at a time. With none free it is sent as it is.
 - **BREACH.** Compressing a page that holds a secret next to text the visitor can reflect lets an attacker guess the secret from the
   size of the answer. So for a signed-in request, `text/html` and JSON are not compressed; other types, such as styles and scripts,
-  are. A request is signed in when it carries `Authorization`, the userinfo of an absolute-form target, or a cookie that is a session
+  are. A request is signed in when it carries `Authorization` or a cookie that is a session
   cookie (the list is under "Response cache", the same one decides what the cache keeps) or one the app names itself in
   `session_cookies` of its bundle entry, which is sent whether or not the cache is on. The test is by name, so an application that
   keeps its session under another cookie name is not covered unless the name is given.
@@ -1005,7 +1527,9 @@ rest of the bundle applies without it.
   anything is served; the new pair is kept when it passes. A `current` link that is moved to `/etc`, to the key directory or to a
   folder under a name that is never served serves nothing (a miss) until it is moved back.
 - **Never served**, decided on the text before any system call: a segment that starts with a dot (a first `.well-known` is allowed),
-  a last name that ends in `.php`, `.php3` to `.php8`, `.phtml`, `.phar` or `.phps` in any case, a segment holding a control byte, a
+  a last name that ends in `.php`, `.php3` to `.php8`, `.phtml`, `.phar` or `.phps`, in any case, also with the endings of a copy
+  after it (`~`, `#`, `.bak`, `.old`, `.orig`, `.save`, `.swp`, `.dist` or a number, as in `db.php~` and `config.php.bak`; other
+  names such as `index.php.html` and `x.phar.asc` are served), a segment holding a control byte, a
   backslash or NUL, a path of more than 4 KiB or 64 segments, and a segment whose lower-case name is on a copy of the names the host
   agent never sheds from its trace ring (`private`, `shadow`, `cron`, `passwd`, `security`, `profile`, `network`, and the rest of
   `crates/proxy/tests/data/trace-keep-names.json`, which a test compares with the copy). An open of such a name is always reported by
@@ -1099,7 +1623,9 @@ static files and the application. A request with a `log` or `monitor` verdict, a
 length above 0 or `Transfer-Encoding` on a `GET`, `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (also with `_` for `-`, which
 a CGI parameter makes the same header), a path under a
 `bypass` rule, a path with `;` under any rule (`..;` is `..` to some servers), a path that the app's `response_decrypt_aes` or
-`response_field_rules` rewrite, or a visitor who is signed in (see "Signed in") goes to the application as it is, unread and unstored. Every
+`response_field_rules` rewrite, a `Connection` that names a header (anything but `close`, `keep-alive`, `upgrade` and `TE`), a key over
+4 KiB (see "Key"), or a visitor who is signed in (see "Signed in") goes to the application as it is,
+unread and unstored. Every
 answer of that path carries `X-Cache`: `HIT` (from a fresh copy), `STALE` (from a copy past its life, see below), `MISS` (asked the
 application, whether or not the answer was kept; a copy that the application confirmed with `304` is a `MISS` too, because it was asked),
 `BYPASS`. A file of the static folder carries `BYPASS` too, but no counter has it: it is neither answered from the cache nor passed on. An
@@ -1110,21 +1636,24 @@ without the scheme's own port, the request target the application gets, byte for
 bucket (`br`, `gzip` or identity, from `Accept-Encoding` by the weights of "Compression"; `br` only with compression on). The copy's own `Vary` names, up to four of at most 256
 bytes, add the values of those request headers (`Accept-Encoding` is the bucket); an answer that varies by `*`, `Cookie` or `Authorization`,
 or by more than that, is not kept. The SHA-256 of the whole key names the file and the file holds the key, which is compared when it is read.
+A request whose key without the `Vary` values is over 4 KiB (host and request target, with about a dozen bytes of the agent's own and the
+headers of a trusted proxy) is not kept, as the agent holds host and target of every copy in memory. A search with many filters or a signed URL
+stays well below that; a query of several thousand characters, such as a whole GraphQL document in a `GET`, does not.
 
 **Headers a front-end writes.** With the cache on, what a peer says in `X-Forwarded-*` other than the three the agent writes itself
-(`-For`, `-Host`, `-Proto`), `X-Original-*`, `X-Host`, `X-Rewrite-URL`, `Forwarded`, `Front-End-Https` and `X-Url-Scheme` is not sent to the
-application (HTTP and FastCGI), unless the peer is a proxy the route trusts (`trust_forwarded` and `trusted_proxies`): then they are sent
-and are part of the key, and a request with more than 256 bytes of them is not cached. A line of the client's for `X-Forwarded-Host` or
-`X-Forwarded-Proto`, in any spelling (`_` for `-` too), does not stay beside the agent's (for `X-Forwarded-Proto`, with the cache off too). The host is always the agent's word: a FastCGI
-application is sent `X-Forwarded-Host` with the host of the request and never the client's or a proxy's, because the key does not hold
-what a proxy says there. The scheme is the word of any peer, trusted or not, so that an application behind a proxy that ends TLS keeps
+(`-For`, `-Host`, `-Proto`), `X-Original-*`, `X-Host`, `X-Rewrite-URL`, `Forwarded`, `Front-End-Https`, `X-Url-Scheme`, `X-Scheme`,
+`X-Script-Name`, `X-Backend-Host`, `X-Real-Host`, `X-Request-Uri`, `X-Proxy-Url` and `X-HTTP-Host-Override` is not sent to the application
+(HTTP and FastCGI), unless the peer is a proxy the route trusts (`trust_forwarded` and `trusted_proxies`): then they are sent and are part
+of the key, and a request with more than 256 bytes of them is not cached. The agent's own lines replace the client's in every spelling (see
+"Request headers to the upstream"). With the cache on the host is the agent's word, never the client's or a proxy's, because the key does
+not hold what a proxy says there. The scheme is the word of any peer, trusted or not, so that an application behind a proxy that ends TLS keeps
 being told so when the cache is turned on and no proxy is trusted. A proxy the route trusts is passed on as it wrote it (its first
 line, unless the agent ended TLS), with the cache on or off, and with the cache on that value is part of the key. From any other peer the
 value is sent as the key reads it, with the cache on or off: `https` over TLS or for a first value of `https`, otherwise `http`
 (nothing, for FastCGI). A value of any other form cannot make a third kind of answer, and a spoofed `https` only chooses the key that real
 ones choose.
 
-**Signed in.** A request is signed in when it carries `Authorization`, the userinfo of an absolute-form target, or a cookie whose name,
+**Signed in.** A request is signed in when it carries `Authorization` or a cookie whose name,
 in any case, holds `sess` (`PHPSESSID`, `laravel_session`, `ASP.NET_SessionId`), starts with `wordpress_logged_in_`, `wp-postpass_`,
 `remember_web_`, `remember-me` or `.AspNetCore.`, is `JSESSIONID` or `connect.sid`, or is one of the names the app gave. Compression uses
 the same test. A signed-in request is never answered from a copy and never makes one: it goes to the application with `X-Cache: BYPASS`, and
@@ -1133,11 +1662,12 @@ visitor's does. A file of the static folder is the same for every visitor and is
 
 **What is kept.** An answer to a `GET` with no `Range`, with a status of 200, 203, 300, 301, 308, 404 or 410 and a lifetime: `s-maxage`, else
 `max-age`, else `Expires` minus `Date`, else the `ttl_s` of the rule, else `default_ttl_s` for a file type, at most 365 days (a 404 or 410 needs
-one of the first four, never the default). The request's own `Cache-Control` is ignored; the `Age` the application gave counts against the
-lifetime. Never kept: `Set-Cookie`, `private`, `no-store` and `no-cache` (with or without a field list), a `Cache-Control` that does not
-parse, more than 64 directives or a line over 4 KiB, a `Vary` as above, a body over `max_object_bytes`, a head over 64 KiB, an answer in
-an encoding other than the request's bucket (see below), an answer sent in pieces without a length, and an answer to a request with a cookie that
-is not on the session list unless the answer says `public` or has `s-maxage` or is of a file type while `default_ttl_s` is not 0; a rule alone does not allow it, as the cookie may
+one of the first four, never the default). The request's own `Cache-Control` is ignored. The age of the answer counts against the lifetime: the larger of the
+`Age` the application gave and the time since its `Date`, so an answer past its `Expires` is not kept, and an application whose clock is
+behind by the lifetime or more has no copies. Never kept: `Set-Cookie`, `private`, `no-store` and `no-cache` (with or without a field list), a `Cache-Control` that does not
+parse (a quoted string that is never closed too), more than 64 directives or a line over 4 KiB, a `Vary` as above, a body over
+`max_object_bytes`, a head over 64 KiB, an answer in an encoding other than the request's bucket (see below), an answer sent in pieces
+without a length, and an answer to a request with a cookie that is not on the session list unless the answer says `public` or has `s-maxage` or is of a file type while `default_ttl_s` is not 0; a rule alone does not allow it, as the cookie may
 hold a login the agent cannot see, and only a rule with `signed_in` does. A request that may fill goes to the application with `Accept-Encoding` set to
 the one coding of its bucket (`br` or `gzip`), or `identity`, in place of the visitor's list, so an application that compresses by itself answers in it.
 With compression on, the bucket of a visitor who takes brotli is `br` (`gzip, deflate, br, zstd` is that bucket) and the agent makes `br` or `gzip`
@@ -1147,9 +1677,9 @@ bucket, and the application's own gzip answer is the copy. An application that a
 what the application said without the headers of the connection (`Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
 `Upgrade`), `Date`, `Age` and `X-Cache`, with compression's changes: compression runs before the copy is made, so each bucket has its own copy.
 The response header rules (`resp_headers`) run on every answer as it is sent, FastCGI pages and copies included, so a change to them reaches stored
-copies at once. A path's `response_decrypt_aes` and `response_field_rules` run on HTTP and FastCGI answers alike; such a path is never cached, and an HTTP answer it rewrites is read whole up to 64 MiB (a longer one is a `502`). The copy is written behind the answer: the visitor does not wait for the disk.
+copies at once. A path's `response_decrypt_aes` and `response_field_rules` run on HTTP and FastCGI answers alike; such a path is never cached, and an HTTP answer it rewrites is read whole up to 64 MiB (a longer one is a `502`); a FastCGI one is read whole at any length. The copy is written behind the answer: the visitor does not wait for the disk.
 
-**A copy that is fresh** is sent with `Age` (the age the application gave plus the time here). `HEAD` is answered from the copy of a `GET`.
+**A copy that is fresh** is sent with `Age` (its age when it came plus the time here). `HEAD` is answered from the copy of a `GET`.
 `If-None-Match` (weak comparison, `*`), else `If-Modified-Since` against the copy's `Last-Modified`, gives `304` with the headers a `304`
 carries; one `Range` of a copy that is an identity `200` gives `206` (an unsatisfiable one `416`; several ranges, another unit or a form that
 does not parse give the whole copy), and `If-Range` keeps the range only for the copy's strong tag or exact `Last-Modified`. A request
@@ -1174,7 +1704,8 @@ too, the rest go on in parallel. A wait that ran out is not repeated. A process 
 reload's successor) takes no lock. A purge clears the marks.
 
 **A copy that is past its life** is read and used in this order. Within the `stale-while-revalidate` of its answer it is sent at once as `STALE`
-and one request in the background (the lock again, so one at a time) fetches the page and makes the copy fresh; only a request that may fill
+and one request in the background (the lock again, so one at a time) fetches the page and makes the copy fresh (an app runs at most 16 of
+these at once, or an eighth of `max_conns` when that is less; past it the copy is sent and a later request tries again); only a request that may fill
 starts it. Past that, a request that may fill and finds a copy with an `ETag` or a `Last-Modified` asks the application: the request goes on
 with `If-None-Match` and `If-Modified-Since` of the copy in place of the visitor's own conditions, and a `304` renews the copy with the headers
 it carries (not `Content-Type`, `Content-Encoding`, `Content-Length`, `Content-Range`, `Transfer-Encoding` or `Vary`) and its new lifetime; it is the
@@ -1206,15 +1737,20 @@ plane asks again.
 
 **Disk and memory.** A file holds a 64-byte header (magic, version, lengths, CRC-32, times), the key, the head and the body. It is
 created with mode 0600 and `O_NOFOLLOW` in `tmp/` and renamed, without `fsync`; a file that a crash tore fails its length or its CRC. It is
-read whole with `O_NOFOLLOW`, within 256 MiB of reads and writes in flight (a request that finds none goes to the application); a copy that is kept
+read whole with `O_NOFOLLOW`, within 128 MiB of reads and writes in flight, where a copy counts until its client has it (a request that finds no room within half a second goes to the application); a copy that is kept
 for a request that is waiting for the application holds its share of that budget until the request ends. A size, a CRC or a
 key that differs deletes the file and is a miss, and so is a link or anything that is not a plain file. All disk work runs on blocking
-threads, within the slots the static folders share. The index holds at most 200,000 entries for each app. Both tiers evict by a
-segmented LRU: new copies enter probation, a second hit moves a copy to the protected segment (four fifths of the quota), so a crawl only
-cycles probation. The disk holds `disk_bytes` and at most one more object while a store is being made. The memory tier holds copies of up
-to 256 KiB from their second hit, up to `memory_bytes` (0 keeps every copy on disk only). It also holds the answers of the static folder: a
-file of 1 MiB or less, as it was sent (compressed for the bucket of the visitor, or not), is kept from its first read under a key of its path, device,
-inode, size, modification time, encoding bucket, whether the visitor is signed in, the browser cache time and the smallest compressed size. The folder
+threads, within the slots the static folders share. The index holds at most 200,000 entries for each app, and at most 192 MiB, counted as 700 bytes
+for each entry plus the host, the request target and the `Vary` names of each key; this is memory besides `memory_bytes`. The indexes of all apps
+together take what `memory_bytes` leaves of a quarter of the memory of the host or its cgroup, and an eighth of that memory at least. Each app with
+the cache on has an equal part of this and takes more while the others leave it unused, up to 192 MiB; what the others then need it gives back at its
+next store. With 192 MiB, addresses of 300 bytes on average still give 200,000 entries, longer ones give fewer. Past either limit the oldest copies
+go, with their files, as past `disk_bytes`, and count as `evictions`; the same holds when the files are read again at a start. Both tiers evict by a
+segmented LRU: new copies enter probation, a second hit moves a copy to the protected segment (four fifths of the quota, and of each limit of the
+index), so a crawl only cycles probation. The disk holds `disk_bytes` and at most one more object while a store is being made. The memory tier holds
+copies of up to 256 KiB from their second hit, up to `memory_bytes`
+(0 keeps every copy on disk only). It also holds the answers of the static folder: a file of 1 MiB or less, as it was sent (compressed for the
+bucket of the visitor, or not), is kept from its first read under a key of its path, device, inode, size, modification time, encoding bucket, whether the visitor is signed in, the browser cache time and the smallest compressed size. The folder
 still looks the file up on every request, so a file that changed is another key; an answer for a range, a `304` and a `HEAD` are not kept. These answers share
 `memory_bytes` and the LRU with the copies, and an app with no cache keeps none.
 
@@ -1248,7 +1784,7 @@ status.
 
 The cache of an app that runs (`applied`, or `refused` with `running_previous`) also carries `EdgeCacheCounters`: `requests` (every answer of the cache or the
 application that carried an `X-Cache`, not a file of the static folder), `hits_memory`, `hits_disk`, `misses`, `bypass` (a request that was not looked up: a body, another
-method, a `log` or `monitor` verdict, a path under a `bypass` rule or a signed-in visitor), `stale`, `stored`, `skipped_no_lifetime`, `skipped_private` (an answer that was
+method, a `log` or `monitor` verdict, a path under a `bypass` rule, a key over 4 KiB or a signed-in visitor), `stale`, `stored`, `skipped_no_lifetime`, `skipped_private` (an answer that was
 private, or that went to a visitor with a cookie and was not marked public), `skipped_too_large`, `skipped_streamed`, `skipped_disk_full`, `evictions` and `corrupt`, all over the last hour, and the
 gauges `disk_bytes`, `memory_bytes` and `objects`. When the cache directory cannot be used every app gets `cache` `refused` `cache_dir_unusable`,
 whether its cache is on or off; the agent sends the Hello feature `edge_cache` all the same.
@@ -1339,19 +1875,58 @@ mode; it replaces the block threshold. The per-engine `block_threshold` and `sof
 
 ## Request body decoding
 
+The engines do not read the `Authorization` and `Proxy-Authorization` headers, which hold passwords and tokens. An
+application that uses a user name or a claim from them checks it itself.
+
+The content of a file in an upload field is not checked for SQL injection or scripts. It is checked for web shells and,
+with [content_scan](#upload-hash-scan) on, against known malware. An application that imports a file checks its values
+itself.
+
 The engines inspect a decoded copy of a request body; the application behind the agent gets the bytes the client sent.
+An application may read one body in more than one way, so each further reading below is inspected on its own, with the
+custom rules and login protection, and the strictest verdict wins. A request is counted once by rate limits, flood and
+login protection.
 `Content-Encoding` values `gzip`, `x-gzip`, `deflate` (zlib-wrapped or raw) and `br` are decoded, up to three stacked
 codings. All of it is Rust: `miniz_oxide` inflates the deflate data, the `brotli` crate decodes brotli, and the gzip and
-zlib framing (headers, member trailers, checksums) is checked in `crates/bodyinspect/src/decode.rs`. Any other coding
-(`zstd`, `compress`, a name the agent does not know) is not decoded: the body is inspected as it arrived and the
-decision carries `body_content_encoding:<name>`.
+zlib framing (headers, member trailers, checksums) is checked in `crates/bodyinspect/src/decode.rs`. Coding names are
+compared without ASCII letter case, without quotes around them and without parameters, and `x-deflate` is `deflate`.
+A body that starts as gzip is unpacked as gzip and one that starts as zlib is unpacked as zlib, whichever of the two
+names it carries. Any other coding (`zstd`, `compress`, a name the agent does not know) is not decoded: the body is
+inspected as it arrived and the decision carries `body_content_encoding:<name>`.
 
 Limits: the decoded copy is at most 8 MiB or the route's body limit, whichever is smaller, and at most the larger of
 256 KiB and 100 times the size on the wire; a body that would grow past that is cut there (`body_decompress_limit`). A
 body that does not decode, including a gzip or zlib stream with a bad checksum or bytes after its end, is inspected as
-received (`body_decompress_error`).
-`WAFIO_BODY_DECODE_BUDGET_BYTES` (default 64 MiB, 0 disables) caps the memory of decodes in flight; a body that does not
-fit is inspected as received (`body_decompress_budget`).
+received (`body_decompress_error`), and what it unpacked to before the failure is a further reading.
+`WAFIO_BODY_DECODE_BUDGET_BYTES` (default 64 MiB, 0 disables) caps the memory of decodes and their copies in flight. A
+request that finds it taken waits until there is room, before it takes a detection slot; those that wait take their turns
+in the order in which they came. A body that does not fit is inspected as received (`body_decompress_budget`).
+
+A request whose client closes the connection while it waits (for that room, for room to read a body back from its file, or for a
+detection slot) leaves the queue. It is not inspected and not forwarded, it gets no answer and no decision event, and it counts
+once toward `l7_flood`. A client that closes only its sending side while its request waits counts as gone, as in nginx by
+default. One whose next request already fills the read buffer counts as still there. The connection of a body that is
+refused for its length is not watched. A request that need not wait is inspected and forwarded
+whether or not its client is still there. The metric `wafio_waf_requests_left_waiting_total{app}` counts the requests that left,
+and the log has a warning with the number since the last one, at most one a minute for each app.
+
+The further readings are below. When one of them decides, the preview of the decision event shows that reading and the
+match detail says which it was (`body_as_sent:<coding>`, `body_unpacked_start:<coding>`, `body_read_as_text`).
+
+- The text in the bytes of a compressed body as they were sent, for an application that does not read
+  `Content-Encoding`: the pieces of UTF-8, split at invalid bytes, that hold at least 12 characters in a row with no
+  control character among them. For a body over 32 KiB as sent the number is larger, one more for each doubling (19 at
+  5 MiB), since a longer stretch of compressed data holds longer runs by chance. NUL, vertical tab, form feed and the no-break space are read as spaces. Where something
+  is left out, two bytes that are no text stand for it. The rest is compressed data, which would match patterns by chance. What is left may still be only noise, so a custom rule condition that
+  asks what a body lacks or how short it is, script rules, and the coverage marks for binary bytes do not apply to it.
+- The text of a document that starts as UTF-16 or UTF-32, of a urlencoded form written so, or of an XML document in
+  EBCDIC (code pages 037, 500, 1047) or one whose XML declaration is followed by such an encoding. A document in a code page the agent has no table for carries
+  `body_xml_encoding:<name>`.
+- The UTF-7 decoding of a body whose `Content-Type`, or the `Content-Type` of one of its multipart parts, names UTF-7.
+- In a body declared as a file (`image/*` except `image/svg+xml`, `video/*`, `audio/*`, `font/*`,
+  `application/octet-stream`, zip, PDF, tar, gzip), text that begins as a document: JSON, an HTML page, an SVG image, a
+  multipart body, or text in base64. A hit there is logged with `body_declared_binary`, and refuses the request only under
+  `on_uninspected: block`. A file whose start reads as JSON or form text, or as XML data, is inspected in full.
 
 The C code in the binary is the TLS provider (`ring`) and the allocator (`mimalloc`). Gzip answers are encoded in Rust, by
 `miniz_oxide` with the CRC-32 of `crc32fast` (see "Compression"). `pingora-core` still switches the zlib-ng backend of `flate2`

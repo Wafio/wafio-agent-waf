@@ -1,6 +1,6 @@
 //! The default bot lists: the UA patterns, the JA3 and the JA4 fingerprints from the security data. Each list
 //! comes from a file named by an environment variable, else from the working directory, else from next to the
-//! executable; a missing file is an empty list. The JA4 lists fall back to the seeds an engine ships.
+//! executable; a missing file is an empty list. The JA4 list falls back to the seeds an engine ships.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -93,35 +93,18 @@ pub fn default_ja3_blocklist() -> Vec<String> {
         .clone()
 }
 
-/// What the two JA4 files hold; `None` when a file is missing or empty.
-type Ja4Files = (Option<Vec<String>>, Option<Vec<String>>);
+static JA4_LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
 
-fn load_ja4_files() -> Ja4Files {
-    let read = |env: &str, name: &str| {
-        load_fingerprint_file(env, &["security-data", "ja4", name]).filter(|v| !v.is_empty())
-    };
-    (
-        read("WAFIO_JA4_BLACKLIST_FILE", "ja4.txt"),
-        read("WAFIO_JA4_ALLOWLIST_FILE", "ja4_allowlist.txt"),
-    )
-}
-
-static JA4_FILES: OnceLock<Ja4Files> = OnceLock::new();
-
-fn ja4_files() -> Ja4Files {
-    JA4_FILES.get_or_init(load_ja4_files).clone()
-}
-
-fn or_seeds(file: Option<Vec<String>>, seeds: &[&str]) -> Vec<String> {
-    file.unwrap_or_else(|| seeds.iter().map(|s| s.to_string()).collect())
-}
-
-/// The default JA4 blocklist: the file, else `seeds`.
+/// The default JA4 blocklist: the file, else `seeds`. An empty file counts as missing.
 pub fn default_ja4_blocklist(seeds: &[&str]) -> Vec<String> {
-    or_seeds(ja4_files().0, seeds)
-}
-
-/// The default JA4 allowlist: the file, else `seeds`.
-pub fn default_ja4_allowlist(seeds: &[&str]) -> Vec<String> {
-    or_seeds(ja4_files().1, seeds)
+    JA4_LIST
+        .get_or_init(|| {
+            load_fingerprint_file(
+                "WAFIO_JA4_BLACKLIST_FILE",
+                &["security-data", "ja4", "ja4.txt"],
+            )
+            .filter(|v| !v.is_empty())
+        })
+        .clone()
+        .unwrap_or_else(|| seeds.iter().map(|s| s.to_string()).collect())
 }

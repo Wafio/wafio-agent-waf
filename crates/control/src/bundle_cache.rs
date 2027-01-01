@@ -13,12 +13,12 @@ use crate::json_members;
 use crate::timestamp::{Timestamp, duration_nanos, round_nanos, whole_seconds_text};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
-use tracing::info;
+use tracing::{error, info, warn};
 
 /// The file inside the state directory.
 pub const BUNDLE_CACHE_FILE_NAME: &str = "last-bundle.json";
@@ -65,6 +65,8 @@ pub enum CacheStart {
 pub enum CacheReadError {
     /// No cache file: quietly "no cache".
     NotFound,
+    /// The agent does not trust the file: what is wrong with it and what to do.
+    Refused(String),
     Invalid(String),
 }
 
@@ -72,7 +74,7 @@ impl std::fmt::Display for CacheReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CacheReadError::NotFound => f.write_str("no cache file"),
-            CacheReadError::Invalid(m) => f.write_str(m),
+            CacheReadError::Refused(m) | CacheReadError::Invalid(m) => f.write_str(m),
         }
     }
 }
@@ -117,6 +119,90 @@ pub fn save_bundle_cache(
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn log_ignored(dir: &str, e: &CacheReadError) {
+    let path = Path::new(dir).join(BUNDLE_CACHE_FILE_NAME);
+    let path = path.display();
+    match e {
+        CacheReadError::Refused(_) => error!("[waf-bundle] refusing cached bundle {path}: {e}"),
+        _ => info!("[waf-bundle] ignoring cached bundle {path}: {e}"),
+    }
+}
+
+/// Opens the cache file and checks what was opened, see [`refusal`].
+fn open_cache(dir: &Path) -> Result<File, CacheReadError> {
+    use CacheReadError::{Invalid, Refused};
+    let not_a_file = || {
+        Refused(
+            "not a regular file: remove it, the next bundle from the control plane writes it"
+                .into(),
+        )
+    };
+    let failed = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => CacheReadError::NotFound,
+        _ => Invalid(e.to_string()),
+    };
+    // A link is not followed, and a FIFO does not hold the open.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(BUNDLE_CACHE_FILE_NAME))
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => not_a_file(),
+            _ => failed(e),
+        })?;
+    let m = file.metadata().map_err(failed)?;
+    if !m.is_file() {
+        return Err(not_a_file());
+    }
+    let d = std::fs::metadata(dir).map_err(failed)?;
+    match refusal((m.uid(), m.mode()), (d.uid(), d.mode()), own_uid()) {
+        Some(why) => Err(Refused(why)),
+        None => Ok(file),
+    }
+}
+
+/// Why a file is not used, from its owner and mode and those of its directory. Not every user may
+/// write it. It belongs to root, to the agent's user, or to the owner of the directory; the last
+/// only where no other user can put a file of that owner in place (not writable by all, or sticky).
+fn refusal(file: (u32, u32), dir: (u32, u32), own: Option<u32>) -> Option<String> {
+    let (uid, mode) = file;
+    if mode & 0o002 != 0 {
+        return Some(format!(
+            "every user can write it (mode {:o}): run chmod o-w on it",
+            mode & 0o7777
+        ));
+    }
+    let of_the_directory = uid == dir.0 && (dir.1 & 0o002 == 0 || dir.1 & 0o1000 != 0);
+    if uid == 0 || Some(uid) == own || of_the_directory {
+        return None;
+    }
+    let own = own.map_or("unknown".into(), |u| u.to_string());
+    Some(format!(
+        "it belongs to user {uid} and the agent runs as user {own}: if it is the agent's file, chown it to that user, otherwise remove it"
+    ))
+}
+
+/// The warning for a cache that is used although more than its owner can write the file or its
+/// directory, as on a volume shared with a group.
+fn open_to_others(dir: &Path) -> Option<String> {
+    let path = dir.join(BUNDLE_CACHE_FILE_NAME);
+    let file = std::fs::metadata(&path).ok()?.mode() & 0o7777;
+    let folder = std::fs::metadata(dir).ok()?.mode() & 0o7777;
+    (file & 0o020 != 0 || folder & 0o022 != 0).then(|| {
+        format!(
+            "other users can write cached bundle {} or its directory (file mode {file:o}, directory mode {folder:o})",
+            path.display()
+        )
+    })
+}
+
+/// The effective user of this process.
+fn own_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    ids.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// One bundle that waits to be written.
@@ -294,11 +380,7 @@ pub fn load_bundle_cache(
     check: &dyn Fn(&[u8]) -> Result<(), String>,
 ) -> Result<CachedBundle, CacheReadError> {
     use CacheReadError::Invalid;
-    let f = match File::open(dir.join(BUNDLE_CACHE_FILE_NAME)) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(CacheReadError::NotFound),
-        Err(e) => return Err(Invalid(e.to_string())),
-    };
+    let f = open_cache(dir)?;
     let mut data = Vec::new();
     f.take(MAX_BUNDLE_CACHE_BYTES + 1)
         .read_to_end(&mut data)
@@ -375,7 +457,17 @@ impl ControlLink {
     /// plane.
     pub fn is_cached_bundle_usable(&self) -> bool {
         let (dir, _) = self.bundle_cache_config();
-        !dir.is_empty() && load_bundle_cache(Path::new(&dir), &|b| self.sink().check(b)).is_ok()
+        if dir.is_empty() {
+            return false;
+        }
+        match load_bundle_cache(Path::new(&dir), &|b| self.sink().check(b)) {
+            Ok(_) => true,
+            Err(CacheReadError::NotFound) => false,
+            Err(e) => {
+                log_ignored(&dir, &e);
+                false
+            }
+        }
     }
 
     /// Hands the applied bundle to the cache writer and returns at once, so the ack does not wait
@@ -418,13 +510,13 @@ impl ControlLink {
             Ok(c) => c,
             Err(CacheReadError::NotFound) => return CacheStart::NotApplied,
             Err(e) => {
-                info!(
-                    "[waf-bundle] ignoring cached bundle {}: {e}",
-                    Path::new(&dir).join(BUNDLE_CACHE_FILE_NAME).display()
-                );
+                log_ignored(&dir, &e);
                 return CacheStart::NotApplied;
             }
         };
+        if let Some(open) = open_to_others(Path::new(&dir)) {
+            warn!("[waf-bundle] {open}");
+        }
         match self.apply_cached_bundle(&c) {
             Ok(()) => CacheStart::Applied,
             Err(BundleError::Bind(e)) => {
@@ -449,7 +541,13 @@ impl ControlLink {
     pub(crate) fn apply_cached_bundle(&self, c: &CachedBundle) -> Result<(), BundleError> {
         let (_, max_age) = self.bundle_cache_config();
         let probe = BundleProbe::parse(&c.bundle).unwrap_or_default();
-        self.hand_bundle_to_sink(&c.bundle, c.generation, &probe)?;
+        let handed = self.hand_bundle_to_sink(&c.bundle, c.generation, &probe);
+        match &handed {
+            Ok(()) => {}
+            // In force but for what could not be bound, when the sink has a bundle to keep.
+            Err(BundleError::Bind(_)) if self.sink().to_keep().is_some() => {}
+            Err(_) => return handed,
+        }
         let age = c.saved_at.nanos_until(SystemTime::now());
         let max = duration_nanos(max_age);
         let source = if age > max {
@@ -470,7 +568,7 @@ impl ControlLink {
         };
         self.set_bundle_status(source, c.generation);
         *self.last_gen.lock().unwrap() = c.generation;
-        Ok(())
+        handed
     }
 }
 
@@ -606,25 +704,29 @@ mod tests {
     }
 
     // A bundle queued after the call must not hold `finish`. The feeder queues faster than a write
-    // ends, so the writer never runs out of work.
+    // ends, so the writer never runs out of work. The write touches no disk: how long an fsync takes
+    // on a busy one is not what is tested.
     #[test]
     fn finish_does_not_wait_for_bundles_that_arrive_after_the_call() {
-        let dir = tmpdir("keeps-coming");
+        use std::sync::atomic::Ordering::SeqCst;
+        let written = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let w = written.clone();
         let writer = CacheWriter::new(Arc::new(
-            |dir: &Path, bundle: &[u8], generation: i64, now: SystemTime| {
+            move |_: &Path, _: &[u8], generation: i64, _: SystemTime| {
                 std::thread::sleep(Duration::from_millis(20));
-                save_bundle_cache(dir, bundle, generation, now)
+                w.store(generation, SeqCst);
+                Ok(())
             },
         ));
-        writer.submit(dir.to_path_buf(), bundle(1), 1, SystemTime::now());
+        writer.submit(PathBuf::new(), bundle(1), 1, SystemTime::now());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let feeder = {
-            let (writer, dir, stop) = (writer.clone(), dir.to_path_buf(), stop.clone());
+            let (writer, stop) = (writer.clone(), stop.clone());
             std::thread::spawn(move || {
                 let mut generation = 2;
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                while !stop.load(SeqCst) {
                     writer.submit(
-                        dir.to_path_buf(),
+                        PathBuf::new(),
                         bundle(generation),
                         generation,
                         SystemTime::now(),
@@ -642,15 +744,15 @@ mod tests {
             let _ = done.send(());
         });
         let returned = returned.recv_timeout(Duration::from_secs(10));
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.store(true, SeqCst);
         let last = feeder.join().unwrap();
         assert!(
             returned.is_ok(),
             "finish kept waiting for bundles that arrived after the call"
         );
-        assert!(load_bundle_cache(&dir, &ok).is_ok());
+        assert!(written.load(SeqCst) >= 1, "the bundle before the call");
         writer.finish();
-        assert_eq!(load_bundle_cache(&dir, &ok).unwrap().generation, last);
+        assert_eq!(written.load(SeqCst), last);
     }
 
     // A write that fails, or panics, costs that bundle only: the writer takes the next one.
@@ -876,5 +978,86 @@ mod tests {
             std::fs::read(out.join(BUNDLE_CACHE_FILE_NAME)).unwrap(),
             std::fs::read(dir.join(BUNDLE_CACHE_FILE_NAME)).unwrap()
         );
+    }
+
+    // A shared volume or a loose umask opens the file to a group and the directory to others: the
+    // cache is used, with a warning. What everyone can write, or is no file, is refused.
+    #[test]
+    fn a_cache_open_to_a_group_is_used_and_one_open_to_all_is_refused() {
+        let dir = tmpdir("trust");
+        let path = dir.join(BUNDLE_CACHE_FILE_NAME);
+        let elsewhere = tmpdir("trust-target");
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let fresh = || {
+            let _ = std::fs::remove_file(&path);
+            mode(&dir, 0o700);
+            save_bundle_cache(&dir, &bundle(1), 1, SystemTime::now()).unwrap();
+        };
+        for (folder, file, warned) in [
+            (0o700, 0o600, false),
+            (0o755, 0o644, false),
+            (0o775, 0o600, true),
+            (0o777, 0o600, true),
+            (0o2775, 0o660, true),
+            (0o700, 0o620, true),
+        ] {
+            fresh();
+            mode(&dir, folder);
+            mode(&path, file);
+            assert!(load_bundle_cache(&dir, &ok).is_ok(), "{folder:o} {file:o}");
+            assert_eq!(
+                open_to_others(&dir).is_some(),
+                warned,
+                "{folder:o} {file:o}"
+            );
+        }
+        let cases: [(&str, &dyn Fn()); 3] = [
+            ("file writable by all", &|| mode(&path, 0o602)),
+            ("a link to a good file", &|| {
+                let target = elsewhere.join("moved");
+                std::fs::rename(&path, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+            }),
+            ("a FIFO", &|| {
+                std::fs::remove_file(&path).unwrap();
+                let made = std::process::Command::new("mkfifo").arg(&path).status();
+                assert!(made.unwrap().success());
+            }),
+        ];
+        for (name, spoil) in cases {
+            fresh();
+            spoil();
+            assert!(
+                matches!(
+                    load_bundle_cache(&dir, &ok),
+                    Err(CacheReadError::Refused(_))
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn who_may_own_the_cache() {
+        for (uid, file_mode, dir_uid, dir_mode, own, used) in [
+            (0, 0o100600, 1000, 0o40755, Some(0), true),
+            (1000, 0o100660, 0, 0o42775, Some(1000), true),
+            (998, 0o100600, 998, 0o40700, Some(0), true),
+            (998, 0o100600, 998, 0o41777, Some(1000), true),
+            (998, 0o100600, 998, 0o40777, Some(1000), false),
+            (1234, 0o100644, 998, 0o40700, Some(998), false),
+            (1000, 0o100600, 0, 0o40755, None, false),
+            (0, 0o100602, 0, 0o40700, Some(0), false),
+        ] {
+            assert_eq!(
+                refusal((uid, file_mode), (dir_uid, dir_mode), own).is_none(),
+                used,
+                "{uid} {file_mode:o} in {dir_uid} {dir_mode:o}, agent {own:?}"
+            );
+        }
+        let dir = tmpdir("own");
+        assert_eq!(own_uid(), Some(std::fs::metadata(&*dir).unwrap().uid()));
     }
 }

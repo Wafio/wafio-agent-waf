@@ -1,165 +1,13 @@
-//! The form-name, multipart-name and JSON-path helpers field rules use. engine-rules owns the
-//! shared copy; this one stays in step with it.
+//! The form-name, multipart-name and JSON-path helpers field rules use. The names are
+//! engine-rules', so a field rule binds a name as the other rules do.
 
 use crate::json_tree::JValue;
-use wafio_bytetext::strings::{eq_ignore_case, split, trim_start_chars};
-use wafio_bytetext::utf8::count_code_points;
+use wafio_bytetext::strings::{cut, eq_ignore_case, trim_chars, trim_whitespace};
 
-/// '+' is a space, valid %XX escapes decoded, invalid kept.
-pub fn unescape_form_leniently(s: &[u8]) -> Vec<u8> {
-    wafio_bytetext::url::decode_query_component(s).into_owned()
-}
+pub use wafio_engine_rules::field_names::{FormField, split_form_name, unescape_form_leniently};
 
-/// Case-insensitive, PHP-mangled, NUL-cut and array-element spellings.
-#[derive(Clone, Debug)]
-pub struct FormKeyMatcher {
-    field: Vec<u8>,
-    php: Vec<u8>,
-    bracket: Option<Vec<u8>>,
-    min_len: usize,
-    max_len: usize,
-}
-
-impl FormKeyMatcher {
-    pub fn new(field: &[u8]) -> Self {
-        let php = push_php_form_key(field);
-        let segs = split(field, b".");
-        let bracket = (segs.len() > 1).then(|| {
-            let mut b = segs[0].to_vec();
-            b.push(b'[');
-            b.extend_from_slice(&wafio_bytetext::strings::join(&segs[1..], b"]["));
-            b.push(b']');
-            b
-        });
-        let min_len = count_code_points(field);
-        let max_len = 3 * field.len().max(bracket.as_ref().map_or(0, Vec::len)) + 256;
-        FormKeyMatcher {
-            field: field.to_vec(),
-            php,
-            bracket,
-            min_len,
-            max_len,
-        }
-    }
-
-    pub fn min_len(&self) -> usize {
-        self.min_len
-    }
-
-    pub fn matches(&self, k: &[u8], urlencoded: bool) -> bool {
-        if k.len() < self.min_len || k.len() > self.max_len {
-            return false;
-        }
-        let owned = if urlencoded {
-            wafio_bytetext::url::decode_query_component(k)
-        } else {
-            std::borrow::Cow::Borrowed(k)
-        };
-        let mut key: &[u8] = &owned;
-        if let Some(i) = key.iter().position(|&c| c == 0) {
-            key = &key[..i];
-        }
-        if self.matches_name(key) {
-            return true;
-        }
-        if key.len() > 1 && key[key.len() - 1] == b']' {
-            if let Some(i) = key.iter().position(|&c| c == b'[')
-                && i > 0
-                && self.matches_name(&key[..i])
-            {
-                return true;
-            }
-            if let Some(i) = key.iter().rposition(|&c| c == b'[')
-                && i > 0
-                && self.matches_name(&key[..i])
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn matches_name(&self, k: &[u8]) -> bool {
-        if eq_ignore_case(k, &self.field)
-            || self.bracket.as_ref().is_some_and(|b| eq_ignore_case(k, b))
-        {
-            return true;
-        }
-        eq_ignore_case(&push_php_form_key(k), &self.php)
-    }
-}
-
-// Leading spaces dropped, ' ' and '.' before the first '[' → '_'.
-fn push_php_form_key(k: &[u8]) -> Vec<u8> {
-    let k = trim_start_chars(k, b" ");
-    let end = k.iter().position(|&c| c == b'[').unwrap_or(k.len());
-    k.iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if i < end && (c == b' ' || c == b'.') {
-                b'_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// A name or a dot path through bracket names.
-#[derive(Clone, Debug)]
-pub struct FormField {
-    lenient: FormKeyMatcher,
-    segs: Vec<Vec<u8>>,
-}
-
-impl FormField {
-    pub fn new(field: &[u8]) -> Self {
-        FormField {
-            lenient: FormKeyMatcher::new(field),
-            segs: split_form_name(field),
-        }
-    }
-
-    /// `name_segs` is `split_form_name(name)`.
-    pub fn matches(&self, name: &[u8], name_segs: &[Vec<u8>]) -> bool {
-        if self.lenient.matches(name, false) {
-            return true;
-        }
-        if self.segs.len() < 2
-            || name_segs.len() < self.segs.len()
-            || !eq_ignore_case(&name_segs[0], &self.segs[0])
-        {
-            return false;
-        }
-        let mut next = 1;
-        for s in &name_segs[1..] {
-            if next < self.segs.len() && eq_ignore_case(s, &self.segs[next]) {
-                next += 1;
-            }
-        }
-        next == self.segs.len()
-    }
-}
-
-/// Splits at '[', ']' and '.' after a NUL cut and leading spaces;
-/// empty for a name without '[' or '.'.
-pub fn split_form_name(name: &[u8]) -> Vec<Vec<u8>> {
-    let name = match name.iter().position(|&c| c == 0) {
-        Some(i) => &name[..i],
-        None => name,
-    };
-    let name = trim_start_chars(name, b" ");
-    if !name.iter().any(|&c| c == b'[' || c == b'.') {
-        return Vec::new();
-    }
-    name.split(|&c| c == b'[' || c == b']' || c == b'.')
-        .filter(|s| !s.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect()
-}
-
-/// The form name, or every `name` parameter of every
-/// Content-Disposition when no form name is found.
+/// The form name, or every `name` parameter of every Content-Disposition when no form name is
+/// found.
 pub fn collect_multipart_part_names(
     form_name: &[u8],
     content_dispositions: &[Vec<u8>],
@@ -168,18 +16,13 @@ pub fn collect_multipart_part_names(
         return vec![form_name.to_vec()];
     }
     let mut names = Vec::new();
-    for cd in content_dispositions {
-        for param in split(cd, b";") {
-            let (k, v, ok) = wafio_bytetext::strings::cut(param, b"=");
-            if ok && eq_ignore_case(wafio_bytetext::strings::trim_whitespace(k), b"name") {
-                names.push(
-                    wafio_bytetext::strings::trim_chars(
-                        wafio_bytetext::strings::trim_whitespace(v),
-                        b"\"",
-                    )
-                    .to_vec(),
-                );
-            }
+    for param in content_dispositions
+        .iter()
+        .flat_map(|cd| cd.split(|&c| c == b';'))
+    {
+        let (key, value, found) = cut(param, b"=");
+        if found && eq_ignore_case(trim_whitespace(key), b"name") {
+            names.push(trim_chars(trim_whitespace(value), b"\"").to_vec());
         }
     }
     names
@@ -251,8 +94,8 @@ mod tests {
             ("photography", "photo", false),
             ("employees[0][name]", "employees.photo", false),
         ] {
-            let got = FormField::new(field.as_bytes())
-                .matches(name.as_bytes(), &split_form_name(name.as_bytes()));
+            let got =
+                FormField::new(field).matches(name.as_bytes(), &split_form_name(name.as_bytes()));
             assert_eq!(got, want, "{field:?} matches {name:?}");
         }
     }

@@ -1,4 +1,4 @@
-//! NFC/NFD/NFKC/NFKD over byte strings (Unicode 15.0.0 tables).
+//! NFC/NFD/NFKC/NFKD over byte strings, with the tables of `unicode-normalization`.
 //!
 //! The input is walked in lookup units:
 //! - ASCII: 1 byte; 0x80–0xC1 and 0xF8–0xFF: 1 inert byte;
@@ -6,16 +6,13 @@
 //!   lead is "invalid" (truncated): it is copied **and everything after it** unchanged;
 //! - otherwise the unit ends at the first non-continuation byte (sizes 1, 2 or 3, inert), or
 //!   spans the whole sequence. A whole sequence that is not a valid scalar (overlong,
-//!   surrogate, > U+10FFFF, F5–F7 lead) or is a scalar unassigned in Unicode 15 has no
-//!   normalization data: an inert starter, copied as is.
+//!   surrogate, > U+10FFFF, F5–F7 lead) has no normalization data: an inert starter, copied
+//!   as is.
 //!
 //! Inert units are starters with ccc 0 that compose with nothing, so the text between them
 //! normalizes independently; each such run of real characters goes through
-//! `unicode-normalization` (stream-safe, then the form). The crate's tables are Unicode 18,
-//! but normalization data of characters assigned in Unicode 15 is stable across versions,
-//! and every character unassigned in Unicode 15 is treated as inert.
+//! `unicode-normalization` (stream-safe, then the form).
 
-use crate::unicode;
 use std::sync::LazyLock;
 use unicode_normalization::{
     IsNormalized, UnicodeNormalization, is_nfc_stream_safe_quick, is_nfd_stream_safe_quick,
@@ -175,39 +172,6 @@ fn is_cont(b: u8) -> bool {
     (0x80..0xC0).contains(&b)
 }
 
-/// The code points the Unicode 15 tables assign (letters, marks, numbers, punctuation,
-/// symbols, separators and the assigned C subcategories: the C category as a whole also
-/// covers unassigned code points), as a bit set: one lookup per character where the range
-/// tables took a binary search in each of ten tables.
-static ASSIGNED_15: LazyLock<Vec<u64>> = LazyLock::new(|| {
-    let mut bits = vec![0u64; 0x110000 / 64];
-    for table in [
-        unicode::L,
-        unicode::M,
-        unicode::N,
-        unicode::P,
-        unicode::S,
-        unicode::Z,
-        unicode::CC,
-        unicode::CF,
-        unicode::CO,
-        unicode::CS,
-    ] {
-        for &(lo, hi) in table {
-            for r in lo..=hi.min(0x10FFFF) {
-                bits[r as usize >> 6] |= 1 << (r & 63);
-            }
-        }
-    }
-    bits
-});
-
-/// Whether the Unicode 15 tables assign r.
-fn assigned_unicode15(r: char) -> bool {
-    let r = r as u32;
-    ASSIGNED_15[r as usize >> 6] >> (r & 63) & 1 != 0
-}
-
 fn unit(s: &[u8]) -> Unit {
     let c0 = s[0];
     if c0 < 0x80 {
@@ -237,7 +201,7 @@ fn unit(s: &[u8]) -> Unit {
         ),
     };
     match char::from_u32(v) {
-        Some(c) if v >= min && assigned_unicode15(c) => Unit::Char(need),
+        Some(_) if v >= min => Unit::Char(need),
         _ => Unit::Inert(need),
     }
 }
@@ -407,8 +371,8 @@ mod tests {
                 return Unit::Inert(k);
             }
             match std::str::from_utf8(&s[..need]) {
-                Ok(c) if assigned_unicode15(c.chars().next().unwrap()) => Unit::Char(need),
-                _ => Unit::Inert(need),
+                Ok(_) => Unit::Char(need),
+                Err(_) => Unit::Inert(need),
             }
         }
         fn same(a: &Unit, b: &Unit) -> bool {
@@ -493,38 +457,10 @@ mod tests {
         }
     }
 
-    /// The bit set equals a lookup in the ten tables for every code point.
+    /// Characters added after Unicode 15 have their mappings.
     #[test]
-    fn assigned_bits_equal_the_range_tables() {
-        let tables = [
-            unicode::L,
-            unicode::M,
-            unicode::N,
-            unicode::P,
-            unicode::S,
-            unicode::Z,
-            unicode::CC,
-            unicode::CF,
-            unicode::CO,
-            unicode::CS,
-        ];
-        for r in 0..=0x10FFFFu32 {
-            let Some(c) = char::from_u32(r) else { continue };
-            assert_eq!(
-                assigned_unicode15(c),
-                unicode::in_any_table(r as i32, &tables),
-                "U+{r:04X}"
-            );
-        }
-    }
-
-    #[test]
-    fn unassigned_in_unicode15_is_inert() {
-        // U+0558 and U+058C are unassigned in Unicode 15 but mapped by newer tables.
-        assert_eq!(
-            NFKC.normalize("f\u{558}x".as_bytes()),
-            "f\u{558}x".as_bytes()
-        );
-        assert_eq!(NFKD.normalize("\u{58c}".as_bytes()), "\u{58c}".as_bytes());
+    fn newer_characters_are_mapped() {
+        assert_eq!(NFKC.normalize("\u{1CCD6}".as_bytes()), b"A");
+        assert_eq!(NFKD.normalize("x\u{1CCF0}".as_bytes()), b"x0");
     }
 }

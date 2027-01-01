@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use wafio_agent_pages::goodbot::VerifiedBotChecker;
+use wafio_agent_pages::goodbot::{Crawler, VerifiedBotChecker};
 use wafio_application::RateLimitStore;
 use wafio_application::blocklist::BlockStore;
 use wafio_control::{
@@ -21,7 +21,7 @@ use wafio_proxy::{
     CompressionSpec, PurgeError, PurgeScope, StaticRefusal, StaticSpec, TlsSite,
 };
 
-use crate::bundle::{Bundle, BundleApp, CompressionEntry, UnblockEntry, decode_bundle};
+use crate::bundle::{Bundle, BundleApp, CompressionEntry, HeldApp, UnblockEntry, decode_bundle};
 use crate::cache::{CachePlan, CacheSetup};
 use crate::executor::{BaseExecutor, Stores, executor_for_rules};
 use crate::ready::Ready;
@@ -33,6 +33,7 @@ use crate::tls::metrics::TlsMetrics;
 use crate::tls::pacer::Statuses;
 use crate::tls::status;
 use crate::tls::{Applied, Keys, book_entry};
+use held::Fault;
 
 /// What `Proxy::apply` says of a bundle whose `tls` settings it refuses.
 const TLS_SETTINGS_REFUSED: &str = "invalid TLS site settings";
@@ -55,6 +56,9 @@ pub trait RouteSink: Send + Sync + 'static {
     fn compression_counters(&self, _app_id: &str) -> Option<CompressionCounters> {
         None
     }
+
+    /// The connection limit of the last bundle; `None` = automatic.
+    fn set_connection_limit(&self, _own: Option<usize>) {}
 }
 
 impl RouteSink for wafio_proxy::Proxy {
@@ -72,6 +76,10 @@ impl RouteSink for wafio_proxy::Proxy {
 
     fn compression_counters(&self, app_id: &str) -> Option<CompressionCounters> {
         wafio_proxy::Proxy::compression_counters(self, app_id)
+    }
+
+    fn set_connection_limit(&self, own: Option<usize>) {
+        wafio_proxy::Proxy::set_connection_limit(self, own);
     }
 }
 
@@ -101,10 +109,20 @@ struct State {
     /// The settings of each app's response cache, as the proxy runs them. A bundle whose settings
     /// the agent refuses leaves the ones in this map running.
     cache: HashMap<String, CacheSpec>,
+    /// The lines about unknown names in custom rules that were logged.
+    spelling_notes: HashSet<String>,
+    /// The entry of each app as it runs, for a later bundle whose entry cannot be taken.
+    applied: HashMap<String, BundleApp>,
+    /// The project's rules in force; `None` until the first configuration bundle.
+    rules: Option<Vec<u8>>,
+    /// What the bundle cache keeps in place of the last bundle, until the link takes it.
+    to_keep: Option<Vec<u8>>,
+    /// The generation last applied without an address it could not bind.
+    unbound: Option<i64>,
 }
 
 /// The edge parts an app has on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct AppEdge {
     /// A main host name or a path prefix.
     redirects: bool,
@@ -114,6 +132,8 @@ struct AppEdge {
     /// What became of the app's response cache; `None` when the bundle has it off (and the cache
     /// directory is usable).
     cache: Option<CacheState>,
+    /// The app does not run the settings the bundle has for it.
+    held: Option<HeldApp>,
 }
 
 /// What the agent did with the static files of an app that has them on.
@@ -163,6 +183,15 @@ pub struct Agent {
 
 fn apply_error(s: &str) -> BundleError {
     BundleError::Apply(s.to_string())
+}
+
+/// The error of a bundle that is in force but for an address that could not be bound: it is
+/// tried again.
+fn bound(held: Option<&Bundle>) -> Result<(), BundleError> {
+    if held.is_some_and(|b| b.held_apps.iter().any(|h| h.unbound)) {
+        return Err(BundleError::Bind(wafio_proxy::listeners::BIND_ERROR.into()));
+    }
+    Ok(())
 }
 
 pub fn format_host_port(host: &str, port: i64) -> String {
@@ -389,10 +418,10 @@ impl Agent {
 
     /// Drops expired entries from every store (every 2 minutes).
     pub fn sweep_expired_stores(&self) {
-        let (now, wall) = (Instant::now(), SystemTime::now());
+        let now = Instant::now();
         for s in self.all_stores() {
             s.rate.cleanup_expired(now);
-            s.block.cleanup_expired(wall);
+            s.block.cleanup_expired(now);
         }
     }
 
@@ -403,19 +432,40 @@ impl Agent {
         }
         let stores = self.all_stores();
         for ue in entries {
+            let mut found = 0;
             for s in &stores {
                 match ue.type_.as_str() {
                     "ratelimit" => s.rate.unblock(ue.scope.as_bytes(), ue.key.as_bytes()),
                     "login_scope" => s.rate.clear_login_scope(ue.scope.as_bytes()),
-                    "blockpolicy" => s.block.clear_block(ue.key.as_bytes()),
+                    // A whole key, or the client address whatever else the key holds.
+                    "blockpolicy" => {
+                        let key = ue.key.as_bytes();
+                        found += usize::from(s.block.block_count(key) > 0);
+                        found += usize::from(s.block.block_until(key).is_some());
+                        s.block.clear_block(key);
+                        found += s.block.clear_client(key);
+                        found += s
+                            .block
+                            .clear_client(&wafio_application::client_network(key));
+                    }
                     _ => {}
                 }
+            }
+            if ue.type_ == "blockpolicy" && found == 0 {
+                tracing::info!("[waf-agent] an unblock entry of the block policy found no record");
             }
         }
         tracing::info!("[waf-agent] processed {} unblock entries", entries.len());
     }
 
     pub fn install_bundle(&self, b: &Bundle) -> Result<(), BundleError> {
+        let held = self.install_holding(b)?;
+        bound(held.as_ref())
+    }
+
+    /// One try at the whole bundle. `fault` is set when an error can be worked around by keeping
+    /// older settings for a part of it.
+    fn install_once(&self, b: &Bundle, fault: &mut Option<Fault>) -> Result<(), BundleError> {
         // Validate the complete management batch before clearing any state.
         for e in &b.unblock_entries {
             match e.type_.as_str() {
@@ -453,10 +503,21 @@ impl Agent {
         } else {
             &b.rules_json
         };
-        let (shared, _) =
-            executor_for_rules(&self.base, rules, &b.project_id, Some(&self.base_stores))
-                .map_err(BundleError::Apply)?;
+        let (shared, _) = executor_for_rules(
+            &self.base,
+            rules,
+            &b.project_id,
+            Some(&self.base_stores),
+            &b.good_bot_ranges,
+        )
+        .map_err(|e| {
+            *fault = Some(Fault::ProjectRules);
+            BundleError::Apply(e)
+        })?;
         let shared = Arc::new(shared);
+        for line in new_bot_list_notes(st.shared.as_deref(), &shared) {
+            tracing::warn!("[waf-bundle] {line}");
+        }
         // The `tls` objects are checked and their certificates read before the first app is built;
         // an object that fails a check refuses the whole bundle, as an invalid route does.
         let prepared = match &st.tls {
@@ -466,7 +527,11 @@ impl Agent {
                     rejected.app_id.chars().take(64).collect::<String>(),
                     rejected.refusal
                 );
-                status::refusal(&b.apps, keys.applied(), status::REFUSED_SETTINGS, 0)
+                (
+                    status::refusal(&b.apps, keys.applied(), status::REFUSED_SETTINGS, 0),
+                    rejected.app_id.clone(),
+                    format!("tls.{}", rejected.refusal),
+                )
             }),
             None => {
                 // Said at every bundle: such an app is served in plain HTTP at its bundle address.
@@ -481,7 +546,8 @@ impl Agent {
         };
         let tls = match prepared {
             Ok(tls) => tls,
-            Err(failed) => {
+            Err((failed, app_id, why)) => {
+                *fault = Some(Fault::app(&app_id, &why));
                 st.refusal = Some(failed);
                 return Err(apply_error(TLS_SETTINGS_REFUSED));
             }
@@ -498,7 +564,6 @@ impl Agent {
             .unwrap_or_default();
         let mut running_cache: HashMap<String, CacheSpec> = HashMap::new();
         let mut addresses: HashSet<String> = HashSet::new();
-        let mut unbindable = false;
         let mut with_scripts = 0u64;
         for app in &b.apps {
             if executors.contains_key(&app.app_id) {
@@ -510,16 +575,30 @@ impl Agent {
                 &app.rules_json
             };
             let prior = st.per_app.get(&app.app_id).map(|(_, s)| s.clone());
-            let (mut exec, stores) =
-                executor_for_rules(&self.base, app_rules, &b.project_id, prior.as_ref())
-                    .map_err(BundleError::Apply)?;
+            let (mut exec, stores) = executor_for_rules(
+                &self.base,
+                app_rules,
+                &b.project_id,
+                prior.as_ref(),
+                &b.good_bot_ranges,
+            )
+            .map_err(|e| {
+                *fault = Some(Fault::app(&app.app_id, &e));
+                BundleError::Apply(e)
+            })?;
             if exec.challenge.is_none()
                 && let Some(c) = &shared.challenge
                 && c.enabled
             {
                 exec.challenge = Some(c.clone());
             }
-            let (gui, script, tuning) = decode_custom_rules(app);
+            let (gui, script, tuning, left_out) = decode_custom_rules(app);
+            for line in left_out {
+                tracing::warn!("[waf-bundle] {line}");
+            }
+            for line in new_spelling_notes(&mut st.spelling_notes, &app.app_id, &gui, &tuning) {
+                tracing::warn!("[waf-bundle] {line}");
+            }
             let (gui, tuning) = wafio_engine_rules::retain_usable_regex_rules(gui, tuning);
             exec.analyze.custom_gui_rules = gui;
             let (script, runner) = crate::script_rules::compile(&app.app_id, script);
@@ -527,6 +606,13 @@ impl Agent {
             exec.analyze.custom_script_rules = script;
             exec.analyze.script_runner = Some(runner);
             exec.analyze.custom_tuning_rules = tuning;
+            // An app with the lists of the shared policy is named by the line about that one.
+            if bot_lists(&exec) != bot_lists(&shared) {
+                let before = st.per_app.get(&app.app_id).map(|(e, _)| e.as_ref());
+                for line in new_bot_list_notes(before, &exec) {
+                    tracing::warn!("[waf-bundle] app {:?}: {line}", app.app_id);
+                }
+            }
             let exec = Arc::new(exec);
             executors.insert(app.app_id.clone(), (exec.clone(), stores));
             // A folder that does not pass is not a reason to refuse the bundle: the app keeps the
@@ -586,6 +672,7 @@ impl Agent {
                 Ok(route) => route,
                 Err(e) => {
                     tracing::info!("[waf-bundle] {e}");
+                    *fault = Some(Fault::app(&app.app_id, &e));
                     return Err(apply_error("invalid app route in WAF bundle"));
                 }
             };
@@ -596,6 +683,7 @@ impl Agent {
                     compression: spec.compression.is_some(),
                     static_files: static_state,
                     cache: cache_state,
+                    held: None,
                 },
             );
             if let Some(folder) = &spec.static_files {
@@ -615,26 +703,49 @@ impl Agent {
                 if !addresses.insert(format_host_port(host, app.listen_port)) {
                     return Err(apply_error("duplicate listener in WAF bundle"));
                 }
-                unbindable |= app.listen_port > i64::from(u16::MAX);
+                if app.listen_port > i64::from(u16::MAX) {
+                    *fault = Some(Fault::app(&app.app_id, "listen_port is not a port"));
+                    return Err(apply_error("failed to bind WAF route listener"));
+                }
             }
             specs.push(spec);
         }
         if st.closed {
             return Err(apply_error("agent is shutting down"));
         }
-        if unbindable {
-            // Binding refuses the port when the sockets are reserved.
-            return Err(apply_error("failed to bind WAF route listener"));
-        }
+        // Before the routes, so that a bundle whose routes are refused still brings the number.
+        self.routes
+            .set_connection_limit(b.connection_limit().unwrap_or_else(|why| {
+                tracing::warn!("[waf-bundle] {why}: the connection limit is automatic");
+                None
+            }));
         if let Err(e) = self.routes.apply(specs) {
+            if e == wafio_proxy::listeners::BIND_ERROR {
+                *fault = self.bind_fault(&b.apps, &tls);
+            }
             return Err(self.refused_by_proxy(&mut st, &b.apps, &tls, e));
         }
         crate::script_rules::set_apps_with_script_rules(with_scripts);
         st.shared = Some(shared);
         st.per_app = executors;
+        let released = b.generation > 0 && st.unbound == Some(b.generation);
+        st.unbound = b
+            .held_apps
+            .iter()
+            .any(|h| h.unbound)
+            .then_some(b.generation);
         st.generation = b.generation;
         st.agent_id = b.agent_id.clone();
+        for h in &b.held_apps {
+            edge.entry(h.app_id.clone()).or_default().held = Some(h.clone());
+        }
         st.edge = edge;
+        st.applied = b
+            .apps
+            .iter()
+            .map(|a| (a.app_id.clone(), a.clone()))
+            .collect();
+        st.rules = Some(b.rules_json.clone());
         st.static_files = running;
         st.cache = running_cache;
         if let Some(keys) = st.tls.as_mut() {
@@ -648,7 +759,18 @@ impl Agent {
         {
             tracing::info!("{msg}");
         }
-        self.release_unblocked_entries(&b.unblock_entries);
+        for (crawler, cidrs) in [
+            (Crawler::Googlebot, &b.googlebot_cidrs),
+            (Crawler::Bingbot, &b.bingbot_cidrs),
+        ] {
+            if let Some(msg) = self.good_bots.load_crawler_ranges(crawler, cidrs) {
+                tracing::info!("{msg} from control plane bundle");
+            }
+        }
+        // A retry for an address that was taken must not unblock the clients again.
+        if !released {
+            self.release_unblocked_entries(&b.unblock_entries);
+        }
         self.ready.signal();
         Ok(())
     }
@@ -770,12 +892,27 @@ impl Agent {
                     || e.compression
                     || e.static_files.is_some()
                     || e.cache.is_some()
+                    || e.held.is_some()
             })
             .collect();
         apps.sort_by(|a, b| a.0.cmp(&b.0));
         apps.into_iter()
             .map(|(app_id, e)| {
                 let mut features = Vec::new();
+                // First: a control plane reads a limited number of entries.
+                if let Some(held) = &e.held {
+                    features.push(EdgeFeatureState {
+                        feature: "app".into(),
+                        state: "refused".into(),
+                        code: if held.listen_only {
+                            "listen_refused".into()
+                        } else {
+                            "invalid".into()
+                        },
+                        detail: held.detail.clone(),
+                        running_previous: held.running_previous,
+                    });
+                }
                 if e.redirects {
                     features.push(applied("redirects"));
                 }
@@ -1050,10 +1187,16 @@ fn compression_spec(entry: Option<&CompressionEntry>) -> Option<CompressionSpec>
     })
 }
 
-/// The per-app custom rules: each raw rule that decodes cleanly is kept.
+/// The per-app custom rules: each raw rule that decodes cleanly is kept. The fourth value has a
+/// line for the log about each one that does not.
 fn decode_custom_rules(
     app: &BundleApp,
-) -> (Vec<CustomGuiRule>, Vec<CustomScriptRule>, Vec<TuningRule>) {
+) -> (
+    Vec<CustomGuiRule>,
+    Vec<CustomScriptRule>,
+    Vec<TuningRule>,
+    Vec<String>,
+) {
     fn each<T: Default>(
         raws: &[Vec<u8>],
         dec: fn(
@@ -1061,28 +1204,88 @@ fn decode_custom_rules(
             &json_decode::Value,
             &mut T,
         ) -> Result<(), json_decode::JsonDecodeError>,
+        (app_id, kind): (&str, &str),
+        left_out: &mut Vec<String>,
     ) -> Vec<T> {
-        raws.iter()
-            .filter_map(|raw| {
-                let mut r = T::default();
-                json_decode::decode_into(raw, &mut r, dec).ok().map(|_| r)
-            })
-            .collect()
+        let mut rules = Vec::new();
+        for (i, raw) in raws.iter().enumerate() {
+            let mut rule = T::default();
+            match json_decode::decode_into(raw, &mut rule, dec) {
+                Ok(_) => rules.push(rule),
+                Err(e) => left_out.push(format!(
+                    "app {app_id:?}: {kind} rule {} of the bundle does not decode and is left out: {e}",
+                    i + 1
+                )),
+            }
+        }
+        rules
     }
+    let mut left_out = Vec::new();
+    let id = app.app_id.as_str();
     (
         each(
             &app.custom_gui_rules,
             wafio_engine_rules::decode_custom_gui_rule,
+            (id, "GUI"),
+            &mut left_out,
         ),
         each(
             &app.custom_script_rules,
             wafio_engine_rules::decode_custom_script_rule,
+            (id, "script"),
+            &mut left_out,
         ),
         each(
             &app.custom_tuning_rules,
             wafio_engine_rules::decode_tuning_rule,
+            (id, "tuning"),
+            &mut left_out,
         ),
+        left_out,
     )
+}
+
+/// The user-agent block and allow list of a policy.
+fn bot_lists(setup: &AppAnalysisSetup) -> Option<(&[String], &[String])> {
+    let bot = setup.analyze.bot_protection.as_ref()?;
+    Some((&bot.ua_blocklist, &bot.ua_allowlist))
+}
+
+/// What is wrong with the user-agent lists of `now`, unless the configuration before had the same lists.
+fn new_bot_list_notes(before: Option<&AppAnalysisSetup>, now: &AppAnalysisSetup) -> Vec<String> {
+    match &now.analyze.bot_protection {
+        Some(bot) if before.and_then(bot_lists) != bot_lists(now) => {
+            wafio_engine_rules::bot::unused_ua_lists(bot)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A line for each name in an enabled rule of the app that is not known, the first time it is seen.
+fn new_spelling_notes(
+    seen: &mut HashSet<String>,
+    app_id: &str,
+    gui: &[CustomGuiRule],
+    tuning: &[TuningRule],
+) -> Vec<String> {
+    let gui = gui
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| (&r.id, &r.name, &r.conditions));
+    let tuning = tuning
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| (&r.id, &r.name, &r.scope.conditions));
+    let mut lines = Vec::new();
+    for (id, name, conditions) in gui.chain(tuning) {
+        for said in wafio_engine_rules::misspelled_names(conditions) {
+            let line = format!("app {app_id:?}: rule {name:?} ({id}): {said}");
+            if seen.insert(line.clone()) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
 }
 
 /// The `BundleSink` the control link calls (on a blocking thread).
@@ -1094,7 +1297,16 @@ impl BundleSink for Sink {
         self.0.lock().refusal = None;
         let mut b = decode_bundle(bundle_json).map_err(BundleError::Decode)?;
         b.generation = generation;
-        self.0.install_bundle(&b)
+        let applied = self.0.install_holding(&b)?;
+        let kept = applied
+            .as_ref()
+            .and_then(|a| held::kept_bundle(bundle_json, &b, a));
+        self.0.lock().to_keep = kept;
+        bound(applied.as_ref())
+    }
+
+    fn to_keep(&self) -> Option<Vec<u8>> {
+        self.0.lock().to_keep.take()
     }
 
     fn check(&self, bundle_json: &[u8]) -> Result<(), String> {
@@ -1115,6 +1327,7 @@ impl CertificateSink for Certificates {
     }
 }
 
+mod held;
 mod orders;
 
 #[cfg(test)]

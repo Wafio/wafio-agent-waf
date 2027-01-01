@@ -16,6 +16,10 @@
 #   SHA256SUMS                             of the binaries this run built (not of older ones left in the directory)
 #   VERSION                                the version this run stamped (wafio-release scripts/release.sh compares it
 #                                          exactly with the release version)
+#   UDDIN_COMMIT                           the commit of uddin-lang-rs it was built with, unknown when nothing says it
+#
+# A version other than dev is a release input: it is compiled into emptied target directories, and it stops unless the
+# uddin-lang-rs checkout is known to be at the commit of uddin-lang-rs.rev with no uncommitted change.
 #
 # Without a flag it runs where cargo is, i.e. on the build host, and the binary needs the glibc of that host
 # (fine for a development build, refused by wafio-release scripts/release.sh above its WAFIO_MAX_GLIBC).
@@ -33,6 +37,8 @@
 # Environment:
 #   WAFIO_VERSION    stamped into the agent (Hello `agent_version`, host info). Default dev, which
 #                    wafio-release scripts/release.sh refuses.
+#   WAFIO_UDDIN_COMMIT the commit of a copy of uddin-lang-rs without .git (40 hex digits, -dirty after them for
+#                    uncommitted changes), as whoever made the copy saw it. A checkout with .git is asked itself.
 #   WAFIO_DIST_DIR   output directory, default target/dist of this checkout (target/dist-musl with --musl). It is
 #                    never under build/: on a shared build host build/ can be a link several checkouts
 #                    use, so another checkout's build could replace the binary and the notices before a
@@ -138,6 +144,16 @@ cargo_flags=${CARGO_FLAGS---locked}
 export WAFIO_AGENT_VERSION=${WAFIO_VERSION:-dev}
 case $debug_dir in /*) ;; *) echo "build-dist.sh: WAFIO_DEBUG_DIR must be an absolute path" >&2; exit 2 ;; esac
 case $debug_dir/ in "$out"/*) echo "build-dist.sh: WAFIO_DEBUG_DIR must not be inside the output directory $out" >&2; exit 2 ;; esac
+uddin=${WAFIO_UDDIN_DIR:-$(dirname "$open_root")/uddin-lang-rs}
+# Asked on the host: a container build is handed the answer.
+if [ -z "${WAFIO_IN_CONTAINER:-}" ]; then
+  rc=0
+  WAFIO_UDDIN_COMMIT=$("$open_root/scripts/uddin-commit.sh" "$uddin") || rc=$?
+  [ "$rc" = 0 ] || [ "$WAFIO_AGENT_VERSION" = dev ] || {
+    echo "build-dist.sh: a release is built at the commit of uddin-lang-rs.rev; $uddin is at ${WAFIO_UDDIN_COMMIT:-no commit} (a copy without .git takes it from WAFIO_UDDIN_COMMIT)" >&2
+    exit 1
+  }
+fi
 
 if [ -n "$use_container" ]; then
   command -v docker >/dev/null || { echo "build-dist.sh: --container needs docker" >&2; exit 1; }
@@ -156,7 +172,6 @@ if [ -n "$use_container" ]; then
     notices_in=${notices_in/#$open_root//wafio-agent-waf}
   fi
   # The script interpreter is a path dependency next to the open checkout (../uddin-lang-rs); in the container that is /uddin-lang-rs.
-  uddin=${WAFIO_UDDIN_DIR:-$(dirname "$open_root")/uddin-lang-rs}
   [ -f "$uddin/Cargo.toml" ] || { echo "build-dist.sh: no checkout of uddin-lang-rs at $uddin (WAFIO_UDDIN_DIR)" >&2; exit 1; }
   mounts+=(-v "$uddin:/uddin-lang-rs:ro")
   if [ -n "$lib_package" ]; then
@@ -167,7 +182,8 @@ if [ -n "$use_container" ]; then
     -e WAFIO_IN_CONTAINER=1 -e "WAFIO_MUSL=$musl" -e HOME=/cache/home -e WAFIO_DIST_DIR=/dist -e WAFIO_DEBUG_DIR=/debug -e CARGO_TARGET_DIR=/target
     -e WAFIO_WORKSPACE_DIR=/src -e "WAFIO_BIN_PACKAGE=$package" -e "WAFIO_BIN_NAME=$bin" -e "WAFIO_NOTICES_SCRIPT=$notices_in"
     -e "WAFIO_LIB_PACKAGE=$lib_package" -e "WAFIO_LIB_FILE=$lib_file" -e "WAFIO_LIB_NAME=$lib_name"
-    -e "WAFIO_VERSION=${WAFIO_VERSION:-dev}" -e "CARGO_FLAGS=$cargo_flags" -e CARGO_BUILD_JOBS)
+    -e "WAFIO_VERSION=${WAFIO_VERSION:-dev}" -e "CARGO_FLAGS=$cargo_flags" -e CARGO_BUILD_JOBS
+    -e "WAFIO_UDDIN_COMMIT=$WAFIO_UDDIN_COMMIT")
   # Variables named in WAFIO_PASS_ENV go in by name, so their values stay off the docker command line.
   for name in ${WAFIO_PASS_ENV:-}; do
     [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "build-dist.sh: WAFIO_PASS_ENV: '$name' is not a variable name" >&2; exit 2; }
@@ -257,6 +273,8 @@ keep_debug() {
 agent() {
   local file=$bin-linux-amd64-$1$suffix
   echo "[dist] $bin $1 (target-cpu=$2, version $WAFIO_AGENT_VERSION)"
+  # A release takes nothing an earlier build left behind.
+  [ "$WAFIO_AGENT_VERSION" = dev ] || rm -rf "$target/dist-$1"
   # shellcheck disable=SC2086 # CARGO_FLAGS is a word list
   CARGO_TARGET_DIR="$target/dist-$1" CARGO_ENCODED_RUSTFLAGS=$(rustflags "$2") CARGO_PROFILE_RELEASE_STRIP=none \
     cargo build --release $cargo_flags --manifest-path Cargo.toml -p "$package"
@@ -299,4 +317,5 @@ done
 python3 "$notices" -o "$out/NOTICES.txt" --spdx "$out/SBOM.spdx.json" --version "$WAFIO_AGENT_VERSION" ${lib_package:+--engine-lib}
 
 printf '%s\n' "$WAFIO_AGENT_VERSION" >"$out/VERSION"
+printf '%s\n' "${WAFIO_UDDIN_COMMIT:-unknown}" >"$out/UDDIN_COMMIT"
 (cd "$out" && rm -f SHA256SUMS && sha256sum "${built[@]}" >SHA256SUMS && cat SHA256SUMS)

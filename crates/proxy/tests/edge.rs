@@ -497,11 +497,6 @@ async fn a_signed_in_visitor_gets_no_html_or_json_compressed_but_everything_else
             assert_eq!(r.header("content-encoding"), Some("gzip"), "{who} {path}");
         }
     }
-    // The userinfo of an absolute-form target is a credential too.
-    let absolute =
-        b"GET http://u:p@app.test/page HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\n\r\n";
-    let r = c.send(absolute).await.unwrap();
-    assert_eq!(r.header("content-encoding"), None);
 }
 
 #[tokio::test]

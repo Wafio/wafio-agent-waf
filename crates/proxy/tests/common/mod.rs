@@ -387,7 +387,22 @@ impl Harness {
 
     /// Serves `apps`; returns the address of the first.
     pub fn serve(apps: Vec<AppSpec>) -> (Harness, SocketAddr) {
-        let h = Harness::new();
+        Harness::serve_with(apps, |_| {})
+    }
+
+    /// [`Harness::serve`] with options of the caller's.
+    pub fn serve_with(
+        apps: Vec<AppSpec>,
+        change: impl FnOnce(&mut ProxyOptions),
+    ) -> (Harness, SocketAddr) {
+        let events: Events = Arc::default();
+        let ev = events.clone();
+        let mut options = ProxyOptions::new(Arc::new(move |e| ev.lock().unwrap().push(e)));
+        change(&mut options);
+        let h = Harness {
+            proxy: Proxy::new(options),
+            events,
+        };
         let addr = format!("127.0.0.1:{}", apps[0].listen_port)
             .parse()
             .unwrap();
@@ -541,4 +556,156 @@ pub fn fcgi_app(
     a.fcgi_doc_root = doc_root.into();
     a.proxy_config = proxy_config.as_bytes().to_vec();
     a
+}
+
+/// What [`download_fcgi`] has seen.
+#[derive(Clone, Default)]
+pub struct Download {
+    pub accepts: Arc<AtomicUsize>,
+    /// Replies the agent stopped taking: its connection broke while they were written.
+    pub broken: Arc<AtomicUsize>,
+}
+
+pub fn pattern_into(buf: &mut [u8], from: usize) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((from + i) % 251) as u8;
+    }
+}
+
+fn record(out: &mut Vec<u8>, kind: u8, id: [u8; 2], data: &[u8]) {
+    let len = (data.len() as u16).to_be_bytes();
+    out.extend_from_slice(&[1, kind, id[0], id[1], len[0], len[1], 0, 0]);
+    out.extend_from_slice(data);
+}
+
+/// A FastCGI responder whose reply is the CGI head `head` and `len` patterned bytes, written as
+/// the agent takes them and never held. With `sent` below `len` it closes the connection there,
+/// without END_REQUEST.
+pub async fn download_fcgi(head: String, len: usize, sent: usize) -> (SocketAddr, Download) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen = Download::default();
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            s2.accepts.fetch_add(1, Ordering::SeqCst);
+            let (broken, head) = (s2.broken.clone(), head.clone());
+            tokio::spawn(async move {
+                loop {
+                    let mut id = [0, 1];
+                    loop {
+                        let mut h = [0u8; 8];
+                        if s.read_exact(&mut h).await.is_err() {
+                            return;
+                        }
+                        let n = (h[4] as usize) << 8 | h[5] as usize;
+                        let mut c = vec![0; n + h[6] as usize];
+                        s.read_exact(&mut c).await.unwrap();
+                        match h[1] {
+                            1 => id = [h[2], h[3]],
+                            5 if n == 0 => break,
+                            _ => {}
+                        }
+                    }
+                    let mut out = Vec::with_capacity(1 << 16);
+                    record(&mut out, 6, id, head.as_bytes());
+                    let mut data = vec![0; 64_000];
+                    let mut at = 0;
+                    while at < sent {
+                        let n = data.len().min(sent - at);
+                        pattern_into(&mut data[..n], at);
+                        record(&mut out, 6, id, &data[..n]);
+                        if s.write_all(&out).await.is_err() {
+                            broken.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        out.clear();
+                        at += n;
+                    }
+                    if sent < len {
+                        return;
+                    }
+                    record(&mut out, 6, id, &[]);
+                    record(&mut out, 3, id, &[0; 8]);
+                    if s.write_all(&out).await.is_err() {
+                        broken.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// The body of one response as it came: its patterned bytes, checked and not kept.
+#[derive(Debug)]
+pub struct Downloaded {
+    pub headers: Vec<(String, String)>,
+    pub len: usize,
+    /// It reached its `Content-Length` or its last chunk; else the connection ended first.
+    pub complete: bool,
+}
+
+/// Reads the body after `headers`, by `Content-Length` or in chunks, pausing for `pause` once
+/// after the first mebibyte.
+pub async fn download_body(
+    r: &mut BufReader<TcpStream>,
+    headers: Vec<(String, String)>,
+    pause: Duration,
+) -> Downloaded {
+    let length: Option<usize> = header(&headers, "content-length").map(|v| v.parse().unwrap());
+    let chunked = header(&headers, "transfer-encoding") == Some("chunked");
+    assert_ne!(length.is_some(), chunked, "one framing: {headers:?}");
+    let (mut got, mut paused) = (0, false);
+    let mut buf = vec![0; 1 << 16];
+    let mut want = Vec::with_capacity(1 << 16);
+    let complete = 'body: loop {
+        let mut left = match length {
+            Some(n) => n,
+            None => {
+                let mut line = String::new();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break false;
+                }
+                usize::from_str_radix(line.trim_end(), 16).expect("a chunk size")
+            }
+        };
+        let last = chunked && left == 0;
+        while left > 0 {
+            let room = buf.len().min(left);
+            let n = match r.read(&mut buf[..room]).await {
+                Ok(0) | Err(_) => break 'body false,
+                Ok(n) => n,
+            };
+            want.resize(n, 0);
+            pattern_into(&mut want, got);
+            assert!(buf[..n] == want[..], "wrong bytes near {got}");
+            (got, left) = (got + n, left - n);
+            if !paused && got >= 1 << 20 {
+                paused = true;
+                tokio::time::sleep(pause).await;
+            }
+        }
+        if chunked && r.read_exact(&mut [0; 2]).await.is_err() {
+            break false;
+        }
+        if last || !chunked {
+            break true;
+        }
+    };
+    Downloaded {
+        headers,
+        len: got,
+        complete,
+    }
+}
+
+/// Sends `raw` and reads the answer with [`download_body`].
+pub async fn download(c: &mut Client, raw: &[u8], pause: Duration) -> Downloaded {
+    c.0.get_mut().write_all(raw).await.unwrap();
+    let (line, headers) = read_head(&mut c.0).await.unwrap().expect("a response");
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    download_body(&mut c.0, headers, pause).await
 }

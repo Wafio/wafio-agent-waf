@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::request::InboundRequest;
+use crate::upstream::dash;
 
 pub(crate) type FileId = [u8; 32];
 pub(crate) type PrimaryId = [u8; 32];
@@ -14,6 +15,10 @@ pub(crate) type PrimaryId = [u8; 32];
 /// The headers of a trusted proxy that are keyed together may hold this many bytes, names and
 /// values, or the request is not cached.
 pub(crate) const KEYED_INPUT_MAX: usize = 256;
+
+/// The longest primary key a copy is kept under, as the index holds its host and target. Signed
+/// URLs and search filters stay below it.
+pub(crate) const PRIMARY_KEY_MAX: usize = 4 << 10;
 
 /// The encoding a visitor takes, as far as the cache tells copies apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,32 +60,20 @@ impl Bucket {
     pub const ALL: [Bucket; 3] = [Bucket::Identity, Bucket::Gzip, Bucket::Brotli];
 }
 
-/// `name` with `_` as `-` and lower case, the way a name of an unkeyed input is compared (a CGI
-/// parameter makes both spellings one).
-pub(crate) fn normalized(name: &[u8]) -> Vec<u8> {
-    name.iter()
-        .map(|&c| {
-            if c == b'_' {
-                b'-'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect()
+/// A byte of a header name in the spelling names are compared in: [`dash`] and lower case.
+fn folded(c: u8) -> u8 {
+    dash(c).to_ascii_lowercase()
 }
 
-/// Whether `name` is `want` once it is read as a CGI parameter: lower case, `_` as `-`. `want` is
-/// written that way. Nothing is allocated, as this runs on every header of every request that the
-/// cache does not answer.
+/// `name` in the spelling names are compared in.
+pub(crate) fn normalized(name: &[u8]) -> Vec<u8> {
+    name.iter().map(|&c| folded(c)).collect()
+}
+
+/// Whether `name` is `want`, which is written folded, in any spelling. Nothing is allocated, as
+/// this runs on every header of every request that the cache does not answer.
 pub(crate) fn same_name(name: &[u8], want: &[u8]) -> bool {
-    name.len() == want.len()
-        && name.iter().zip(want).all(|(&c, &w)| {
-            (if c == b'_' {
-                b'-'
-            } else {
-                c.to_ascii_lowercase()
-            }) == w
-        })
+    name.len() == want.len() && name.iter().zip(want).all(|(&c, &w)| folded(c) == w)
 }
 
 /// What follows `prefix` in `name`, when `name` starts with it (compared as [`same_name`] does).
@@ -106,6 +99,13 @@ pub(crate) fn unkeyed_input(name: &[u8]) -> bool {
             b"forwarded",
             b"front-end-https",
             b"x-url-scheme",
+            b"x-scheme",
+            b"x-script-name",
+            b"x-backend-host",
+            b"x-real-host",
+            b"x-request-uri",
+            b"x-proxy-url",
+            b"x-http-host-override",
         ]
         .iter()
         .any(|n| same_name(name, n))
@@ -126,12 +126,18 @@ pub(crate) fn forwarded_host_or_proto(name: &[u8]) -> bool {
     forwarded_host(name) || forwarded_proto(name)
 }
 
+/// The first value of the request's `X-Forwarded-Proto`, empty when there is none.
+fn forwarded_proto_value(req: &InboundRequest) -> &[u8] {
+    let said = req.peek("X-Forwarded-Proto");
+    said.split(|&c| c == b',')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+}
+
 /// Whether the first value of the request's `X-Forwarded-Proto` is `https`.
 pub(crate) fn forwarded_https(req: &InboundRequest) -> bool {
-    req.peek("X-Forwarded-Proto")
-        .split(|&c| c == b',')
-        .next()
-        .is_some_and(|first| first.trim_ascii().eq_ignore_ascii_case(b"https"))
+    forwarded_proto_value(req).eq_ignore_ascii_case(b"https")
 }
 
 /// The scheme of the request: HTTPS when the agent ended TLS, else when `X-Forwarded-Proto` says
@@ -140,6 +146,17 @@ pub(crate) fn forwarded_https(req: &InboundRequest) -> bool {
 /// of the two keys that a real one chooses too.
 pub(crate) fn is_https(req: &InboundRequest) -> bool {
     req.tls.is_some() || forwarded_https(req)
+}
+
+/// Whether the visit is known to have come over plain HTTP. A trusted proxy has to say `http`:
+/// when it says nothing the scheme is not known. From any other peer the connection says it, and
+/// the header only counts when it says `https`.
+pub(crate) fn is_plain_http(req: &InboundRequest, trusted: bool) -> bool {
+    if trusted {
+        forwarded_proto_value(req).eq_ignore_ascii_case(b"http")
+    } else {
+        !is_https(req)
+    }
 }
 
 /// What the application is told in `X-Forwarded-Proto`: `https` when the agent ended TLS, a
@@ -237,8 +254,8 @@ pub(crate) fn variant(
     out
 }
 
-/// The values of every line of the request header `name` (lower case), joined with a comma. The
-/// four headers the request keeps apart are read from where it keeps them.
+/// The values of every line of the request header `name` in any spelling, joined with a comma.
+/// The headers the request keeps apart are read from where it keeps them too.
 pub(crate) fn request_header_values(req: &InboundRequest, name: &[u8]) -> Vec<u8> {
     let single: Option<&[u8]> = match name {
         b"host" => Some(&req.host_header_value),
@@ -246,12 +263,10 @@ pub(crate) fn request_header_values(req: &InboundRequest, name: &[u8]) -> Vec<u8
         b"user-agent" => Some(&req.user_agent),
         _ => None,
     };
-    if let Some(value) = single {
-        return value.to_vec();
-    }
-    let mut out = Vec::new();
+    let mut out = single.map_or(Vec::new(), <[u8]>::to_vec);
+    let want = normalized(name);
     for (line, value) in &req.lines {
-        if line.eq_ignore_ascii_case(name) {
+        if same_name(line, &want) && (single.is_none() || !line.eq_ignore_ascii_case(name)) {
             if !out.is_empty() {
                 out.extend_from_slice(b", ");
             }
@@ -366,6 +381,14 @@ mod tests {
             "Forwarded",
             "Front-End-Https",
             "X-Url-Scheme",
+            "X-Scheme",
+            "X-Script-Name",
+            "x_script_name",
+            "X-Backend-Host",
+            "X-Real-Host",
+            "X-Request-Uri",
+            "X-Proxy-Url",
+            "X-HTTP-Host-Override",
         ] {
             assert!(unkeyed_input(name.as_bytes()), "{name}");
         }
@@ -390,7 +413,7 @@ mod tests {
         assert!(same_name(b"", b""));
         assert!(!same_name(b"x-forwarded-hos", b"x-forwarded-host"));
         assert!(!same_name(b"x-forwarded-hostt", b"x-forwarded-host"));
-        assert!(!same_name(b"x.forwarded.host", b"x-forwarded-host"));
+        assert!(same_name(b"x.forwarded host", b"x-forwarded-host"));
         assert!(!same_name(
             "x-forwarded-h\u{f6}st".as_bytes(),
             b"x-forwarded-host"
@@ -456,6 +479,44 @@ mod tests {
         }));
         assert!(is_https(&tls), "TLS ended here, whatever a header says");
         assert!(!forwarded_https(&tls));
+    }
+
+    #[test]
+    fn a_visit_is_known_to_be_plain_from_a_trusted_proxys_word_or_the_connection() {
+        let said = |headers: &str| request(headers);
+        let over_tls = |headers: &str| {
+            let mut req = request(headers);
+            req.tls = Some(std::sync::Arc::new(crate::request::TlsClient {
+                server_name: "app.test".into(),
+                ja4: None,
+            }));
+            req
+        };
+        for (headers, plain) in [
+            ("X-Forwarded-Proto: http\r\n", true),
+            ("X-Forwarded-Proto: HTTP, https\r\n", true),
+            ("X-Forwarded-Proto: https, http\r\n", false),
+            ("X-Forwarded-Proto: ftp\r\n", false),
+            ("X-Forwarded-Proto: \r\n", false),
+            ("X-Forwarded-Ssl: off\r\n", false),
+            ("", false),
+        ] {
+            assert_eq!(is_plain_http(&said(headers), true), plain, "{headers:?}");
+            assert_eq!(
+                is_plain_http(&over_tls(headers), true),
+                plain,
+                "{headers:?}"
+            );
+        }
+        for (headers, plain) in [
+            ("", true),
+            ("X-Forwarded-Proto: http\r\n", true),
+            ("X-Forwarded-Proto: https\r\n", false),
+            ("X-Forwarded-Proto: https, http\r\n", false),
+        ] {
+            assert_eq!(is_plain_http(&said(headers), false), plain, "{headers:?}");
+            assert!(!is_plain_http(&over_tls(headers), false), "{headers:?}");
+        }
     }
 
     #[test]
@@ -544,6 +605,12 @@ mod tests {
             b"App.Test:80".to_vec()
         );
         assert_eq!(request_header_values(&req, b"missing"), Vec::<u8>::new());
+        let spelled =
+            request("Accept-Language: id\r\nAccept_Language: en\r\nAccept.Language: de\r\n");
+        assert_eq!(
+            request_header_values(&spelled, b"accept-language"),
+            b"id, en, de".to_vec()
+        );
     }
 
     #[test]
@@ -560,6 +627,10 @@ mod tests {
             ]
         );
         assert_eq!(keyed_inputs(&request("")).unwrap(), Vec::new());
+        assert_eq!(
+            keyed_inputs(&request("X.Forwarded.Prefix: /a\r\n")).unwrap(),
+            vec![(b"x-forwarded-prefix".to_vec(), b"/a".to_vec())]
+        );
         let fat = request(&format!("X-Original-URL: {}\r\n", "a".repeat(300)));
         assert!(keyed_inputs(&fat).is_none());
         let fits = request(&format!("X-Original-URL: {}\r\n", "a".repeat(200)));

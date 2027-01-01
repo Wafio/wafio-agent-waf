@@ -1217,7 +1217,7 @@ path size over: block/body_limit cats=["BodyLimit"] msg="Request body exceeds pa
 path size equal: allow/semantic msg="semantic clean" detail="" source=""
 path size elsewhere: allow/semantic msg="semantic clean" detail="" source=""
 path block defaults: block/policy cats=["PathBlock"] msg="Path not allowed" detail="" source="path:/admin" status=403
-path block custom: block/policy cats=["PathBlock"] msg="gone for good" detail="" source="path:/gone" status=451
+path block custom: block/policy cats=["PathBlock"] msg="gone for good" detail="gone for good" source="path:/gone" status=451
 path block on the script: block/policy cats=["PathBlock"] msg="Path not allowed" detail="" source="path:/folder/index.php" status=404
 path rate first: allow/semantic msg="semantic clean" detail="" source=""
 path rate second: block/policy cats=["PathRateLimit"] msg="Rate limit exceeded for this path" detail="" source="path:/rl/deep" status=429
@@ -1351,3 +1351,64 @@ tuning rule named on a weak detection: block/custom_rule score=115 cats=["OpenRe
 tuning rule with no verdict: allow/semantic msg="Request allowed." detail="" source=""
 path tuning named on a script block: block/custom_rule msg="custom_script_rule:r1" detail="" source="" off=["xss"]
 "####;
+
+/// What a script, the file scan and a rule see of a header that came as a trailer line only.
+#[test]
+fn a_trailer_line_is_read_as_one_only() {
+    /// Blocks a request without `x-tenant` or with `x-bad`, and allows one with `x-key`.
+    struct Reads;
+    impl ScriptRunner for Reads {
+        fn run_script_rules(&self, ctx: &RequestRuleContext, _: ScriptBudget) -> ScriptResult {
+            let has = |name: &[u8]| ctx.headers.iter().any(|(n, _)| n == name);
+            match () {
+                _ if !has(b"x-tenant") || has(b"x-bad") => script_says("block"),
+                _ if has(b"x-key") => script_says("allow"),
+                _ => ScriptResult::default(),
+            }
+        }
+    }
+    wafio_engine_api::install(&MarkedEngine);
+    let bots = r#"{"bot_protection":{"enabled":true,"mode":"score",
+        "score_threshold":1,"ua_blocklist":["evilbot"]}}"#;
+    let mut cfg = with_script(config(bots), ScriptResult::default(), false);
+    cfg.script_runner = Some(Arc::new(Reads));
+    let sent = |agent: &str, head: &[&str], trailers: &[&str]| {
+        let mut r = post("/t", "");
+        r.user_agent = agent.into();
+        r.content_type = b"multipart/form-data; boundary=b".to_vec();
+        for name in head.iter().chain(trailers) {
+            let values = r.headers.entry(name.as_bytes().to_vec()).or_default();
+            values.push(b"v".to_vec());
+        }
+        r.trailers = trailers
+            .iter()
+            .map(|n| (n.as_bytes().to_vec(), b"v".to_vec()))
+            .collect();
+        analyze(&r, &cfg).action
+    };
+    assert_eq!(sent("tool", &["X-Tenant"], &[]), "allow");
+    assert_eq!(sent("tool", &[], &["X-Tenant"]), "block");
+    assert_eq!(sent("tool", &["X-Tenant"], &["X-Bad"]), "block");
+    // A script allows past the bot score on a header line, not on a trailer line.
+    assert_eq!(sent("evilbot", &["X-Tenant"], &[]), "block");
+    assert_eq!(sent("evilbot", &["X-Tenant", "X-Key"], &[]), "allow");
+    assert_eq!(sent("evilbot", &["X-Tenant"], &["X-Key"]), "block");
+}
+
+/// The file scan goes by the `Content-Encoding` the application reads the body with.
+#[test]
+fn a_trailer_line_does_not_turn_the_file_scan_off() {
+    let cfg = config(r#"{"content_scan":{"enabled":true,"mode":"block","scan_raw_body":true}}"#);
+    let scanned = |trailer: bool| {
+        let mut r = post("/upload", "abc");
+        r.body_size = 3;
+        let name = b"Content-Encoding".to_vec();
+        r.headers.insert(name.clone(), vec![b"gzip".to_vec()]);
+        if trailer {
+            r.trailers = vec![(name, b"gzip".to_vec())];
+        }
+        String::from_utf8_lossy(&analyze(&r, &cfg).match_detail).into_owned()
+    };
+    assert!(scanned(false).contains("unsupported_content_encoding"));
+    assert!(!scanned(true).contains("unsupported_content_encoding"));
+}

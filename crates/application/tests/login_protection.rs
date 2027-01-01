@@ -555,3 +555,224 @@ fn scope_and_unblock() {
         &cfg
     )));
 }
+
+/// The body of one attempt.
+type Body<'a> = &'a dyn Fn(usize) -> String;
+
+#[test]
+fn json_login_under_a_multipart_type() {
+    const TYPED: &str = "multipart/form-data; boundary=x";
+    const PART: &str = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--x--\r\n";
+    let login = |i: usize| format!(r#"{{"username":"victim","password":"pw{i}"}}"#);
+    let sent = |ct: &str, body: String, i: usize| {
+        request("POST", "/login", ct, body.as_bytes(), &rotating_ip(i))
+    };
+    let cases: [(&str, &str, Body); 4] = [
+        ("before the closing delimiter", TYPED, &|i| {
+            format!("{}\r\n--x--", login(i))
+        }),
+        ("before a part", TYPED, &|i| {
+            format!("{}\r\n{PART}", login(i))
+        }),
+        ("after the closing delimiter", TYPED, &|i| {
+            format!("{PART}{}", login(i))
+        }),
+        ("no boundary", "multipart/form-data", &login),
+    ];
+    for (name, ct, body) in cases {
+        want_baseline(name, &login_config("username", false), |i| {
+            sent(ct, body(i), i)
+        });
+    }
+    // A part that names the identifier too makes it two identifiers.
+    want_path_wide(
+        "beside a part with another name",
+        &login_config("username", false),
+        |i| {
+            let part = format!(
+                "--x\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nother{i}\r\n--x--\r\n"
+            );
+            sent(TYPED, format!("{}\r\n{part}", login(i)), i)
+        },
+    );
+}
+
+#[test]
+fn a_login_outside_the_parts_of_a_second_boundary_is_counted() {
+    // Werkzeug stops this unquoted boundary at the blank, so it takes `b` where others take `b x`.
+    let ct = "multipart/form-data; boundary=b x";
+    want_baseline("second boundary", &login_config("username", false), |i| {
+        let body = format!(
+            "--b x\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n\r\n--b--\r\n&username=victim&password=pw{i}\r\n--b x--"
+        );
+        request("POST", "/login", ct, body.as_bytes(), &rotating_ip(i))
+    });
+}
+
+#[test]
+fn a_boundary_followed_by_a_blank_does_not_make_the_whole_body_a_form() {
+    // PHP keeps the blank before `;` in its boundary, and finds no delimiter line with it.
+    let ct = "multipart/form-data; boundary=X ; charset=UTF-8";
+    let cfg = login_config("name", false);
+    let (_, blocked) = run(&cfg, 10, |i| {
+        let body = format!(
+            "--X\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nuser{i}\r\n--X--\r\n"
+        );
+        request("POST", "/login", ct, body.as_bytes(), FIXED_IP)
+    });
+    assert_eq!(blocked, 0, "ten people behind one address, one login each");
+}
+
+#[test]
+fn login_written_in_utf16_or_utf32() {
+    let units16 =
+        |s: &str, f: fn(u16) -> [u8; 2]| s.encode_utf16().flat_map(f).collect::<Vec<u8>>();
+    let units32 =
+        |s: &str, f: fn(u32) -> [u8; 4]| s.chars().flat_map(|c| f(c as u32)).collect::<Vec<u8>>();
+    type Encode<'a> = &'a dyn Fn(&str) -> Vec<u8>;
+    let cases: [(&str, Encode); 6] = [
+        ("UTF-16 LE, byte order mark", &|s| {
+            units16(&format!("\u{feff}{s}"), u16::to_le_bytes)
+        }),
+        ("UTF-16 BE, byte order mark", &|s| {
+            units16(&format!("\u{feff}{s}"), u16::to_be_bytes)
+        }),
+        ("UTF-16 LE", &|s| units16(s, u16::to_le_bytes)),
+        ("UTF-16 BE", &|s| units16(s, u16::to_be_bytes)),
+        ("UTF-32 LE, byte order mark", &|s| {
+            units32(&format!("\u{feff}{s}"), u32::to_le_bytes)
+        }),
+        ("UTF-32 BE", &|s| units32(s, u32::to_be_bytes)),
+    ];
+    for (name, encode) in cases {
+        want_baseline(name, &login_config("username", false), |i| {
+            let body = encode(&format!(r#"{{"username":"victim","password":"pw{i}"}}"#));
+            request("POST", "/login", "application/json", &body, &rotating_ip(i))
+        });
+    }
+}
+
+#[test]
+fn a_lockout_or_window_of_any_length_is_counted() {
+    for (window, lockout) in [(i64::MAX, 300), (60, i64::MAX), (i64::MAX, i64::MAX)] {
+        let cfg = login_config_with("username", false, |e| {
+            let lp = e.login_protection.as_mut().unwrap();
+            (lp.window_sec, lp.lockout_sec) = (window, lockout);
+        })
+        .0;
+        want_baseline(&format!("{window} {lockout}"), &cfg, |i| {
+            form("/login", "username=admin&password=x", &rotating_ip(i))
+        });
+    }
+    // Two identifiers: the path-wide limit is a multiple of the attempt limit.
+    let cfg = login_config_with("username", false, |e| {
+        e.login_protection.as_mut().unwrap().max_attempts = i64::MAX;
+    })
+    .0;
+    assert_eq!(
+        run(&cfg, 3, |_| form(
+            "/login",
+            "username=a&username=b",
+            FIXED_IP
+        )),
+        (0, 0)
+    );
+}
+
+#[test]
+fn a_locked_address_makes_no_new_counters() {
+    let (cfg, store) = login_config_with("username", true, |_| {});
+    let attempt = |name: &str, remote: &str| {
+        analyze(
+            &form("/login", &format!("username={name}&password=x"), remote),
+            &cfg,
+        )
+    };
+    for _ in 0..=LOGIN_MAX {
+        attempt("admin", FIXED_IP);
+    }
+    let held = store.len();
+    for i in 0..50 {
+        let r = attempt(&format!("user{i}"), FIXED_IP);
+        assert!(is_login_block(&r), "{r:?}");
+    }
+    assert_eq!(store.len(), held);
+    // Another address still has every attempt at a name the locked one asked for.
+    want_baseline("user0 from elsewhere", &cfg, |i| {
+        form("/login", "username=user0&password=x", &rotating_ip(i))
+    });
+}
+
+#[test]
+fn a_post_that_logs_in_is_told_from_one_that_does_not() {
+    let attempt =
+        |cfg: &AnalyzeConfig, req: IncomingRequest| wafio_application::login_attempt(&req, cfg);
+    let open = path_config(Vec::new()).0;
+    for req in [
+        form("/session", "user=ana&password=x", FIXED_IP),
+        json(
+            "/session",
+            r#"{"user":{"email":"ana@app.test","password":"x"}}"#,
+            FIXED_IP,
+        ),
+        multipart("/session", FIXED_IP, &[("username", "ana"), ("pwd", "x")]),
+    ] {
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        assert!(attempt(&open, req).is_some_and(|a| !a.is_empty()), "{body}");
+    }
+    // A password nobody is named with: a login all the same.
+    assert_eq!(
+        attempt(&open, form("/session", "password=x", FIXED_IP)),
+        Some(Vec::new())
+    );
+    let mut read = form("/session?user=ana&password=x", "", FIXED_IP);
+    read.method = "GET".into();
+    for req in [
+        form("/comment", "text=the+password", FIXED_IP),
+        form("/search", "q=ana", FIXED_IP),
+        read,
+    ] {
+        assert_eq!(attempt(&open, req), None);
+    }
+
+    // A path with login protection says it itself, whatever the fields are called.
+    let protected = login_config("member", true);
+    let member = |name: &str| {
+        let body = format!("member={name}&pin=1");
+        attempt(&protected, form("/login", &body, FIXED_IP))
+    };
+    assert!(member("ana").is_some_and(|a| !a.is_empty()));
+    assert_ne!(member("ana"), member("bo"));
+    assert_eq!(
+        attempt(&protected, form("/other", "member=ana&pin=1", FIXED_IP)),
+        None
+    );
+}
+
+/// The count of the accounts a client tries goes by every value of every field that can name one.
+#[test]
+fn a_change_in_any_account_field_makes_another_name() {
+    let open = path_config(Vec::new()).0;
+    let mark = |body: &str| {
+        let req = form("/session", &format!("{body}&password=x"), FIXED_IP);
+        wafio_application::login_attempt(&req, &open).unwrap()
+    };
+    assert_eq!(mark("email=ana@app.test"), mark("email=ana@app.test"));
+    assert_ne!(mark("email=ana@app.test"), mark("email=bo@app.test"));
+    // Beside a field that stays the same, in a field sent twice and after two other values.
+    for same in [
+        "username=x&email=",
+        "email=x&email=",
+        "email=p&email=q&email=",
+    ] {
+        let of = |name: &str| mark(&format!("{same}{name}"));
+        assert_ne!(of("ana"), of("bo"), "{same}");
+    }
+    assert_ne!(mark("user=ana"), mark("login=ana"));
+    // More values than are read: the body tells the posts apart.
+    let many = "email=p&".repeat(70);
+    assert_ne!(
+        mark(&format!("{many}email=ana")),
+        mark(&format!("{many}email=bo"))
+    );
+}

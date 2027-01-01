@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use pingora::listeners::tls::Acceptor;
@@ -16,16 +17,20 @@ use pingora::tls::sign::CertifiedKey;
 use pingora::tls::{ClientHello, ResolvesServerCert};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
+use wafio_domain::ProxyConfig;
+use wafio_domain::ip_address::IpAddress;
 
 use crate::cert_store::{ACME_TLS_ALPN, BookChange, CertBook, server_config};
 use crate::client_hello;
 use crate::config::{Route, TlsSite};
+use crate::connections::Place;
 use crate::head_parser::UriParts;
 use crate::proxy::Shared;
 use crate::redirect::https_location;
 use crate::request::TlsClient;
 use crate::response::OutboundResponse;
 use crate::route::{HeadLimits, RouteApp, Site, serve_connection};
+use crate::spool::once_a_minute;
 use crate::upstream::ms;
 
 /// One deadline for reading the first TLS record and finishing the handshake.
@@ -145,9 +150,48 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
+/// Why a connection of an HTTPS listener ended without a handshake.
+#[derive(Clone, Copy)]
+pub(crate) enum NoHandshake {
+    /// The client closed or reset it before its first record was complete.
+    ClientGone,
+    /// Not finished within the handshake timeout.
+    TooSlow,
+    /// No TLS, no certificate for the name, or no protocol or cipher in common.
+    Refused,
+    /// Past the connection limit of the listener.
+    TooMany,
+}
+
+/// The connections that ended without a handshake since the last log line about them, by
+/// [`NoHandshake`]. Only counts are logged, once a minute at most: anyone can cause these.
+#[derive(Default)]
+struct NoHandshakes {
+    counts: [AtomicU64; 4],
+    logged: Mutex<Option<std::time::Instant>>,
+}
+
+impl NoHandshakes {
+    /// Counts one, and gives the line to log when one is due.
+    fn count(&self, why: NoHandshake) -> Option<String> {
+        self.counts[why as usize].fetch_add(1, Ordering::Relaxed);
+        if !once_a_minute(&self.logged) {
+            return None;
+        }
+        let [gone, slow, refused, many] =
+            std::array::from_fn(|i| self.counts[i].swap(0, Ordering::Relaxed));
+        Some(format!(
+            "HTTPS connections that ended without a TLS handshake since the last such line: \
+             closed by the client {gone}, too slow {slow}, handshake refused {refused}, \
+             over the connection limit {many}"
+        ))
+    }
+}
+
 /// One HTTPS listener: the apps behind its host names and the handshake that picks their
 /// certificates from the book.
 pub(crate) struct TlsListener {
+    no_handshakes: NoHandshakes,
     sites: Arc<RwLock<Sites>>,
     book: Arc<CertBook>,
     acceptor: Acceptor,
@@ -161,6 +205,7 @@ impl TlsListener {
             book: shared.book.clone(),
         });
         TlsListener {
+            no_handshakes: NoHandshakes::default(),
             acceptor: Acceptor::from_server_config(server_config(resolver)),
             sites,
             book: shared.book.clone(),
@@ -175,6 +220,25 @@ impl TlsListener {
             Sites::build(Some(&current), sites, shared)
         };
         *self.sites.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    /// Counts a connection that ended without a handshake, and logs the counts when due.
+    pub(crate) fn note_no_handshake(&self, why: NoHandshake) {
+        if let Some(line) = self.no_handshakes.count(why) {
+            tracing::info!("{line}");
+        }
+    }
+
+    /// Whether every app on the listener, and there is one, lets `peer` name the client.
+    pub(crate) fn trusts(&self, peer: &IpAddress) -> bool {
+        let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
+        !sites.apps.is_empty()
+            && sites.apps.iter().all(|a| {
+                a.app
+                    .route()
+                    .proxy_config
+                    .may_supply_forwarded_headers(peer)
+            })
     }
 
     fn limits(&self) -> HeadLimits {
@@ -210,7 +274,10 @@ impl TlsListener {
     /// fits its name, or it was a TLS-ALPN-01 validation, which ends with the handshake. The flag
     /// says that the app had only its placeholder before or after the handshake.
     async fn handshake(&self, mut stream: TcpStream) -> Option<(Stream, TlsClient, bool)> {
-        let record = client_hello::read_first_record(&mut stream).await.ok()?;
+        let Ok(record) = client_hello::read_first_record(&mut stream).await else {
+            self.note_no_handshake(NoHandshake::ClientGone);
+            return None;
+        };
         let hello = client_hello::parse(&record);
         stream.rewind(&record);
         drop(record);
@@ -225,6 +292,7 @@ impl TlsListener {
             Ok(tls) => tls,
             Err(e) => {
                 tracing::debug!("TLS handshake failed: {e}");
+                self.note_no_handshake(NoHandshake::Refused);
                 return None;
             }
         };
@@ -264,23 +332,30 @@ pub(crate) fn prepare_certificates(
 
 /// An accepted connection of an HTTPS listener: the handshake, then the HTTP/1 loop. A failed
 /// handshake, or one not finished within `handshake_timeout`, closes the connection without an
-/// answer.
+/// answer and is counted.
 pub(crate) async fn serve_tls(
     listener: Arc<TlsListener>,
     stream: TcpStream,
     stop: ShutdownWatch,
     handshake_timeout: Duration,
+    place: Arc<Place>,
 ) {
-    let handshake = tokio::time::timeout(handshake_timeout, listener.handshake(stream));
-    let Ok(Some((stream, client, placeholder))) = handshake.await else {
-        return;
+    let done = tokio::select! {
+        biased;
+        () = place.ended() => return,
+        done = tokio::time::timeout(handshake_timeout, listener.handshake(stream)) => done,
+    };
+    let (stream, client, placeholder) = match done {
+        Ok(Some(done)) => done,
+        Ok(None) => return,
+        Err(_) => return listener.note_no_handshake(NoHandshake::TooSlow),
     };
     let site = TlsConn {
         listener,
         client: Arc::new(client),
         placeholder,
     };
-    serve_connection(site, stream, stop).await;
+    serve_connection(site, stream, stop, place).await;
 }
 
 struct TlsConn {
@@ -397,6 +472,8 @@ pub struct RedirectTarget {
 /// The host names a plain listener sends to HTTPS, with the target of each.
 pub(crate) struct RedirectTable {
     hosts: RwLock<HashMap<String, RedirectTarget>>,
+    /// The proxy settings of the apps of those hosts.
+    proxies: RwLock<Vec<ProxyConfig>>,
     book: Arc<CertBook>,
 }
 
@@ -407,8 +484,18 @@ impl RedirectTable {
     ) -> RedirectTable {
         RedirectTable {
             hosts: RwLock::new(hosts),
+            proxies: RwLock::default(),
             book,
         }
+    }
+
+    pub(crate) fn set_trusted(&self, proxies: Vec<ProxyConfig>) {
+        *self.proxies.write().unwrap_or_else(PoisonError::into_inner) = proxies;
+    }
+
+    pub(crate) fn trusts(&self, peer: &IpAddress) -> bool {
+        let proxies = self.proxies.read().unwrap_or_else(PoisonError::into_inner);
+        !proxies.is_empty() && proxies.iter().all(|p| p.may_supply_forwarded_headers(peer))
     }
 
     pub(crate) fn set(&self, hosts: HashMap<String, RedirectTarget>) {
@@ -455,9 +542,9 @@ mod tests {
 
     fn parts(host: &str, uri: &str) -> UriParts {
         UriParts {
+            absolute: false,
             host: host.as_bytes().to_vec(),
             uri: uri.as_bytes().to_vec(),
-            user: None,
         }
     }
 
@@ -471,6 +558,35 @@ mod tests {
             key: a_key(dir, name),
             placeholder: false,
         })
+    }
+
+    #[test]
+    fn connections_without_a_handshake_are_counted_by_reason_and_logged_once_a_minute() {
+        let seen = NoHandshakes::default();
+        let first = seen
+            .count(NoHandshake::TooSlow)
+            .expect("the first is logged");
+        assert!(first.ends_with(
+            "closed by the client 0, too slow 1, handshake refused 0, over the connection limit 0"
+        ));
+        for why in [
+            NoHandshake::ClientGone,
+            NoHandshake::ClientGone,
+            NoHandshake::Refused,
+        ] {
+            assert_eq!(seen.count(why), None);
+        }
+        // A minute later the next one logs all of them, and the counts start again.
+        *seen.logged.lock().unwrap() = None;
+        let next = seen.count(NoHandshake::TooMany).unwrap();
+        assert!(next.ends_with(
+            "closed by the client 2, too slow 0, handshake refused 1, over the connection limit 1"
+        ));
+        *seen.logged.lock().unwrap() = None;
+        let last = seen.count(NoHandshake::Refused).unwrap();
+        assert!(last.ends_with(
+            "closed by the client 0, too slow 0, handshake refused 1, over the connection limit 0"
+        ));
     }
 
     #[test]

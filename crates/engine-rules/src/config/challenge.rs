@@ -38,6 +38,10 @@ pub struct ChallengeConfig {
     pub custom_policy_block_xml: String,
     pub custom_geo_block_xml: String,
     pub custom_ip_rep_block_xml: String,
+    /// The HTTP status of the check page, 200 or 403.
+    pub page_status: i64,
+    /// While the app only monitors, the check records and answers nobody.
+    pub follow_mode: bool,
 }
 
 pub const CHALLENGE_TYPE_JS: &str = "js_challenge";
@@ -62,7 +66,7 @@ pub const DEFAULT_GOOD_BOT_AGENTS: [&str; 17] = [
     "MJ12bot",
 ];
 
-const CHALLENGE_FIELDS: [&str; 32] = [
+const CHALLENGE_FIELDS: [&str; 33] = [
     "enabled",
     "type",
     "site_key",
@@ -95,6 +99,7 @@ const CHALLENGE_FIELDS: [&str; 32] = [
     "custom_policy_block_xml",
     "custom_geo_block_xml",
     "custom_ip_rep_block_xml",
+    "follow_mode",
 ];
 
 fn challenge_str_field(c: &mut ChallengeConfig, i: usize) -> &mut String {
@@ -152,6 +157,7 @@ pub(super) fn decode_challenge(
                 11 => json_decode::boolean(d, v, &mut c.ip_rep_block_level1),
                 12 => json_decode::boolean(d, v, &mut c.ip_rep_block_level2),
                 13 => json_decode::strings(d, v, &mut c.good_bot_allowlist)?,
+                32 => json_decode::boolean(d, v, &mut c.follow_mode),
                 _ => json_decode::string(d, v, challenge_str_field(c, i)),
             }
             Ok(())

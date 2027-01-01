@@ -1,6 +1,7 @@
 //! A copy past its life: the question the cache asks the application to see whether it still
 //! holds, the headers a `304` brings, and the fetch in the background that makes a stale copy fresh.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,9 +11,9 @@ use wafio_domain::Headers;
 use super::format::{Loaded, StoredHead};
 use super::{Ask, Ctx, Old, Pending};
 use crate::config::Route;
+use crate::pipeline::Answered;
 use crate::response::OutboundResponse;
 use crate::spool::Payload;
-use crate::upstream::Forwarded;
 
 /// The headers that make a request conditional. The question of the cache replaces the visitor's.
 const CONDITIONALS: [&str; 5] = [
@@ -66,7 +67,13 @@ impl Validator {
 
     /// Makes the upstream request this one's question.
     pub fn apply_http(&self, head: &mut RequestHeader) {
-        for name in CONDITIONALS {
+        let held: Vec<_> = head
+            .headers
+            .keys()
+            .filter(|name| conditional(name.as_str().as_bytes()))
+            .cloned()
+            .collect();
+        for name in &held {
             head.remove_header(name);
         }
         // A value http refuses is left out: the request goes as a plain one.
@@ -80,11 +87,7 @@ impl Validator {
 
     /// The same for the header map a FastCGI request is made from.
     pub fn apply_map(&self, headers: &mut Headers) {
-        headers.retain(|name, _| {
-            !CONDITIONALS
-                .iter()
-                .any(|c| name.eq_ignore_ascii_case(c.as_bytes()))
-        });
+        headers.retain(|name, _| !conditional(name));
         if let Some(tag) = &self.etag {
             headers.insert(b"If-None-Match".to_vec(), vec![tag.clone()]);
         }
@@ -92,6 +95,14 @@ impl Validator {
             headers.insert(b"If-Modified-Since".to_vec(), vec![date.clone()]);
         }
     }
+}
+
+/// Whether `name` is one of [`CONDITIONALS`] in any spelling an application reads as it.
+fn conditional(name: &[u8]) -> bool {
+    let name = crate::upstream::dashed(name);
+    CONDITIONALS
+        .iter()
+        .any(|c| name.eq_ignore_ascii_case(c.as_bytes()))
 }
 
 /// The copy's head with the headers a `304` brought in place of the ones of the same name, and the
@@ -147,10 +158,18 @@ pub(super) fn limit(route: &Route) -> Duration {
     }
 }
 
+/// The most refreshes one app runs at once: an eighth of its connections to a backend, 16 at most,
+/// so that stale copies do not take the connections of the pages that are waited for.
+pub(super) fn at_once(route: &Route) -> usize {
+    usize::try_from(route.proxy_config.max_conns / 8)
+        .unwrap_or(0)
+        .clamp(1, 16)
+}
+
 /// Fetches the page again behind the visitor who was sent the stale copy. `guard` is the fill
 /// lock, so there is one fetch at a time for a key; the copy stays as it was when the application
 /// fails, answers in pieces or does not answer within [`limit`], which frees the lock.
-pub(super) fn spawn(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard) {
+pub(super) fn spawn(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard, slot: Arc<()>) {
     let shared = cx.shared.clone();
     let route = cx.route.clone();
     let req = cx.req.clone();
@@ -159,6 +178,7 @@ pub(super) fn spawn(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard) 
     let ask = ask.clone();
     let limit = limit(&route);
     tokio::spawn(async move {
+        let _slot = slot;
         let cx = Ctx {
             shared: &shared,
             route: &route,
@@ -189,7 +209,7 @@ async fn run(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard) {
         old: Some(old),
     };
     match sent {
-        Ok(Forwarded::Whole(mut resp)) => {
+        Ok(Answered::Whole(mut resp)) => {
             if resp.status == 304 && pending.validator().is_some() {
                 let _ = super::revalidated(cx, ask, &mut pending, &resp);
                 return;
@@ -207,7 +227,7 @@ async fn run(cx: &Ctx<'_>, ask: &Ask, old: Old, guard: super::FillGuard) {
                 pending.take_guard(),
             );
         }
-        Ok(Forwarded::Stream(_)) => super::note_streamed(cx.route, ask),
+        Ok(Answered::Stream(_)) => super::note_streamed(cx.route, ask),
         Err((kind, why)) => {
             tracing::debug!(
                 "[cache] app={} the copy was not refreshed: {kind}{why}",
@@ -239,9 +259,30 @@ mod tests {
                     .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
                     .collect(),
             },
-            body: b"body".to_vec(),
+            body: b"body"[..].into(),
             size: 0,
         }
+    }
+
+    #[test]
+    fn a_question_replaces_the_conditions_of_the_visitor_in_every_spelling() {
+        let v = Validator {
+            etag: Some(b"\"v2\"".to_vec()),
+            last_modified: None,
+        };
+        let spelled = ["If_None_Match", "If.Modified.Since", "if-match"];
+        let mut head = RequestHeader::build("GET", b"/a", None).unwrap();
+        let mut map = Headers::default();
+        for name in spelled {
+            head.append_header(name, "\"v1\"").unwrap();
+            map.insert(name.as_bytes().to_vec(), vec![b"\"v1\"".to_vec()]);
+        }
+        v.apply_http(&mut head);
+        v.apply_map(&mut map);
+        let names: Vec<_> = head.headers.keys().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["if-none-match"]);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&b"If-None-Match"[..]));
     }
 
     #[test]

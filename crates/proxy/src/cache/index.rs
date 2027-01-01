@@ -1,9 +1,12 @@
 //! The in-memory index of one app's stored answers: what is on disk (by the SHA-256 that names the
 //! file), which `Vary` names each primary key leads to, the copies that are also held in memory,
 //! and the two segmented LRUs (disk and memory) that decide what goes when a limit is passed.
+//! What the index itself holds has a limit too ([`INDEX_BYTES_MAX`]), and the indexes of all apps
+//! share a [`Pool`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::format::{Loaded, Times};
 use super::key::{FileId, PrimaryId, parse_primary};
@@ -13,6 +16,14 @@ use crate::response::OutboundResponse;
 
 /// The most entries an app's index holds; the oldest go past it.
 pub(crate) const MAX_ENTRIES: usize = 200_000;
+/// The most bytes an app's index holds, as [`Index::index_bytes`] counts them; the oldest entries
+/// go past it. [`MAX_ENTRIES`] entries fit when their host, target and `Vary` names average 300
+/// bytes, so only long addresses bring it into play.
+pub(crate) const INDEX_BYTES_MAX: u64 = 192 << 20;
+/// What an entry takes in the maps and the LRU, its host, target and `Vary` names left out.
+const ENTRY_WEIGHT: u64 = 700;
+/// What a `Vary` name takes besides its bytes.
+const NAME_WEIGHT: u64 = 40;
 /// The biggest copy the memory tier holds.
 pub(crate) const MEMORY_COPY_MAX: u64 = 256 << 10;
 /// The biggest answer of a static file the memory tier holds.
@@ -40,6 +51,13 @@ struct Primary {
 /// The host and the request target of a primary key.
 type Address = (Box<[u8]>, Box<[u8]>);
 
+/// The bytes a primary key holds that grow with the request and the answer.
+fn held_by(address: Option<&Address>, names: &[Vec<u8>]) -> u64 {
+    let address = address.map_or(0, |(host, target)| host.len() + target.len());
+    let names: u64 = names.iter().map(|n| n.len() as u64 + NAME_WEIGHT).sum();
+    address as u64 + names
+}
+
 /// An entry a request found.
 pub(crate) struct Found {
     pub id: FileId,
@@ -54,6 +72,21 @@ pub(crate) struct Found {
     pub mem: Option<Arc<Loaded>>,
 }
 
+/// What the indexes of all apps may take together, and what they take.
+pub(crate) struct Pool {
+    pub limit: AtomicU64,
+    used: AtomicU64,
+}
+
+impl Default for Pool {
+    fn default() -> Pool {
+        Pool {
+            limit: AtomicU64::new(u64::MAX),
+            used: AtomicU64::new(0),
+        }
+    }
+}
+
 pub(crate) struct Index {
     entries: HashMap<FileId, Entry>,
     primaries: HashMap<PrimaryId, Primary>,
@@ -64,6 +97,14 @@ pub(crate) struct Index {
     mem: Slru<FileId>,
     disk_limit: u64,
     mem_limit: u64,
+    /// The sum of [`held_by`] over `primaries`.
+    held: u64,
+    bytes_limit: u64,
+    pool: Arc<Pool>,
+    /// What the index may hold of the pool whatever the others take.
+    part: u64,
+    /// What the index has counted into the pool.
+    counted: u64,
     /// Entries the limits pushed out, since the last [`Index::take_evicted`].
     evicted: u64,
 }
@@ -71,20 +112,73 @@ pub(crate) struct Index {
 impl Default for Index {
     /// No limit on disk until the settings are applied: what a scan finds stays until they are.
     fn default() -> Index {
-        Index {
-            entries: HashMap::new(),
-            primaries: HashMap::new(),
-            statics: HashMap::new(),
-            disk: Slru::default(),
-            mem: Slru::default(),
-            disk_limit: u64::MAX,
-            mem_limit: 0,
-            evicted: 0,
-        }
+        Index::bounded(INDEX_BYTES_MAX)
     }
 }
 
 impl Index {
+    /// An empty index that holds at most `bytes_limit` ([`INDEX_BYTES_MAX`] but in tests).
+    pub fn bounded(bytes_limit: u64) -> Index {
+        Index::sharing(bytes_limit, Arc::default())
+    }
+
+    /// [`Index::bounded`] that takes its bytes from `pool`.
+    pub fn sharing(bytes_limit: u64, pool: Arc<Pool>) -> Index {
+        Index {
+            entries: HashMap::new(),
+            primaries: HashMap::new(),
+            statics: HashMap::new(),
+            disk: Slru::sharing(bytes_limit),
+            mem: Slru::default(),
+            disk_limit: u64::MAX,
+            mem_limit: 0,
+            held: 0,
+            bytes_limit,
+            pool,
+            part: bytes_limit,
+            counted: 0,
+            evicted: 0,
+        }
+    }
+
+    /// Changes the part of the pool this index always has; the next [`Index::set_limits`] trims
+    /// to it.
+    pub fn set_part(&mut self, part: u64) {
+        self.part = part;
+    }
+
+    #[cfg(test)]
+    pub fn part(&self) -> u64 {
+        self.part
+    }
+
+    /// The most bytes this index may hold now: its part, or what the other indexes leave of the
+    /// pool when that is more, up to its own limit.
+    pub fn room(&self) -> u64 {
+        let used = self.pool.used.load(Ordering::Relaxed);
+        let others = used.saturating_sub(self.counted);
+        let left = self
+            .pool
+            .limit
+            .load(Ordering::Relaxed)
+            .saturating_sub(others);
+        left.max(self.part).min(self.bytes_limit)
+    }
+
+    /// Brings the pool up to date with what the index holds.
+    fn count(&mut self) {
+        let now = self.index_bytes();
+        // Wraps to a subtraction when the index has shrunk.
+        let change = now.wrapping_sub(self.counted);
+        self.pool.used.fetch_add(change, Ordering::Relaxed);
+        self.counted = now;
+    }
+
+    /// What the entries, their addresses and their `Vary` names take.
+    pub fn index_bytes(&self) -> u64 {
+        self.entries.len() as u64 * ENTRY_WEIGHT + self.held
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -123,12 +217,11 @@ impl Index {
 
     /// Forgets everything but the limits.
     pub fn clear(&mut self) {
-        let (disk_limit, mem_limit) = (self.disk_limit, self.mem_limit);
-        *self = Index {
-            disk_limit,
-            mem_limit,
-            ..Index::default()
-        };
+        let mut empty = Index::sharing(self.bytes_limit, self.pool.clone());
+        empty.disk_limit = self.disk_limit;
+        empty.mem_limit = self.mem_limit;
+        empty.part = self.part;
+        *self = empty;
     }
 
     /// Changes the limits. The files of the entries that no longer fit are returned, oldest
@@ -200,27 +293,27 @@ impl Index {
             .get(&primary)
             .is_some_and(|p| p.names != names)
         {
-            for old in self
-                .primaries
-                .remove(&primary)
-                .map(|p| p.ids)
-                .unwrap_or_default()
-            {
+            for old in self.take_primary(&primary) {
                 if self.remove_entry(&old) {
                     gone.push(old);
                 }
             }
         }
-        self.primaries
-            .entry(primary)
-            .or_insert_with(|| Primary {
+        let held = &mut self.held;
+        let kept = self.primaries.entry(primary).or_insert_with(|| {
+            let address =
+                parse_primary(primary_key).map(|(_, host, target)| (host.into(), target.into()));
+            *held += held_by(address.as_ref(), &names);
+            Primary {
                 names,
                 ids: Vec::new(),
-                address: parse_primary(primary_key)
-                    .map(|(_, host, target)| (host.into(), target.into())),
-            })
-            .ids
-            .push(id);
+                address,
+            }
+        });
+        kept.ids.push(id);
+        // What the entry takes of the index's two limits, bytes and count: the larger share.
+        let share = (ENTRY_WEIGHT + held_by(kept.address.as_ref(), &kept.names))
+            .max(self.bytes_limit / MAX_ENTRIES as u64);
         self.entries.insert(
             id,
             Entry {
@@ -231,17 +324,25 @@ impl Index {
                 mem: None,
             },
         );
-        self.disk.insert(id, size);
+        self.disk.insert_sharing(id, size, share);
         gone.extend(self.trim_disk());
         gone
     }
 
-    /// Deletes entries, the victim of the disk LRU first, until both limits hold. The entry just
-    /// stored is the newest of probation, so it goes only when nothing in probation is older: a
-    /// copy bigger than what the protected segment leaves does not push the protected copies out.
+    /// Deletes entries, the victim of the disk LRU first, until the limits of entries, of bytes on
+    /// disk and of bytes in the index hold. The entry just stored is the newest of probation, so it
+    /// goes only when nothing in probation is older: a copy bigger than what the protected segment
+    /// leaves does not push the protected copies out.
     fn trim_disk(&mut self) -> Vec<FileId> {
+        let room = self.room();
+        // A limit that shrank leaves the protected segment over its share until a key is touched.
+        self.disk.set_share_cap(room);
+        self.disk.demote(self.disk_limit);
         let mut gone = Vec::new();
-        while self.disk.bytes() > self.disk_limit || self.entries.len() > MAX_ENTRIES {
+        while self.disk.bytes() > self.disk_limit
+            || self.entries.len() > MAX_ENTRIES
+            || self.index_bytes() > room
+        {
             let Some(victim) = self.disk.victim() else {
                 break;
             };
@@ -249,6 +350,7 @@ impl Index {
             self.evicted += 1;
             gone.push(victim);
         }
+        self.count();
         gone
     }
 
@@ -285,17 +387,28 @@ impl Index {
         if let Some(p) = self.primaries.get_mut(&primary) {
             p.ids.retain(|i| i != id);
             if p.ids.is_empty() {
-                self.primaries.remove(&primary);
+                self.take_primary(&primary);
             }
         }
         self.remove_entry(id)
+    }
+
+    /// Forgets a primary key and returns the files of its variants.
+    fn take_primary(&mut self, primary: &PrimaryId) -> Vec<FileId> {
+        let Some(p) = self.primaries.remove(primary) else {
+            return Vec::new();
+        };
+        self.held -= held_by(p.address.as_ref(), &p.names);
+        p.ids
     }
 
     /// The entry and its place in both LRUs, not its primary key.
     fn remove_entry(&mut self, id: &FileId) -> bool {
         self.mem.remove(id);
         self.disk.remove(id);
-        self.entries.remove(id).is_some()
+        let removed = self.entries.remove(id).is_some();
+        self.count();
+        removed
     }
 
     /// Removes every entry of these primary keys (every variant of a URL in a bucket). Returns the
@@ -303,12 +416,7 @@ impl Index {
     pub fn drop_primaries(&mut self, primaries: &[PrimaryId]) -> Vec<FileId> {
         let mut gone = Vec::new();
         for primary in primaries {
-            for id in self
-                .primaries
-                .remove(primary)
-                .map(|p| p.ids)
-                .unwrap_or_default()
-            {
+            for id in self.take_primary(primary) {
                 if self.remove_entry(&id) {
                     gone.push(id);
                 }
@@ -403,6 +511,12 @@ impl Index {
     }
 }
 
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.pool.used.fetch_sub(self.counted, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,7 +543,7 @@ mod tests {
         Arc::new(Loaded {
             times: T,
             head: StoredHead::default(),
-            body: Vec::new(),
+            body: bytes::Bytes::new(),
             size,
         })
     }
@@ -748,5 +862,252 @@ mod tests {
         assert_eq!(both, want);
         ix.clear();
         assert_eq!(ix.len(), 0);
+    }
+
+    /// A target of a little over 4,000 bytes, another for each `n`.
+    fn long(n: u32) -> Vec<u8> {
+        format!("/m.css?{n}-{}", "q".repeat(4000)).into_bytes()
+    }
+
+    /// Stores an answer under the name its key gives it and asks for it twice.
+    fn asked_twice(ix: &mut Index, host: &[u8], target: &[u8]) {
+        use crate::cache::key::{Bucket, primary_key};
+        let key = primary_key(false, host, target, Bucket::Identity, &[]);
+        let (id, primary) = (file_id(&key, b""), primary_id(&key));
+        ix.insert(id, primary, &key, Vec::new(), 10, T);
+        for _ in 0..2 {
+            ix.find(&primary, &key, |_| Vec::new(), 150);
+        }
+    }
+
+    /// [`Index::index_bytes`] counted again from what is held.
+    fn counted(ix: &Index) -> u64 {
+        let held: u64 = ix
+            .primaries
+            .values()
+            .map(|p| held_by(p.address.as_ref(), &p.names))
+            .sum();
+        held + ix.len() as u64 * ENTRY_WEIGHT
+    }
+
+    #[test]
+    fn long_addresses_do_not_take_the_index_past_its_bytes() {
+        use crate::cache::purge::{Matcher, PurgeScope};
+        const LIMIT: u64 = 1 << 20;
+        let mut ix = Index::bounded(LIMIT);
+        let mut gone = 0;
+        for n in 0..2000 {
+            gone += at(&mut ix, n, b"a.test", &long(n)).len();
+            let addresses: usize = ix
+                .primaries
+                .values()
+                .filter_map(|p| p.address.as_ref())
+                .map(|(host, target)| host.len() + target.len())
+                .sum();
+            assert!(addresses as u64 + ix.len() as u64 * ENTRY_WEIGHT <= LIMIT);
+            assert_eq!(ix.index_bytes(), counted(&ix));
+        }
+        assert!(ix.len() > 100, "{}", ix.len());
+        assert_eq!(gone, 2000 - ix.len(), "every eviction returns its file");
+        assert_eq!(ix.take_evicted(), gone as u64);
+        assert!(ix.contains(&id(1999)) && !ix.contains(&id(0)));
+        let newest = String::from_utf8(long(1999)).unwrap();
+        let named = Matcher::new(PurgeScope::Url(&newest)).unwrap();
+        assert_eq!(ix.purge(&named), vec![id(1999)]);
+    }
+
+    #[test]
+    fn the_entry_limit_is_reached_first_with_addresses_of_300_bytes() {
+        const { assert!(MAX_ENTRIES as u64 * (ENTRY_WEIGHT + 300) <= INDEX_BYTES_MAX) }
+    }
+
+    #[test]
+    fn what_the_index_counts_goes_with_the_entries() {
+        use crate::cache::key::{Bucket, primary_key};
+        use crate::cache::purge::{Matcher, PurgeScope};
+        let mut ix = Index::default();
+        let key = primary_key(false, b"a.test", b"/p", Bucket::Identity, &[]);
+        let p = primary_id(&key);
+        let lang = vec![b"accept-language".to_vec()];
+        let one = ENTRY_WEIGHT + b"a.test/p".len() as u64;
+        // Two variants share the address and the names.
+        ix.insert(id(1), p, &key, lang.clone(), 10, T);
+        ix.insert(id(2), p, &key, lang, 10, T);
+        assert_eq!(ix.index_bytes(), one + ENTRY_WEIGHT + 15 + NAME_WEIGHT);
+        // Other names end both.
+        ix.insert(id(3), p, &key, vec![b"accept".to_vec()], 10, T);
+        assert_eq!(ix.index_bytes(), one + 6 + NAME_WEIGHT);
+        ix.remove(&id(3));
+        assert_eq!(ix.index_bytes(), 0);
+        ix.insert(id(1), p, &key, Vec::new(), 10, T);
+        ix.drop_primaries(&[p]);
+        assert_eq!(ix.index_bytes(), 0);
+        ix.insert(id(1), p, &key, Vec::new(), 10, T);
+        ix.purge(&Matcher::new(PurgeScope::App).unwrap());
+        assert_eq!(ix.index_bytes(), 0);
+        ix.insert(id(1), p, &key, Vec::new(), 10, T);
+        ix.evict_one();
+        assert_eq!(ix.index_bytes(), 0);
+        ix.insert(id(1), p, &key, Vec::new(), 10, T);
+        ix.clear();
+        assert_eq!(ix.index_bytes(), 0);
+    }
+
+    #[test]
+    fn an_index_takes_what_the_others_leave_of_the_pool_and_never_less_than_its_part() {
+        const POOL: u64 = 1 << 20;
+        let pool = Arc::new(Pool::default());
+        pool.limit.store(POOL, Ordering::Relaxed);
+        let app = || {
+            let mut ix = Index::sharing(INDEX_BYTES_MAX, pool.clone());
+            ix.set_part(POOL / 4);
+            ix
+        };
+        let (mut busy, mut other) = (app(), app());
+        for n in 0..1000 {
+            at(&mut busy, n, b"a.test", &long(n));
+        }
+        assert!(busy.index_bytes() > POOL * 9 / 10 && busy.index_bytes() <= POOL);
+        // The pool is taken; the other still has its part.
+        for n in 0..1000 {
+            at(&mut other, n, b"b.test", &long(n));
+        }
+        assert!(other.index_bytes() > POOL / 5 && other.index_bytes() <= POOL / 4);
+        // The first gives back what is over when it next stores.
+        at(&mut busy, 1000, b"a.test", &long(1000));
+        assert!(busy.index_bytes() + other.index_bytes() <= POOL);
+        // What is gone is not counted.
+        drop(other);
+        busy.clear();
+        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn entries_asked_for_twice_leave_room_for_new_ones_under_either_limit_of_the_index() {
+        // The bytes of the index, with long addresses.
+        let mut ix = Index::bounded(1 << 20);
+        for n in 0..1000 {
+            asked_twice(&mut ix, b"a.test", &long(n));
+        }
+        for n in 1000..1010 {
+            at(&mut ix, n, b"a.test", &long(n));
+        }
+        assert!(ix.contains(&id(1000)), "a new copy is not the first to go");
+        // A limit that shrinks, as when another app turns its cache on.
+        for n in 2000..2200 {
+            asked_twice(&mut ix, b"a.test", &long(n));
+        }
+        ix.set_part(1 << 18);
+        ix.pool.limit.store(1 << 18, Ordering::Relaxed);
+        ix.set_limits(u64::MAX, 0);
+        at(&mut ix, 3000, b"a.test", &long(3000));
+        assert!(ix.contains(&id(3000)), "a new copy is not the first to go");
+        // The count of entries, with short ones.
+        let mut ix = Index::default();
+        for n in 0..MAX_ENTRIES as u32 {
+            asked_twice(&mut ix, b"a.test", &n.to_le_bytes());
+        }
+        let first = MAX_ENTRIES as u32;
+        for n in first..first + 10 {
+            at(&mut ix, n, b"a.test", &n.to_le_bytes());
+        }
+        assert!(ix.contains(&id(first)), "a new copy is not the first to go");
+    }
+
+    /// The files of answers under `dir`.
+    fn files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir.join("shop"))
+            .unwrap()
+            .flatten()
+            .filter(|shard| shard.file_name() != "tmp")
+            .map(|shard| std::fs::read_dir(shard.path()).unwrap().count())
+            .sum()
+    }
+
+    #[test]
+    fn an_index_read_back_at_a_start_keeps_to_its_bytes_and_deletes_the_other_files() {
+        use crate::cache::key::{Bucket, PRIMARY_KEY_MAX, primary_key};
+        use crate::cache::purge::PurgeScope;
+        use crate::cache::store::{CacheHost, CacheLimits, Store};
+        const LIMIT: u64 = 256 << 10;
+        let dir = std::env::temp_dir().join(format!("wafio-cache-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let open = |limit| {
+            let uid = nix::unistd::geteuid().as_raw();
+            let host = CacheHost::open_bounded(&dir, uid, limit, u64::MAX).unwrap();
+            host.commit(&[CacheLimits {
+                app_id: "shop".into(),
+                disk_bytes: 1 << 30,
+                memory_bytes: 0,
+                stale_if_error_s: 0,
+            }]);
+            assert!(host.wait_writable(std::time::Duration::from_secs(10)));
+            host
+        };
+        // `store` takes any length of key, as an agent before the bound did.
+        let store = |host: &CacheHost, target: &[u8]| {
+            let app = host.app("shop").unwrap();
+            let key = primary_key(false, b"a.test", target, Bucket::Identity, &[]);
+            app.store(Store {
+                purge_gen: app.purge_count(),
+                id: file_id(&key, b""),
+                primary: primary_id(&key),
+                primary_len: key.len(),
+                key,
+                names: Vec::new(),
+                head: StoredHead::default().encode().unwrap(),
+                body: bytes::Bytes::from_static(b"x"),
+                times: Times {
+                    fresh_until: u64::MAX / 2,
+                    ..T
+                },
+            })
+            .unwrap();
+        };
+        let host = open(INDEX_BYTES_MAX);
+        for n in 0..200 {
+            store(&host, &long(n));
+        }
+        store(&host, &[b'/'; PRIMARY_KEY_MAX]);
+        assert_eq!(files(&dir), 201);
+        host.release();
+        // A key over the bound goes at any limit.
+        let host = open(INDEX_BYTES_MAX);
+        assert_eq!((host.usage("shop").unwrap().0, files(&dir)), (200, 200));
+        host.release();
+        let mut kept = None;
+        for _ in 0..2 {
+            let host = open(LIMIT);
+            let app = host.app("shop").unwrap();
+            let (entries, bytes) = {
+                let ix = app.index();
+                (ix.len(), ix.index_bytes())
+            };
+            assert!(bytes <= LIMIT && bytes > LIMIT / 2, "{bytes}");
+            assert!(entries > 0 && entries * 4000 < LIMIT as usize, "{entries}");
+            assert_eq!(files(&dir), entries, "no file outlives its entry");
+            assert_eq!(
+                *kept.get_or_insert(entries),
+                entries,
+                "a start drops no more"
+            );
+            host.release();
+        }
+        let host = open(LIMIT);
+        for n in 500..600 {
+            store(&host, &long(n));
+        }
+        let app = host.app("shop").unwrap();
+        assert!(app.index().index_bytes() <= LIMIT);
+        assert_eq!(files(&dir), app.index().len());
+        assert!(host.counters("shop").unwrap().evictions >= 100);
+        host.purge("shop", PurgeScope::Prefix("/m.css")).unwrap();
+        let ix = app.index();
+        assert_eq!((ix.len(), ix.index_bytes()), (0, 0));
+        drop(ix);
+        assert_eq!(files(&dir), 0, "a purge finds everything that is stored");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

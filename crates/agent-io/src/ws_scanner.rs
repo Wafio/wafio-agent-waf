@@ -139,17 +139,32 @@ pub fn scan_frame_payload(sem: &impl WsSemantic, payload: &[u8]) -> WsScanVerdic
     best
 }
 
-/// Scans the '\n'-separated printable runs
-/// of a non-text binary frame, one run at a time. Coverage gaps not reported.
+/// Scans the NUL-separated printable runs of a non-text binary frame, one run at a time. A run with
+/// line breaks is scanned whole, so that the text on both sides of a break is read together, and then
+/// line by line.
 pub fn scan_printable_runs(sem: &impl WsSemantic, runs: &[u8]) -> WsScanVerdict {
     let mut best = WsScanVerdict::default();
-    for run in runs.split(|&c| c == b'\n') {
-        if run.len() < PRINTABLE_RUN_MIN_LENGTH {
-            continue;
+    let mut scan = |text: &[u8]| {
+        if text.len() >= PRINTABLE_RUN_MIN_LENGTH {
+            let r = sem.scan_semantics_detailed(text);
+            if r.truncated {
+                best.incomplete = "value_truncated";
+            }
+            merge_best(&mut best, r);
         }
-        merge_best(&mut best, sem.scan_semantics_detailed(run));
+    };
+    for run in runs.split(|&c| c == 0) {
+        scan(run);
+        if run.iter().any(|&c| is_line_break(c)) {
+            run.split(|&c| is_line_break(c)).for_each(&mut scan);
+        }
     }
     best
+}
+
+/// LF, VT, FF or CR.
+fn is_line_break(c: u8) -> bool {
+    (b'\n'..=b'\r').contains(&c)
 }
 
 /// Least printable content a binary frame with invalid UTF-8 must carry to be
@@ -171,6 +186,8 @@ pub struct WsScanInput {
     pub runs: bool,
     /// A text document over the text size cap (raw or decoded).
     pub oversize: bool,
+    /// The runs stopped at the size cap: part of the frame's text is not in `text`.
+    pub cut: bool,
 }
 
 /// How a data frame of `kind` is scanned.
@@ -189,12 +206,13 @@ pub fn build_scan_input(kind: u8, payload: &[u8], max_text: usize) -> WsScanInpu
             {
                 return text_document_input(payload, max_text);
             }
-            let runs = collect_printable_runs(payload, max_text);
+            let (runs, cut) = collect_printable_runs(payload, max_text);
             if !runs.is_empty() {
                 return WsScanInput {
                     text: Some(runs),
                     runs: true,
                     oversize: false,
+                    cut,
                 };
             }
         }
@@ -211,6 +229,7 @@ pub fn text_document_input(payload: &[u8], max_text: usize) -> WsScanInput {
             text: Some(payload.to_vec()),
             runs: false,
             oversize: true,
+            cut: false,
         };
     }
     if is_valid_utf8(payload) {
@@ -218,6 +237,7 @@ pub fn text_document_input(payload: &[u8], max_text: usize) -> WsScanInput {
             text: Some(payload.to_vec()),
             runs: false,
             oversize: false,
+            cut: false,
         };
     }
     let decoded = replace_invalid_utf8(payload, "\u{FFFD}".as_bytes());
@@ -226,6 +246,7 @@ pub fn text_document_input(payload: &[u8], max_text: usize) -> WsScanInput {
         text: Some(decoded),
         runs: false,
         oversize,
+        cut: false,
     }
 }
 
@@ -253,39 +274,26 @@ pub fn looks_mostly_printable(payload: &[u8]) -> bool {
     printable >= DECODED_TEXT_MIN_LENGTH && printable * 100 >= valid * 85
 }
 
-/// Collects printable ASCII runs (space..~ and tab) of at least
-/// [`PRINTABLE_RUN_MIN_LENGTH`] bytes, joined by '\n', stopping at `limit` bytes.
-pub fn collect_printable_runs(b: &[u8], limit: usize) -> Vec<u8> {
+/// Collects the runs of printable ASCII (space..~, tab and line breaks) of at least
+/// [`PRINTABLE_RUN_MIN_LENGTH`] bytes, separated by NUL, up to `limit` bytes. The flag is true when the
+/// limit left text out.
+pub fn collect_printable_runs(b: &[u8], limit: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let flush = |out: &mut Vec<u8>, start: &mut Option<usize>, end: usize| -> bool {
-        if let Some(s) = *start
-            && end - s >= PRINTABLE_RUN_MIN_LENGTH
-        {
-            if !out.is_empty() {
-                out.push(b'\n');
-            }
-            out.extend_from_slice(&b[s..end]);
-        }
-        *start = None;
-        out.len() >= limit
-    };
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'\t' || (0x20..0x7f).contains(&c) {
-            if start.is_none() {
-                start = Some(i);
-            }
+    for run in b.split(|&c| !(c == b'\t' || is_line_break(c) || (0x20..0x7f).contains(&c))) {
+        if run.len() < PRINTABLE_RUN_MIN_LENGTH {
             continue;
         }
-        if flush(&mut out, &mut start, i) {
+        if !out.is_empty() {
+            out.push(0);
+        }
+        out.extend_from_slice(run);
+        if out.len() > limit {
             break;
         }
     }
-    if out.len() < limit {
-        flush(&mut out, &mut start, b.len());
-    }
+    let cut = out.len() > limit;
     out.truncate(limit);
-    out
+    (out, cut)
 }
 
 /// Share of bytes that are printable

@@ -40,11 +40,11 @@ pub const SKIP_REASON_DECOMPRESS_LIMIT: &str = "decompress_limit";
 pub const SKIP_REASON_DECOMPRESS_ERROR: &str = "decompress_error";
 pub const SKIP_REASON_DECOMPRESS_BUDGET: &str = BODY_SCAN_SKIPPED_DECOMPRESS_BUDGET;
 
-/// The content-codings applied to a request body in applied order, lowercased, "identity"
-/// and empty tokens dropped. Header names match case-insensitively; collection stops one
-/// past CODING_LAYER_LIMIT.
+/// The content-codings applied to a request body in applied order, ASCII letters lowercased,
+/// quotes and parameters dropped as lenient servers drop them, "identity" and empty tokens left
+/// out. Header names match case-insensitively; collection stops one past CODING_LAYER_LIMIT.
 pub fn declared_codings(headers: &Headers) -> Vec<Vec<u8>> {
-    use wafio_domain::text_helpers::{eq_ignore_case, to_lowercase, trim_whitespace};
+    use wafio_domain::text_helpers::{eq_ignore_case, trim_whitespace};
     let mut out = Vec::new();
     // Headers iterate in sorted key order.
     for (k, vals) in headers {
@@ -53,7 +53,14 @@ pub fn declared_codings(headers: &Headers) -> Vec<Vec<u8>> {
         }
         for v in vals {
             for tok in v.split(|&c| c == b',') {
-                let tok = to_lowercase(trim_whitespace(tok));
+                let name = tok.split(|&c| c == b';').next().unwrap_or_default();
+                let name = trim_whitespace(name);
+                let name = name.strip_prefix(b"\"").unwrap_or(name);
+                let name = name.strip_suffix(b"\"").unwrap_or(name);
+                let mut tok = trim_whitespace(name).to_ascii_lowercase();
+                if tok == b"x-deflate" {
+                    tok = b"deflate".to_vec();
+                }
                 if tok.is_empty() || tok == b"identity" {
                     continue;
                 }
@@ -84,39 +91,113 @@ pub fn decode<'a, S: AsRef<[u8]>>(
     codings: &[S],
     limit: i64,
 ) -> (Option<Cow<'a, [u8]>>, String) {
-    for c in codings {
-        if !is_supported_coding(c.as_ref()) {
-            return (
-                None,
-                format!(
-                    "{SKIP_REASON_ENCODING_PREFIX}{}",
-                    sanitize_coding_label(c.as_ref())
-                ),
-            );
+    let decoded = decode_in(body, codings, limit, 0);
+    (decoded.bytes, decoded.skipped)
+}
+
+/// As much of `body` as unpacks: all of it, its first `limit` bytes, or what comes before the
+/// point where a stream that ends badly stops making sense. It takes nothing of the memory that
+/// request bodies share: `limit` bounds what it takes.
+pub fn decode_what_unpacks<'a, S: AsRef<[u8]>>(
+    body: &'a [u8],
+    codings: &[S],
+    limit: i64,
+) -> Option<Cow<'a, [u8]>> {
+    let decoded = decode_in(body, codings, limit, i64::MAX);
+    decoded.bytes.or(decoded.start.map(Cow::Owned))
+}
+
+/// What `decode_in` made of a body.
+#[derive(Default)]
+pub(crate) struct Decoded<'a> {
+    /// As `decode` returns them.
+    pub(crate) bytes: Option<Cow<'a, [u8]>>,
+    pub(crate) skipped: String,
+    /// `skipped` is the decompress limit, and the request alone set it.
+    pub(crate) past_limit: bool,
+    /// What a stream that ends badly unpacks to before its end: a reader may stop there
+    /// without an error.
+    pub(crate) start: Option<Vec<u8>>,
+    /// A gzip layer held more than one member; some readers stop after the first.
+    pub(crate) several_members: bool,
+}
+
+impl<'a> Decoded<'a> {
+    fn skip(reason: impl Into<String>) -> Self {
+        Decoded {
+            skipped: reason.into(),
+            ..Default::default()
         }
     }
-    if codings.len() > CODING_LAYER_LIMIT {
-        return (None, SKIP_REASON_DECOMPRESS_LIMIT.into());
-    }
-    if codings.is_empty() {
-        return (Some(Cow::Borrowed(body)), String::new());
-    }
-    let mut layer_budget = RATIO_CHECK_MIN_OUTPUT
-        .max(body.len() as i64 * EXPANSION_RATIO_LIMIT)
-        .min(limit);
-    let b = shared_budget();
+}
+
+/// What a body of `body_len` bytes on the wire may unpack to: the ratio guard and the size cap.
+fn output_budget(body_len: usize, limit: i64) -> i64 {
+    RATIO_CHECK_MIN_OUTPUT
+        .max(body_len as i64 * EXPANSION_RATIO_LIMIT)
+        .min(limit)
+}
+
+/// The per-layer output budget and the memory reservation of one decode; None when no output
+/// budget fits.
+pub(crate) fn plan<S: AsRef<[u8]>>(
+    body_len: usize,
+    codings: &[S],
+    limit: i64,
+    capacity: i64,
+) -> Option<(i64, i64)> {
+    let mut layer_budget = output_budget(body_len, limit);
     let mut reserve = worst_case_reservation(codings, layer_budget);
-    let capacity = b.capacity.load(std::sync::atomic::Ordering::SeqCst);
     if capacity > 0 && reserve > capacity {
         layer_budget = fit_layer_budget(codings, layer_budget, capacity);
         if layer_budget <= 0 {
-            return (None, SKIP_REASON_DECOMPRESS_LIMIT.into());
+            return None;
         }
         reserve = worst_case_reservation(codings, layer_budget);
     }
-    if !b.try_acquire(reserve) {
+    Some((layer_budget, reserve))
+}
+
+/// Whether every coding can be undone, and there are not too many of them.
+pub(crate) fn can_decode<S: AsRef<[u8]>>(codings: &[S]) -> bool {
+    codings.len() <= CODING_LAYER_LIMIT && codings.iter().all(|c| is_supported_coding(c.as_ref()))
+}
+
+/// `decode` for a caller that has `held` bytes of memory for it: a reservation is made when that is too little.
+pub(crate) fn decode_in<'a, S: AsRef<[u8]>>(
+    body: &'a [u8],
+    codings: &[S],
+    limit: i64,
+    held: i64,
+) -> Decoded<'a> {
+    for c in codings {
+        if !is_supported_coding(c.as_ref()) {
+            return Decoded::skip(format!(
+                "{SKIP_REASON_ENCODING_PREFIX}{}",
+                sanitize_coding_label(c.as_ref())
+            ));
+        }
+    }
+    if codings.len() > CODING_LAYER_LIMIT {
+        let mut cut = Decoded::skip(SKIP_REASON_DECOMPRESS_LIMIT);
+        cut.past_limit = true;
+        return cut;
+    }
+    if codings.is_empty() {
+        return Decoded {
+            bytes: Some(Cow::Borrowed(body)),
+            ..Default::default()
+        };
+    }
+    let b = shared_budget();
+    let capacity = b.capacity.load(std::sync::atomic::Ordering::SeqCst);
+    let Some((layer_budget, reserve)) = plan(body.len(), codings, limit, capacity) else {
+        return Decoded::skip(SKIP_REASON_DECOMPRESS_LIMIT);
+    };
+    let covered = held >= reserve;
+    if !covered && !b.try_acquire(reserve) {
         b.skips.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        return (None, SKIP_REASON_DECOMPRESS_BUDGET.into());
+        return Decoded::skip(SKIP_REASON_DECOMPRESS_BUDGET);
     }
     struct Release(i64);
     impl Drop for Release {
@@ -124,22 +205,41 @@ pub fn decode<'a, S: AsRef<[u8]>>(
             shared_budget().release(self.0);
         }
     }
-    let _release = Release(reserve);
+    let _release = Release(if covered { 0 } else { reserve });
 
     let mut cur: Cow<'a, [u8]> = Cow::Borrowed(body);
+    let mut several_members = false;
     for i in (0..codings.len()).rev() {
-        match decode_one_layer(&cur, codings[i].as_ref(), layer_budget) {
+        match decode_one_layer(
+            &cur,
+            codings[i].as_ref(),
+            layer_budget,
+            &mut several_members,
+        ) {
             Ok(out) => cur = Cow::Owned(out),
             Err(LayerError::Limit(out)) => {
-                if i > 0 || out.is_empty() {
-                    return (None, SKIP_REASON_DECOMPRESS_LIMIT.into());
+                let mut cut = Decoded::skip(SKIP_REASON_DECOMPRESS_LIMIT);
+                // A budget that the shared memory lowered says nothing about the request.
+                cut.past_limit = layer_budget == output_budget(body.len(), limit);
+                if i == 0 && !out.is_empty() {
+                    cut.bytes = Some(Cow::Owned(out));
                 }
-                return (Some(Cow::Owned(out)), SKIP_REASON_DECOMPRESS_LIMIT.into());
+                return cut;
             }
-            Err(LayerError::Corrupt) => return (None, SKIP_REASON_DECOMPRESS_ERROR.into()),
+            Err(LayerError::Corrupt(out)) => {
+                let mut cut = Decoded::skip(SKIP_REASON_DECOMPRESS_ERROR);
+                if i == 0 && !out.is_empty() {
+                    cut.start = Some(out);
+                }
+                return cut;
+            }
         }
     }
-    (Some(cur), String::new())
+    Decoded {
+        several_members,
+        bytes: Some(cur),
+        ..Default::default()
+    }
 }
 
 /// Worst-case memory of one decode with the given per-layer output budget.
@@ -206,7 +306,8 @@ fn is_supported_coding(c: &[u8]) -> bool {
 enum LayerError {
     /// Output reached budget+1: the first budget bytes.
     Limit(Vec<u8>),
-    Corrupt,
+    /// The stream ends badly: what it unpacked to before.
+    Corrupt(Vec<u8>),
 }
 
 /// Decodes a whole gzip file for data the agent fetches itself: the same strict member rules as
@@ -232,6 +333,8 @@ enum Stop {
 /// Room for the decoded bytes of one layer: `buf[..len]` is output, the rest is zeroed space
 /// that grows by doubling up to `limit`.
 struct Sink {
+    /// Gzip members read into it.
+    members: usize,
     buf: Vec<u8>,
     len: usize,
     limit: usize,
@@ -243,6 +346,7 @@ impl Sink {
     fn new(initial: usize, limit: usize) -> Self {
         let cap = initial.clamp(512, limit.max(512)).min(limit.max(1));
         Sink {
+            members: 0,
             buf: vec![0; cap],
             len: 0,
             limit,
@@ -271,7 +375,12 @@ impl Sink {
 
 /// Decodes one layer, reading at most budget bytes of output (the read limit is budget + 1).
 /// Input left over after the compressed stream is an error.
-fn decode_one_layer(data: &[u8], coding: &[u8], budget: i64) -> Result<Vec<u8>, LayerError> {
+fn decode_one_layer(
+    data: &[u8],
+    coding: &[u8],
+    budget: i64,
+    several_members: &mut bool,
+) -> Result<Vec<u8>, LayerError> {
     let limit = usize::try_from(budget + 1).unwrap_or(0);
     if limit == 0 {
         return Err(LayerError::Limit(Vec::new()));
@@ -279,12 +388,17 @@ fn decode_one_layer(data: &[u8], coding: &[u8], budget: i64) -> Result<Vec<u8>, 
     // The brotli decoder runs slower when its output room starts small.
     let per_wire_byte = if coding == b"br" { 4 } else { 2 };
     let mut sink = Sink::new(data.len().saturating_mul(per_wire_byte), limit);
+    // Some servers tell gzip and zlib apart by the first bytes, whatever the coding is called.
     let res = match coding {
-        b"gzip" | b"x-gzip" => gunzip(data, &mut sink),
-        b"deflate" => inflate_deflate(data, &mut sink),
+        b"gzip" | b"x-gzip" | b"deflate" if data.starts_with(&[0x1f, 0x8b]) => {
+            gunzip(data, &mut sink)
+        }
+        b"gzip" | b"x-gzip" if zlib_header(data).is_none() => Err(Stop::Corrupt),
+        b"gzip" | b"x-gzip" | b"deflate" => inflate_deflate(data, &mut sink),
         b"br" => unbrotli(data, &mut sink, budget),
         _ => Err(Stop::Corrupt),
     };
+    *several_members |= sink.members > 1;
     let over = sink.is_full();
     let mut out = sink.into_vec();
     if over {
@@ -293,7 +407,7 @@ fn decode_one_layer(data: &[u8], coding: &[u8], budget: i64) -> Result<Vec<u8>, 
     }
     match res {
         Ok(()) => Ok(out),
-        Err(_) => Err(LayerError::Corrupt),
+        Err(_) => Err(LayerError::Corrupt(out)),
     }
 }
 
@@ -342,6 +456,7 @@ fn gunzip(data: &[u8], sink: &mut Sink) -> Result<(), Stop> {
     let mut pos = 0;
     loop {
         pos = gzip_header(data, pos)?;
+        sink.members += 1;
         let start = sink.len;
         pos += inflate(&data[pos..], sink)?;
         let trailer = data.get(pos..pos + 8).ok_or(Stop::Corrupt)?;

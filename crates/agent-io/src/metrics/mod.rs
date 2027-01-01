@@ -434,11 +434,18 @@ pub fn route(reg: &Registry, method: &str, path: &str) -> Response {
     reg.handle(method)
 }
 
+/// The listener asks for no login, so what a local client can hold of it is bounded: this many
+/// connections at once, the next one waiting to be accepted, and this long a request head.
+const MAX_CONNECTIONS: usize = 16;
+const MAX_HEAD_BYTES: usize = 8 << 10;
+
 /// Serves `ln` in the background; dropping or calling the handle's
 /// `close` stops it. One request per connection (`Connection: close`).
 pub fn serve(ln: tokio::net::TcpListener, reg: Arc<Registry>) -> ServeHandle {
     let task = tokio::spawn(async move {
-        loop {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        // The semaphore is never closed.
+        while let Ok(slot) = slots.clone().acquire_owned().await {
             let (mut conn, _) = match ln.accept().await {
                 Ok(c) => c,
                 Err(e) => {
@@ -450,6 +457,7 @@ pub fn serve(ln: tokio::net::TcpListener, reg: Arc<Registry>) -> ServeHandle {
             };
             let reg = reg.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 // ReadHeaderTimeout 5 s / WriteTimeout 30 s, as NewServer sets them.
                 let head =
                     tokio::time::timeout(std::time::Duration::from_secs(5), read_head(&mut conn))
@@ -490,7 +498,7 @@ async fn read_head(conn: &mut tokio::net::TcpStream) -> Option<(String, String)>
     while memchr::memmem::find(&buf, b"\r\n\r\n").is_none()
         && memchr::memmem::find(&buf, b"\n\n").is_none()
     {
-        if buf.len() > 1 << 20 {
+        if buf.len() >= MAX_HEAD_BYTES {
             return None;
         }
         let n = conn.read(&mut chunk).await.ok()?;

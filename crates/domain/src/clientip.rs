@@ -171,9 +171,9 @@ fn read_forwarded_hop(s: &[u8]) -> Option<IpAddress> {
     Some(a)
 }
 
-/// Reads one trusted_proxies entry: an IP address (single-host prefix) or a
-/// CIDR; v4-mapped IPv6 prefixes become IPv4 ones.
-fn read_trusted_proxy_entry(s: &str) -> Option<IpPrefix> {
+/// Reads one entry of an address list (`trusted_proxies`, `bot_exempt`, a good bot's `cidrs`): an
+/// IP address (single-host prefix) or a CIDR; v4-mapped IPv6 prefixes become IPv4 ones.
+pub fn read_address_entry(s: &str) -> Option<IpPrefix> {
     let s = trim_whitespace_str(s).as_bytes();
     let mut p = if s.contains(&b'/') {
         parse_ip_prefix(s).ok()?
@@ -198,7 +198,8 @@ fn read_trusted_proxy_entry(s: &str) -> Option<IpPrefix> {
 const MIN_TRUSTED_PREFIX_V4: i16 = 8;
 const MIN_TRUSTED_PREFIX_V6: i16 = 16;
 
-fn too_broad(p: &IpPrefix) -> bool {
+/// A network wider than any list of single machines needs: less than /8 for IPv4, /16 for IPv6.
+pub fn too_broad(p: &IpPrefix) -> bool {
     if p.address().is_ipv4() {
         return p.bits() < MIN_TRUSTED_PREFIX_V4;
     }
@@ -209,7 +210,7 @@ fn too_broad(p: &IpPrefix) -> bool {
 /// list, so an all-invalid list trusts nobody instead of the default.
 pub(crate) fn build_trusted_prefixes(list: &[String]) -> Vec<IpPrefix> {
     list.iter()
-        .filter_map(|s| read_trusted_proxy_entry(s))
+        .filter_map(|s| read_address_entry(s))
         .filter(|p| !too_broad(p))
         .collect()
 }
@@ -221,7 +222,7 @@ pub(crate) fn check_trusted_proxies(list: &[String]) -> Result<(), ProxyError> {
         )));
     }
     for (i, s) in list.iter().enumerate() {
-        let Some(p) = read_trusted_proxy_entry(s) else {
+        let Some(p) = read_address_entry(s) else {
             return Err(ProxyError(format!(
                 "trusted_proxies[{i}]: {} is not an IP address or CIDR",
                 quote(&shorten_entry(s))

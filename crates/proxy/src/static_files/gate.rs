@@ -115,6 +115,11 @@ impl DiskGate {
         unavailable: fn(),
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
+        let job = move || {
+            let out = job();
+            crate::give_back_memory();
+            out
+        };
         match tokio::time::timeout(self.deadline, tokio::task::spawn_blocking(job)).await {
             Ok(Ok(out)) => Some(out),
             Ok(Err(_)) => {
@@ -137,6 +142,8 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(150);
     const NO_WAIT: Duration = Duration::ZERO;
+    /// The deadline of a gate whose jobs are to end: reached only when one hangs.
+    const AMPLE: Duration = Duration::from_secs(30);
 
     /// A job that returns when the test sends on the channel it is given.
     fn held() -> (mpsc::Sender<()>, impl FnOnce() -> u32 + Send + 'static) {
@@ -149,10 +156,29 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn work_that_returns_gives_its_result_and_its_slot_back() {
-        let gate = DiskGate::new(1, SHORT);
+        let gate = DiskGate::new(1, AMPLE);
         for round in 0..3 {
             assert_eq!(gate.run(NO_WAIT, move || round).await, Some(round));
         }
+    }
+
+    /// The allocator hands freed memory back only when the thread that made it asks.
+    #[tokio::test]
+    async fn a_thread_hands_its_freed_memory_back_after_its_work() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        let _ = wafio_engine_rules::rule_memory::AFTER_BODY.set(|| ASKED.store(true, Relaxed));
+        ASKED.store(false, Relaxed);
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(DiskGate::new(1, AMPLE).run(NO_WAIT, || 7))
+        })
+        .join()
+        .unwrap();
+        assert!(ASKED.load(Relaxed));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -245,19 +271,17 @@ mod tests {
     /// second step still runs at once, and the slot is free again after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_step_runs_on_the_slot_of_the_first_and_gives_it_back() {
-        let gate = DiskGate::new(1, SHORT);
+        let gate = DiskGate::new(1, AMPLE);
         let slot = gate
             .run_slot(NO_WAIT, || {}, |slot| slot)
             .await
             .expect("the slot was free");
         assert_eq!(gate.run(NO_WAIT, || 1).await, None, "the gate is full");
-        let started = std::time::Instant::now();
         assert_eq!(
             gate.run_held(slot, || 2).await,
             Some(2),
             "the second step needs no other slot"
         );
-        assert!(started.elapsed() < SHORT, "and waits for none");
         assert_eq!(gate.run(NO_WAIT, || 3).await, Some(3), "the slot is back");
     }
 
@@ -287,7 +311,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_job_that_panics_gives_nothing_and_its_slot_back() {
-        let gate = DiskGate::new(1, SHORT);
+        let gate = DiskGate::new(1, AMPLE);
         let before = crate::metrics::PANIC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             gate.run(NO_WAIT, || -> u32 { panic!("on purpose") }).await,

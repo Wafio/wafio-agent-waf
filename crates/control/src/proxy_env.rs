@@ -7,15 +7,16 @@
 //!   reads `HTTP_PROXY`, an `https` one `HTTPS_PROXY`.
 //! - [`http_connect`] / [`socks5_connect`]: the tunnels (`CONNECT host:port`, `Proxy-Authorization:
 //!   Basic` from the proxy URL's userinfo; SOCKS5 with optional user/password) over any async stream.
-//! - [`open_grpc_relay`]: the control-plane channel: `HTTPS_PROXY` / `NO_PROXY` decide, a plain
-//!   `CONNECT host:port` goes to the proxy whatever its scheme (no TLS to an `https://` proxy, no
-//!   SOCKS), the proxy resolves the target name and a proxy URL without a port means port 443.
+//! - [`open_grpc_tunnel`]: the control-plane channel: `HTTPS_PROXY` / `NO_PROXY` decide, an
+//!   `https://` proxy is spoken to over TLS (one that does not speak it and has no credentials, in
+//!   plain HTTP), `CONNECT host:port` goes to it whatever its scheme (no SOCKS), the proxy resolves
+//!   the target name and a proxy URL without a port means port 443.
 //!
 //! shortcut: `NO_PROXY` hosts are matched as written; an internationalised host name is not
 //! converted to punycode first.
 
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -218,6 +219,12 @@ fn bits_match(a: &[u8], b: &[u8], prefix: u32) -> bool {
 }
 
 impl ProxyConfig {
+    /// Whether the `HTTPS_PROXY` address says `https://`, so that a dial may wait [`TLS_TIMEOUT`]
+    /// for a silent proxy.
+    pub fn https_proxy_says_https(&self) -> bool {
+        self.https.as_ref().is_some_and(|p| p.scheme == "https")
+    }
+
     pub fn from_env() -> ProxyConfig {
         let any = |names: [&str; 2]| {
             names
@@ -720,40 +727,119 @@ async fn grpc_connect<S: AsyncRead + AsyncWrite + Unpin>(
     ))
 }
 
-/// How long the tunnel dial and the relay wait for a connection.
+/// How long the dial of the control-plane tunnel may take, after the wait for TLS.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The control-plane channel through `proxy`. tonic dials TCP itself, so this opens the tunnel
-/// first (`CONNECT target`, the target name unresolved: the proxy resolves it) and returns the
-/// loopback port of a relay that serves exactly one connection with it; the caller points the
-/// endpoint at `127.0.0.1:<port>` (TLS name and authority unchanged). Err is the text
-/// `transport: Error while dialing: …`.
-///
-/// shortcut: one connection per call. A stream that loses its connection ends and the link dials
-/// again with a new tunnel, so the channel never needs a second one; use `connect_with_connector`
-/// (needs `hyper-util` as a workspace dependency) to drop the relay.
-pub async fn open_grpc_relay(proxy: &ProxyUrl, target: &str, ua: &str) -> Result<u16, String> {
+/// How long an `https://` proxy has for the TLS handshake. A plain one that reads on for the end of
+/// a request says nothing to a ClientHello; a slow TLS one has to be waited for.
+pub const TLS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A connection through a proxy: the TCP connection, or the TLS session with an `https://` proxy.
+pub trait Tunnel: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Tunnel for T {}
+
+/// TLS to an `https://` proxy with the platform roots, before `CONNECT`.
+pub async fn tls_to_proxy(
+    tcp: tokio::net::TcpStream,
+    host: &str,
+) -> std::io::Result<pingora_rustls::ClientTlsStream<tokio::net::TcpStream>> {
+    use pingora_rustls::{
+        ClientConfig, CryptoProvider, RootCertStore, ServerName, TlsConnector, version,
+    };
+    use std::io::Error;
+    pingora_rustls::install_default_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    pingora_rustls::load_platform_certs_incl_env_into_store(&mut roots)
+        .map_err(|e| Error::other(e.to_string()))?;
+    let provider =
+        CryptoProvider::get_default().ok_or_else(|| Error::other("no TLS crypto provider"))?;
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+        .map_err(Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_string()).map_err(|e| Error::other(e.to_string()))?;
+    TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name, tcp)
+        .await
+}
+
+/// What a failed handshake saw of a far end that speaks no TLS, as the words that follow "the
+/// proxy". None for a refused certificate, an alert or anything else a TLS end does.
+pub fn seen_instead_of_tls(e: &std::io::Error) -> Option<&'static str> {
+    use pingora_rustls::RusTlsError;
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut, UnexpectedEof};
+    match e.get_ref().and_then(|e| e.downcast_ref::<RusTlsError>()) {
+        Some(RusTlsError::InvalidMessage(_)) => Some("answered in plain HTTP"),
+        Some(_) => None,
+        None => match e.kind() {
+            UnexpectedEof | ConnectionReset | BrokenPipe => Some("closed the connection"),
+            TimedOut => Some("stayed silent"),
+            _ => None,
+        },
+    }
+}
+
+/// An `https://` address of a proxy that does not answer in TLS: the agent goes on in plain HTTP and
+/// says so once, but not with a user name and password, which would cross the network in clear.
+fn go_on_in_plain(proxy: &ProxyUrl, seen: &str, e: &std::io::Error) -> Result<(), String> {
+    if proxy.user.is_some() {
+        return Err(format!(
+            "TLS to the proxy: it {seen} ({e}); if it speaks plain HTTP, write http:// in its \
+             address. With a user name and password the agent does not go on in plain HTTP by itself"
+        ));
+    }
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "[agent-grpc] the proxy of HTTPS_PROXY {seen} instead of speaking TLS ({e}): going on \
+             in plain HTTP; if it speaks plain HTTP, write http:// in its address"
+        )
+    });
+    Ok(())
+}
+
+async fn connect_to(proxy: &ProxyUrl) -> Result<tokio::net::TcpStream, String> {
+    tokio::net::TcpStream::connect(proxy.address("443"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The control-plane channel through `proxy`: the connection past `CONNECT target` (the target
+/// name unresolved: the proxy resolves it), for the caller to run the TLS of the link over. Err is
+/// the text after `transport: Error while dialing: `.
+pub async fn open_grpc_tunnel(
+    proxy: &ProxyUrl,
+    target: &str,
+    ua: &str,
+) -> Result<Box<dyn Tunnel>, String> {
     let dial = async {
-        let mut up = tokio::net::TcpStream::connect(proxy.address("443"))
-            .await
-            .map_err(|e| e.to_string())?;
+        let tcp = connect_to(proxy).await?;
+        let mut up: Box<dyn Tunnel> = if proxy.scheme == "https" {
+            let tls = tls_to_proxy(tcp, &proxy.host);
+            match tokio::time::timeout(TLS_TIMEOUT, tls)
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            {
+                Ok(tls) => Box::new(tls),
+                Err(e) => {
+                    let Some(seen) = seen_instead_of_tls(&e) else {
+                        return Err(format!("TLS to the proxy: {e}"));
+                    };
+                    go_on_in_plain(proxy, seen, &e)?;
+                    Box::new(connect_to(proxy).await?)
+                }
+            }
+        } else {
+            Box::new(tcp)
+        };
         grpc_connect(&mut up, target, proxy.basic_authorization().as_deref(), ua).await?;
         Ok::<_, String>(up)
     };
-    let mut up = tokio::time::timeout(DIAL_TIMEOUT, dial)
+    tokio::time::timeout(TLS_TIMEOUT + DIAL_TIMEOUT, dial)
         .await
-        .map_err(|_| "context deadline exceeded".to_string())??;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    tokio::spawn(async move {
-        if let Ok(Ok((mut down, _))) = tokio::time::timeout(DIAL_TIMEOUT, listener.accept()).await {
-            drop(listener);
-            let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
-        }
-    });
-    Ok(port)
+        .map_err(|_| "context deadline exceeded".to_string())?
 }
 
 #[cfg(test)]
@@ -1064,18 +1150,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_grpc_relay_serves_one_connection_through_the_tunnel() {
+    async fn the_grpc_tunnel_is_the_connection_past_connect() {
         let (port, rx) = fake("HTTP/1.1 200 OK\r\n\r\n").await;
         let p = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
-        let relay = open_grpc_relay(&p, "cp.example:9090", "t/1").await.unwrap();
+        let mut c = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
+            .await
+            .unwrap();
         assert!(
             rx.await
                 .unwrap()
                 .starts_with("CONNECT cp.example:9090 HTTP/1.1\r\n")
         );
-        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", relay))
-            .await
-            .unwrap();
         c.write_all(b"abcd").await.unwrap();
         let mut b = [0u8; 4];
         c.read_exact(&mut b).await.unwrap();
@@ -1106,9 +1191,10 @@ mod tests {
         ] {
             let (port, _rx) = fake(reply).await;
             let p = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
-            let e = open_grpc_relay(&p, "cp.example:9090", "t/1")
+            let e = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert_eq!(e, want, "{reply:?}");
         }
         // The proxy hangs up before answering: an unexpected EOF.
@@ -1119,13 +1205,217 @@ mod tests {
             let _ = read_head(&mut s).await;
         });
         let p = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
-        let e = open_grpc_relay(&p, "cp.example:9090", "t/1")
+        let e = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(e, "reading server HTTP response: unexpected EOF");
-        let e = open_grpc_relay(&parse_proxy("http://127.0.0.1:1").unwrap(), "x:1", "t/1")
+        let e = open_grpc_tunnel(&parse_proxy("http://127.0.0.1:1").unwrap(), "x:1", "t/1")
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert!(e.contains("refused") || e.contains("Connection"), "{e}");
+    }
+
+    /// The messages logged on this thread while the guard lives.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target().starts_with("wafio_control")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, _: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{v:?}"));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    type Wire = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// A proxy that speaks plain HTTP only: to anything but `CONNECT` it answers 400, closes or says
+    /// nothing, as `hello` says. Keeps every byte of every connection.
+    async fn plain_proxy(hello: &'static str) -> (u16, Wire) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let wire = Wire::default();
+        let log = wire.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    let i = {
+                        let mut log = log.lock().unwrap();
+                        log.push(b[..n].to_vec());
+                        log.len() - 1
+                    };
+                    let tunnel = b.starts_with(b"CONNECT ");
+                    if tunnel && hello == "silent" {
+                        // Past the TLS wait and the rest of the dial: the two add up.
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                    }
+                    let answer: &[u8] = match (tunnel, hello) {
+                        (true, _) => b"HTTP/1.1 200 OK\r\n\r\n",
+                        (false, "400") => b"HTTP/1.1 400 Bad Request\r\n\r\n",
+                        (false, "close") => return,
+                        _ => b"",
+                    };
+                    let _ = s.write_all(answer).await;
+                    loop {
+                        let n = s.read(&mut b).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        log.lock().unwrap()[i].extend_from_slice(&b[..n]);
+                        if tunnel {
+                            let _ = s.write_all(&b[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, wire)
+    }
+
+    #[tokio::test]
+    async fn a_plain_proxy_at_an_https_address_without_credentials_is_used_in_plain() {
+        let logged = Logged::default();
+        let _guard = tracing::subscriber::set_default(logged.clone());
+        for hello in ["400", "close", "silent"] {
+            let (port, wire) = plain_proxy(hello).await;
+            let p = parse_proxy(&format!("https://127.0.0.1:{port}")).unwrap();
+            let mut c = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
+                .await
+                .unwrap_or_else(|e| panic!("{hello}: {e}"));
+            c.write_all(b"abcd").await.unwrap();
+            let mut b = [0u8; 4];
+            c.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"abcd");
+            let wire = wire.lock().unwrap();
+            assert_eq!(wire.len(), 2, "{hello}");
+            assert_eq!(wire[0][0], 0x16, "{hello}: TLS is tried first");
+            assert!(wire[1].starts_with(b"CONNECT cp.example:9090 "), "{hello}");
+        }
+        let logged = logged.0.lock().unwrap();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("write http://"), "{logged:?}");
+    }
+
+    #[tokio::test]
+    async fn credentials_never_go_to_an_https_address_in_plain() {
+        for (hello, seen) in [
+            ("400", "it answered in plain HTTP"),
+            ("close", "it closed the connection"),
+            ("silent", "it stayed silent"),
+        ] {
+            let (port, wire) = plain_proxy(hello).await;
+            let p = parse_proxy(&format!("https://u:p@127.0.0.1:{port}")).unwrap();
+            let e = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
+                .await
+                .err()
+                .unwrap();
+            assert!(e.contains(seen), "{hello}: {e}");
+            assert!(e.contains("write http:// in its address"), "{hello}: {e}");
+            let wire = wire.lock().unwrap();
+            assert_eq!(wire.len(), 1, "{hello}: no second connection");
+            assert_eq!(wire[0][0], 0x16, "{hello}");
+            for clear in [&b"CONNECT"[..], b"dTpw"] {
+                assert!(!wire[0].windows(clear.len()).any(|w| w == clear), "{hello}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_certificate_of_an_https_proxy_ends_the_dial() {
+        use pingora_rustls::{CryptoProvider, ServerConfig, TlsAcceptor};
+        pingora_rustls::install_default_crypto_provider();
+        // The fixture certificate: signed by an authority the platform does not know.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let (certs, key) = pingora_rustls::load_certs_and_key_files(
+            &format!("{dir}/server.crt"),
+            &format!("{dir}/server.key"),
+        )
+        .unwrap()
+        .unwrap();
+        let config =
+            ServerConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        let tls = TlsAcceptor::from(std::sync::Arc::new(config));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tls.accept(s).await;
+            }
+        });
+        // No credentials, so nothing but the certificate stands between this and plain HTTP.
+        let p = parse_proxy(&format!("https://127.0.0.1:{port}")).unwrap();
+        let e = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            e.starts_with("TLS to the proxy: ") && e.contains("certificate"),
+            "{e}"
+        );
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_alert_of_a_slow_https_proxy_ends_the_dial() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4096];
+                    let _ = s.read(&mut b).await;
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    // A fatal handshake_failure alert.
+                    let _ = s.write_all(&[0x15, 3, 3, 0, 2, 2, 40]).await;
+                    while s.read(&mut b).await.is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        // No credentials: only what the proxy sends stands between this and plain HTTP.
+        let p = parse_proxy(&format!("https://127.0.0.1:{port}")).unwrap();
+        let e = open_grpc_tunnel(&p, "cp.example:9090", "t/1")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            e.starts_with("TLS to the proxy: ") && e.contains("alert"),
+            "{e}"
+        );
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

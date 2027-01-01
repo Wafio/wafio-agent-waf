@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::client_ip::strip_port;
 use crate::ip_jail_guard::{
@@ -15,8 +15,9 @@ use crate::ip_jail_guard::{
     log_jail_exemption, note_jail_exemption,
 };
 
-/// Jails `ip` for `ttl`. Called on its own thread, may block.
-pub type Enforce = Arc<dyn Fn(&str, Duration) + Send + Sync>;
+/// Jails `ip` for `ttl`; `repeat` says this window was pushed before. Called on its own thread,
+/// may block.
+pub type Enforce = Arc<dyn Fn(&str, Duration, bool) + Send + Sync>;
 
 pub const DEFAULT_HOST_AGENT_TOKEN_PATH: &str = "/run/wafio/host-agent.token";
 
@@ -69,8 +70,9 @@ pub fn jail_enforcer_from_config(token_file: &str, jail_url: &str) -> Option<Enf
 pub fn host_agent_jail_enforcer(endpoint: &str, token_file: &str) -> Enforce {
     let endpoint = endpoint.to_string();
     let token_file = token_file.to_string();
-    let skips = Arc::new(SkippedPushLog::new(SKIPPED_PUSH_LOG_INTERVAL));
-    Arc::new(move |ip: &str, ttl: Duration| {
+    let skips = SkippedPushLog::new(SKIPPED_PUSH_LOG_INTERVAL);
+    let repeats = SkippedPushLog::new(SKIPPED_PUSH_LOG_INTERVAL);
+    Arc::new(move |ip: &str, ttl: Duration, repeat: bool| {
         let token = match read_host_agent_token(&token_file) {
             Ok(t) => t,
             Err(e) => {
@@ -88,13 +90,28 @@ pub fn host_agent_jail_enforcer(endpoint: &str, token_file: &str) -> Enforce {
             )
             .as_bytes(),
         );
-        match http_post(&endpoint, &token, &body, Duration::from_secs(3)) {
-            Err(e) => tracing::warn!("[ip-jail] jail POST {ip} failed: {e}"),
-            Ok(200) => tracing::info!(
-                "[ip-jail] {ip} jailed via {endpoint} for {}",
+        let sent = http_post(&endpoint, &token, &body, Duration::from_secs(3));
+        let ok = matches!(sent, Ok(200));
+        let mut line = match sent {
+            Err(e) => format!("jail POST {ip} failed: {e}"),
+            Ok(200) => format!(
+                "{ip} jailed via {} for {}",
+                wafio_bytetext::url::without_userinfo(&endpoint),
                 format_jail_ttl(ttl)
             ),
-            Ok(status) => tracing::warn!("[ip-jail] jail POST {ip} status {status}"),
+            Ok(status) => format!("jail POST {ip} status {status}"),
+        };
+        // An address refused again and again is pushed every 30 s.
+        if repeat {
+            let Some(count) = repeats.due(Instant::now()) else {
+                return;
+            };
+            line = format!("{count} repeated jail push(es), the last: {line}");
+        }
+        if ok {
+            tracing::info!("[ip-jail] {line}");
+        } else {
+            tracing::warn!("[ip-jail] {line}");
         }
     })
 }
@@ -120,7 +137,11 @@ fn http_post_via(
     body: &[u8],
     timeout: Duration,
 ) -> Result<u16, String> {
-    let quoted = || wafio_domain::text_helpers::quote(endpoint.as_bytes());
+    let quoted = || {
+        wafio_domain::text_helpers::quote(
+            wafio_bytetext::url::without_userinfo(endpoint).as_bytes(),
+        )
+    };
     let u = crate::url_parse::parse(endpoint.as_bytes())
         .map_err(|e| format!("Post {}: {e}", quoted()))?;
     if u.scheme != b"http" {
@@ -241,7 +262,7 @@ fn format_jail_ttl(d: Duration) -> String {
 /// How often a skipped jail push is logged.
 pub const SKIPPED_PUSH_LOG_INTERVAL: Duration = Duration::from_secs(300);
 
-/// Rate-limits the "token unreadable" log.
+/// Rate-limits the log of jail pushes.
 pub struct SkippedPushLog {
     every: Duration,
     state: Mutex<(Option<Instant>, u64)>,
@@ -255,20 +276,28 @@ impl SkippedPushLog {
         }
     }
 
-    /// Records a skipped push and reports whether it was logged.
-    pub fn note(&self, now: Instant, err: &str) -> bool {
+    /// Counts one. When a line is due, gives the count since the last one.
+    pub fn due(&self, now: Instant) -> Option<u64> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.1 += 1;
         if let Some(last) = st.0
             && now.saturating_duration_since(last) < self.every
         {
-            return false;
+            return None;
         }
-        tracing::warn!(
-            "[ip-jail] {} jail push(es) skipped: host-agent token unreadable: {err}",
-            st.1
-        );
+        let count = st.1;
         *st = (Some(now), 0);
+        Some(count)
+    }
+
+    /// Records a skipped push and reports whether it was logged.
+    pub fn note(&self, now: Instant, err: &str) -> bool {
+        let Some(count) = self.due(now) else {
+            return false;
+        };
+        tracing::warn!(
+            "[ip-jail] {count} jail push(es) skipped: host-agent token unreadable: {err}"
+        );
         true
     }
 }
@@ -287,13 +316,17 @@ pub fn check_host_agent_token(in_process: bool, token_file: &str) -> Result<(), 
     read_host_agent_token(token_file).map(|_| ())
 }
 
+/// A jailed address sends nothing: one still refused this long after a push is not in the host
+/// firewall, so it is pushed again.
+const REPUSH_AFTER: Duration = Duration::from_secs(30);
+
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
 /// Runs `enforce` on its own thread; a panic is counted and logged, never propagated.
-fn spawn_enforce(enforce: Enforce, ip: String, ttl: Duration) {
+fn spawn_enforce(enforce: Enforce, ip: String, ttl: Duration, repeat: bool) {
     std::thread::spawn(move || {
-        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enforce(&ip, ttl)))
-        {
+        let push = std::panic::AssertUnwindSafe(|| enforce(&ip, ttl, repeat));
+        if let Err(p) = std::panic::catch_unwind(push) {
             if let Some(hook) = AGENT_PANIC_HOOK.get() {
                 hook();
             }
@@ -323,8 +356,8 @@ pub struct JailTracker {
     duration: Duration,
     max_tracked_ips: usize,
     events: Mutex<HashMap<String, Vec<Instant>>>,
-    /// Per IP, the end of the block window last pushed for a kernel block target.
-    pushed: Mutex<HashMap<String, SystemTime>>,
+    /// Per IP, the end of the block window last pushed for a kernel block target, and when.
+    pushed: Mutex<HashMap<String, (Instant, Instant)>>,
     enforce: Option<Enforce>,
     now: Clock,
 }
@@ -387,13 +420,13 @@ impl JailTracker {
             fire
         };
         if fire && let Some(enforce) = self.enforce.clone() {
-            spawn_enforce(enforce, ip.to_string(), self.duration);
+            spawn_enforce(enforce, ip.to_string(), self.duration, false);
         }
     }
 
     /// Jails `ip` until `until`, the end of a block window of a kernel block target. The guard
-    /// exemptions apply; a window already pushed for `ip` is not pushed again.
-    pub fn jail_until(&self, ip: &str, until: SystemTime) {
+    /// exemptions apply; a window pushed for `ip` in the last `REPUSH_AFTER` is not pushed again.
+    pub fn jail_until(&self, ip: &str, until: Instant) {
         if ip.is_empty() {
             return;
         }
@@ -408,27 +441,32 @@ impl JailTracker {
             log_kernel_target_without_enforcer();
             return;
         };
-        let wall = SystemTime::now();
-        {
+        let (until, repeat) = {
             let mut pushed = self.pushed.lock().unwrap_or_else(|e| e.into_inner());
-            if pushed.get(ip).is_some_and(|p| *p >= until) {
+            let last = pushed.get(ip).copied();
+            if let Some((end, at)) = last
+                && end >= until
+                && now.saturating_duration_since(at) <= REPUSH_AFTER
+            {
                 return;
             }
-            if pushed.len() >= self.max_tracked_ips {
-                pushed.retain(|_, p| *p > wall);
+            if last.is_none() && pushed.len() >= self.max_tracked_ips {
+                pushed.retain(|_, (end, _)| *end > now);
                 if pushed.len() >= self.max_tracked_ips
                     && let Some(k) = pushed.keys().next().cloned()
                 {
                     pushed.remove(&k);
                 }
             }
-            pushed.insert(ip.to_string(), until);
-        }
+            let repeat = last.is_some_and(|(end, _)| end >= until);
+            let until = last.map_or(until, |(end, _)| end.max(until));
+            pushed.insert(ip.to_string(), (until, now));
+            (until, repeat)
+        };
         let ttl = until
-            .duration_since(wall)
-            .unwrap_or_default()
+            .saturating_duration_since(now)
             .max(Duration::from_secs(1));
-        spawn_enforce(enforce, ip.to_string(), ttl);
+        spawn_enforce(enforce, ip.to_string(), ttl, repeat);
     }
 
     /// In-window block events for `ip`.
@@ -495,7 +533,7 @@ pub fn report_block_to_jail(
 /// host); behind any other proxy the address is not the one the kernel would drop.
 pub fn report_kernel_block_to_jail(
     jail: Option<&JailTracker>,
-    until: SystemTime,
+    until: Instant,
     client_forwarded: bool,
     peer_loopback: bool,
     remote_addr: &str,

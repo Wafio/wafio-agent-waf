@@ -75,11 +75,21 @@ async fn level1_blocks_in_block_mode_and_is_recorded_in_monitor_mode() {
     // Block mode, level 1 blocked: the reputation page, never the upstream.
     let resp = one(addr(pb), &from("203.0.113.9")).await;
     assert_eq!(resp.status, 403);
+    // The page names the client, not the proxy in front of it.
+    let page = resp.text();
+    assert!(
+        page.contains("203.0.113.9") && !page.contains("127.0.0.1"),
+        "{page}"
+    );
     let e = last(&events);
     assert_eq!(
         (s(&e.action), s(&e.match_detail), s(&e.analyze_method)),
         ("block", "iprep_level1", "challenge_gate")
     );
+    // The page and its header name the request as the event does.
+    let id = resp.header("x-wafio-request-id").expect("a request ID");
+    assert_eq!(id, s(&e.request_id));
+    assert!(page.contains(id), "{page}");
     assert_eq!(e.categories, vec![b"IPReputation".to_vec()]);
     assert_eq!(up.count(), 0);
     // A clean address passes.
@@ -149,7 +159,7 @@ async fn level2_client_passes_the_challenge_with_a_valid_cookie() {
     let secret = "0123456789abcdef0123456789abcdef";
     let with_cookie = |cookie: &[u8]| {
         format!(
-            "GET /p HTTP/1.1\r\nHost: app.test\r\nAccept: text/html\r\nX-Forwarded-For: 198.51.100.7\r\nCookie: _wafio_ch={}\r\n\r\n",
+            "GET /p HTTP/1.1\r\nHost: app.test\r\nAccept: text/html\r\nX-Forwarded-For: 198.51.100.7\r\nCookie: _wafio_ch2={}\r\n\r\n",
             s(cookie)
         )
         .into_bytes()

@@ -8,6 +8,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
@@ -15,6 +16,8 @@ use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
+
+use crate::shared_room::{Lease, PACE, PACE_TIME, SMALL, SharedRoom};
 
 /// Close codes used by the relay.
 pub const WS_CLOSE_NORMAL_CLOSURE: u16 = 1000;
@@ -24,9 +27,14 @@ pub const WS_CLOSE_NO_STATUS_RECEIVED: u16 = 1005;
 pub const WS_CLOSE_ABNORMAL_CLOSURE: u16 = 1006;
 pub const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
 pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+pub const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// Bounds close/ping control-frame writes of the relay.
 pub const CONTROL_FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a client's message waits for room. What an application sends waits as long as the read
+/// deadline allows, which makes the application wait.
+const ROOM_WAIT: Duration = Duration::from_secs(20);
 
 /// Bounds the connection's own control replies.
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -55,6 +63,8 @@ pub enum WsError {
     Close { code: u16, text: String },
     /// The message exceeded the read limit.
     ReadLimit,
+    /// No memory was free in time for the message, or it came or left too slowly while others waited.
+    NoRoom,
     /// A close frame was already sent.
     CloseSent,
     /// The wrapper was closed.
@@ -76,6 +86,7 @@ impl std::fmt::Display for WsError {
         match self {
             WsError::Close { code, text } => write!(f, "websocket: close {code} {text}"),
             WsError::ReadLimit => f.write_str("websocket: read limit exceeded"),
+            WsError::NoRoom => f.write_str("websocket: no memory in time for the message"),
             WsError::CloseSent => f.write_str("websocket: close sent"),
             WsError::Closed => f.write_str("connection closed"),
             WsError::Timeout => f.write_str("timed out"),
@@ -161,6 +172,11 @@ impl Deadline {
     }
 }
 
+/// The most a reader asks for at once: little while it waits for a message, since most connections
+/// do nothing but that, and more for the rest of a long one.
+const FIRST_READ: usize = 1024;
+const NEXT_READ: usize = 16 << 10;
+
 struct Reader {
     rd: ReadHalf<Box<dyn WsStream>>,
     buffer: Vec<u8>,
@@ -170,20 +186,36 @@ struct Reader {
     remaining: i64,
     mask_key: [u8; 4],
     mask_pos: usize,
+    /// The room of the last message: the caller asks for the next one when it is done with it.
+    lease: Option<Lease>,
+    /// The end of this [`PACE_TIME`] and the bytes that came in it.
+    pace: Option<(Instant, usize)>,
+    /// Messages must come fast enough while room is short. Not those of an application: its
+    /// visitors are not at fault when it is slow.
+    in_pace: bool,
 }
 
 impl Reader {
     async fn fill(&mut self) -> Result<(), WsError> {
-        if self.pos == self.buffer.len() {
-            self.buffer.clear();
-            self.pos = 0;
-        }
-        let mut tmp = [0u8; 8192];
-        let n = self.rd.read(&mut tmp).await.map_err(wrap_io_error)?;
+        // What was read goes first: what is left is at most one header or control payload.
+        self.buffer.drain(..self.pos);
+        self.pos = 0;
+        let most = if self.remaining > FIRST_READ as i64 {
+            NEXT_READ
+        } else {
+            self.buffer.shrink_to(FIRST_READ);
+            FIRST_READ
+        };
+        self.buffer.reserve(most);
+        let n = match &self.lease {
+            Some(lease) if self.in_pace && !lease.is_empty() => {
+                read_in_pace(&mut self.rd, &mut self.buffer, most, lease, &mut self.pace).await?
+            }
+            _ => read_up_to(&mut self.rd, &mut self.buffer, most).await?,
+        };
         if n == 0 {
             return Err(unexpected_eof());
         }
-        self.buffer.extend_from_slice(&tmp[..n]);
         Ok(())
     }
 
@@ -228,6 +260,47 @@ impl Reader {
     }
 }
 
+/// Appends at most `most` bytes to `to`, which has room for them. Dropped before its end, it has read
+/// nothing.
+async fn read_up_to(
+    rd: &mut ReadHalf<Box<dyn WsStream>>,
+    to: &mut Vec<u8>,
+    most: usize,
+) -> Result<usize, WsError> {
+    let mut some = rd.take(most as u64);
+    some.read_buf(to).await.map_err(wrap_io_error)
+}
+
+/// Reads like [`read_up_to`]. Ends with [`WsError::NoRoom`] when less than [`PACE`] came in a [`PACE_TIME`]
+/// while room is short.
+async fn read_in_pace(
+    rd: &mut ReadHalf<Box<dyn WsStream>>,
+    to: &mut Vec<u8>,
+    most: usize,
+    lease: &Lease,
+    pace: &mut Option<(Instant, usize)>,
+) -> Result<usize, WsError> {
+    loop {
+        let (end, came) = pace.get_or_insert_with(|| (Instant::now() + PACE_TIME, 0));
+        let read = tokio::time::timeout_at(*end, read_up_to(rd, to, most)).await;
+        let n = match read {
+            Ok(n) => Some(n?),
+            Err(_) => None,
+        };
+        *came += n.unwrap_or(0);
+        if Instant::now() >= *end {
+            let slow = *came < PACE;
+            *pace = None;
+            if slow && lease.is_waited_for() {
+                return Err(WsError::NoRoom);
+            }
+        }
+        if let Some(n) = n {
+            return Ok(n);
+        }
+    }
+}
+
 struct Writer {
     wr: WriteHalf<Box<dyn WsStream>>,
     pending_write_error: Option<WsError>,
@@ -255,6 +328,7 @@ pub struct WsConnection {
     read_limit: AtomicI64,
     closed: AtomicBool,
     close_lock: Mutex<()>,
+    room: Option<(Arc<SharedRoom>, Arc<[u8]>)>,
 }
 
 pub(crate) fn random_u64() -> u64 {
@@ -356,6 +430,9 @@ impl WsConnection {
                 remaining: 0,
                 mask_key: [0; 4],
                 mask_pos: 0,
+                lease: None,
+                pace: None,
+                in_pace: is_server,
             }),
             writer: Mutex::new(Writer {
                 wr,
@@ -367,7 +444,15 @@ impl WsConnection {
             read_limit: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             close_lock: Mutex::new(()),
+            room: None,
         }
+    }
+
+    /// The messages of this connection share `room`, for `client`.
+    pub fn sharing(mut self, room: Arc<SharedRoom>, client: Arc<[u8]>) -> WsConnection {
+        self.reader.get_mut().lease = Some(Lease::new(room.clone(), client.clone()));
+        self.room = Some((room, client));
+        self
     }
 
     /// The client handshake over `stream` (the upstream
@@ -549,11 +634,23 @@ impl WsConnection {
     /// answered; a peer close returns [`WsError::Close`]. Errors are sticky.
     pub async fn next_data_message(&self) -> Result<(u8, Vec<u8>), WsError> {
         let mut r = self.reader.lock().await;
+        if let Some(lease) = &mut r.lease {
+            lease.clear();
+        }
         if let Some(e) = &r.pending_read_error {
             return Err(e.clone());
         }
         let res = self.read_deadline.run(self.assemble_message(&mut r)).await;
         if let Err(e) = &res {
+            if *e == WsError::NoRoom {
+                let _ = self
+                    .send_control_frame(
+                        OP_CLOSE,
+                        &encode_close_payload(WS_CLOSE_TRY_AGAIN_LATER, "Try again later"),
+                        Instant::now() + REPLY_WRITE_TIMEOUT,
+                    )
+                    .await;
+            }
             r.pending_read_error = Some(e.clone());
         }
         res
@@ -577,6 +674,7 @@ impl WsConnection {
                     }
                 }
                 r.remaining -= chunk.len() as i64;
+                self.make_room(r, &mut msg, chunk.len()).await?;
                 msg.extend_from_slice(&chunk);
             }
             if r.final_fragment_seen {
@@ -588,6 +686,40 @@ impl WsConnection {
                 ));
             }
         }
+    }
+
+    /// Makes `msg` large enough for `more` bytes. Its last frame gets all it needs at once, so that a
+    /// message in one frame waits for room before it holds any.
+    async fn make_room(
+        &self,
+        r: &mut Reader,
+        msg: &mut Vec<u8>,
+        more: usize,
+    ) -> Result<(), WsError> {
+        let need = msg.len() + more;
+        if need <= msg.capacity() {
+            return Ok(());
+        }
+        let len = if r.final_fragment_seen {
+            need.saturating_add(r.remaining as usize)
+        } else {
+            (need + need / 2).max(SMALL)
+        };
+        if len > SMALL
+            && let Some(lease) = &mut r.lease
+        {
+            let wait = if self.is_server {
+                ROOM_WAIT
+            } else {
+                Duration::MAX
+            };
+            if !lease.grow(len, wait).await {
+                return Err(WsError::NoRoom);
+            }
+            r.pace = None;
+        }
+        msg.reserve_exact(len - msg.len());
+        Ok(())
     }
 
     /// Reads one frame header and handles control frames.
@@ -676,12 +808,14 @@ impl WsConnection {
         *read_length = read_length.saturating_add(frame_len);
         let limit = self.read_limit.load(Ordering::Relaxed);
         if limit > 0 && *read_length > limit {
-            self.send_control_frame(
-                OP_CLOSE,
-                &encode_close_payload(WS_CLOSE_MESSAGE_TOO_BIG, ""),
-                Instant::now() + REPLY_WRITE_TIMEOUT,
-            )
-            .await?;
+            // The caller learns of the limit also when the peer no longer takes the close frame.
+            let _ = self
+                .send_control_frame(
+                    OP_CLOSE,
+                    &encode_close_payload(WS_CLOSE_MESSAGE_TOO_BIG, ""),
+                    Instant::now() + REPLY_WRITE_TIMEOUT,
+                )
+                .await;
             return Err(WsError::ReadLimit);
         }
         Ok(())
@@ -741,10 +875,21 @@ impl WsConnection {
     }
 
     fn encode_frame(&self, op: u8, payload: &[u8]) -> Vec<u8> {
-        let mut f = Vec::with_capacity(payload.len() + 14);
+        let (mut f, mask) = self.encode_head(op, payload.len());
+        f.reserve_exact(payload.len());
+        match mask {
+            None => f.extend_from_slice(payload),
+            Some(key) => f.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i & 3])),
+        }
+        f
+    }
+
+    /// The head of a frame and the key its payload is masked with.
+    fn encode_head(&self, op: u8, len: usize) -> (Vec<u8>, Option<[u8; 4]>) {
+        let mut f = Vec::with_capacity(14);
         f.push(0x80 | op);
         let mask_bit = if self.is_server { 0 } else { 0x80 };
-        match payload.len() {
+        match len {
             n if n <= 125 => f.push(mask_bit | n as u8),
             n if n <= 0xffff => {
                 f.push(mask_bit | 126);
@@ -755,14 +900,9 @@ impl WsConnection {
                 f.extend_from_slice(&(n as u64).to_be_bytes());
             }
         }
-        if self.is_server {
-            f.extend_from_slice(payload);
-        } else {
-            let key = (random_u64() as u32).to_be_bytes();
-            f.extend_from_slice(&key);
-            f.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i & 3]));
-        }
-        f
+        let mask = (!self.is_server).then(|| (random_u64() as u32).to_be_bytes());
+        f.extend_from_slice(mask.as_ref().map_or(&[], |key| key));
+        (f, mask)
     }
 
     /// Writes a control frame bounded by `deadline`; after a
@@ -800,7 +940,24 @@ impl WsConnection {
 
     /// Sends one complete data message (text or binary) in one frame.
     pub async fn send_data_message(&self, kind: u8, payload: &[u8]) -> Result<(), WsError> {
-        let frame = self.encode_frame(kind, payload);
+        self.pass_data_message(kind, payload.to_vec()).await
+    }
+
+    /// [`Self::send_data_message`] without a copy of a long payload.
+    pub async fn pass_data_message(&self, kind: u8, mut payload: Vec<u8>) -> Result<(), WsError> {
+        let frame = if payload.len() <= SMALL {
+            self.encode_frame(kind, &std::mem::take(&mut payload))
+        } else {
+            let (mut head, mask) = self.encode_head(kind, payload.len());
+            if let Some(key) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= key[i & 3];
+                }
+            }
+            // The head leaves with the first bytes, not in a packet of its own.
+            head.extend_from_slice(&payload[..SMALL]);
+            head
+        };
         let at = *self
             .write_deadline_at
             .lock()
@@ -816,10 +973,40 @@ impl WsConnection {
         w.pending_write_error = Some(TORN);
         let res = self
             .write_deadline
-            .run(async { w.wr.write_all(&frame).await.map_err(wrap_io_error) })
+            .run(async {
+                if payload.is_empty() {
+                    return w.wr.write_all(&frame).await.map_err(wrap_io_error);
+                }
+                for piece in std::iter::once(&frame[..]).chain(payload[SMALL..].chunks(PACE)) {
+                    self.write_in_pace(&mut w.wr, piece).await?;
+                }
+                Ok(())
+            })
             .await;
         w.pending_write_error = res.as_ref().err().cloned();
         res
+    }
+
+    /// Writes `piece`. Ends with [`WsError::NoRoom`] when that takes longer than [`PACE_TIME`] while
+    /// room is short.
+    async fn write_in_pace(
+        &self,
+        wr: &mut WriteHalf<Box<dyn WsStream>>,
+        piece: &[u8],
+    ) -> Result<(), WsError> {
+        let mut write = std::pin::pin!(wr.write_all(piece));
+        loop {
+            match tokio::time::timeout(PACE_TIME, &mut write).await {
+                Ok(done) => return done.map_err(wrap_io_error),
+                Err(_)
+                    if self.is_server
+                        && matches!(&self.room, Some((room, client)) if room.is_waited_for(client)) =>
+                {
+                    return Err(WsError::NoRoom);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Sends a close frame with `code` and `reason`, waiting up to

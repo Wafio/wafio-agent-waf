@@ -4,23 +4,26 @@
 use std::collections::HashMap;
 use std::net::TcpListener as StdListener;
 use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 use wafio_agent_io::ip_jail::JailTracker;
 use wafio_agent_pages::goodbot::{
     BOT_RANGE_SOURCES, GOOD_BOT_BODY_LIMIT, VerifiedBotChecker, parse_bot_ip_ranges,
+    ranges_from_cidrs,
 };
 use wafio_agent_pages::iprep::{
     AddressRange, FIREHOL_LEVEL1_LIST_URL, FIREHOL_LEVEL2_LIST_URL, IPREP_USER_AGENT,
     ReputationChecker, parse_netset_partial,
 };
 use wafio_control::{
-    AckCode, AgentStats, CacheWrite, CertificateInstall, CertificateSink, ControlConfig,
-    ControlLink, HeartbeatCounters, Hooks, NoEdge,
+    AckCode, AgentStats, BUNDLE_SOURCE_LIVE, CacheWrite, CertificateInstall, CertificateSink,
+    ControlConfig, ControlLink, HeartbeatCounters, Hooks, NoEdge,
 };
+use wafio_geo::ReloadableCountryLookup;
 
 use crate::agent::{Agent, Certificates, Edge, Sink};
 use crate::executor::{Stores, startup_executor};
@@ -33,6 +36,8 @@ use crate::tls::pacer::{self, Statuses};
 /// The control link, once created (the proxy's decision sink exists before it).
 static LINK: OnceLock<Arc<ControlLink>> = OnceLock::new();
 
+/// How long an agent with a cached bundle waits for the control plane before it serves.
+const HELLO_WAIT: Duration = Duration::from_secs(1);
 /// READY=1 after 20 s without any bundle (empty project).
 const READY_FALLBACK: Duration = Duration::from_secs(20);
 /// Store cleaner period.
@@ -41,8 +46,11 @@ const CLEANUP_EVERY: Duration = Duration::from_secs(120);
 const KEY_LOCK_POLL: Duration = Duration::from_millis(200);
 /// How often the response cache looks at the free space of its file system.
 const CACHE_TICK: Duration = Duration::from_secs(60);
-/// FireHOL refresh period.
+/// FireHOL refresh period, the crawler ranges too.
 const IPREP_REFRESH: Duration = Duration::from_secs(24 * 3600);
+/// The pause after a download of one of those lists that failed; it doubles with each further
+/// failure, up to the period.
+const FIRST_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The `Hello.features` entry of an agent that serves the maintenance page.
 const FEATURE_MAINTENANCE_MODE: &str = "maintenance_mode";
 /// The `Hello.features` entry of an agent that serves apps over HTTPS from its key directory: it
@@ -65,15 +73,42 @@ const FEATURE_PATH_UPSTREAMS: &str = "path_upstreams";
 const FEATURE_BODY_SPOOL: &str = "body_spool";
 /// Hello.features: a condition of a custom rule with `each_value` is applied.
 const FEATURE_RULE_EACH_VALUE: &str = "rule_each_value";
+/// The agent takes `proxy_config.fingerprint_headers_any_peer`.
+const FEATURE_FINGERPRINT_HEADERS: &str = "fingerprint_headers";
+/// The agent takes `proxy_config.verify_crawler_addresses`.
+const FEATURE_CRAWLER_ADDRESSES: &str = "crawler_addresses";
+/// Hello.features: a regex of a custom rule reads a request head or field past the request's regex
+/// budget.
+const FEATURE_RULE_LONG_TEXT: &str = "rule_long_text";
+/// Hello.features: `access_below`, `access_open`, `on_failure` of a field rule, `ipv6_network`,
+/// `count_window_sec` and `challenge.follow_mode` are applied, and an unblock of the block policy by
+/// client address clears every record of that address.
+const FEATURE_POLICY_CHOICES: &str = "policy_choices";
+/// The engine gives each request a bot score.
+const FEATURE_BOT_SCORE: &str = "bot_score";
 
-struct Stats;
+/// A stored bundle can hold old published crawler addresses: they count as current only while the
+/// bundle comes from the control plane and the link to it was up this recently.
+const CRAWLER_LISTS_LAST: Duration = Duration::from_secs(48 * 3600);
+const CRAWLER_LISTS_TICK: Duration = Duration::from_secs(60);
+
+fn crawler_lists_current(bundle_source: &str, link_up: Option<Instant>, now: Instant) -> bool {
+    bundle_source == BUNDLE_SOURCE_LIVE
+        && link_up.is_some_and(|up| now.duration_since(up) < CRAWLER_LISTS_LAST)
+}
+
+/// What the heartbeat reads; `None` only in test hooks, which have no proxy.
+struct Stats(Option<Arc<wafio_proxy::Proxy>>);
 
 impl AgentStats for Stats {
     fn counters(&self) -> HeartbeatCounters {
         crate::metrics::heartbeat_counters()
     }
     fn host_info_json(&self) -> Vec<u8> {
-        crate::hostinfo::heartbeat_host_info()
+        let proxy = self.0.as_ref();
+        crate::hostinfo::heartbeat_host_info(
+            proxy.map(|p| p.connection_report()).unwrap_or_default(),
+        )
     }
 }
 
@@ -108,6 +143,13 @@ fn emit_decision(ev: wafio_proxy::DecisionEvent) {
         payload_type: ev.payload_type,
         coverage: ev.coverage,
         status: ev.status,
+        bot_score: ev.bot_score,
+        bot_signs: ev.bot_signs,
+        good_bot: ev.good_bot,
+        request_id: ev.request_id,
+        signed_in: ev.signed_in,
+        tuning_components: ev.tuning_components,
+        tuning_engines: ev.tuning_engines,
     });
 }
 
@@ -130,7 +172,7 @@ pub fn test_hooks() -> Hooks {
         bundles: Arc::new(AcceptAll),
         certificates: Arc::new(NoCertificates),
         edge: Arc::new(NoEdge),
-        stats: Arc::new(Stats),
+        stats: Arc::new(Stats(None)),
         security_data: Arc::new(crate::security_data::AgentSecurityData),
         redact: crate::redact::mask_decision_event,
         on_dial,
@@ -185,17 +227,18 @@ fn on_dial(server_addr: &str) {
 
 /// Reads the netset file, or fetches it (GitHub, UA `wafio-iprep/1.0`, 60 s) without a file:
 /// the ranges and the error, which are returned together (a line of 64 KiB or more
-/// ends the parse with the ranges read so far; a failed open or request has none).
+/// ends the parse with the ranges read so far; a failed open or request has none). A download
+/// counts only with status 200 and at least one range.
 fn read_netset(path: &str, url: &str) -> (Vec<AddressRange>, Option<String>) {
     let data = if path.is_empty() {
-        // Whatever body comes back is parsed, whatever the status.
         match crate::httpclient::get_blocking(
             url,
             IPREP_USER_AGENT,
             256 << 20,
             Duration::from_secs(60),
         ) {
-            Ok(r) => r.body,
+            Ok(r) if r.status == 200 => r.body,
+            Ok(r) => return (Vec::new(), Some(format!("HTTP {}", r.status))),
             Err(e) => return (Vec::new(), Some(e)),
         }
     } else {
@@ -209,41 +252,91 @@ fn read_netset(path: &str, url: &str) -> (Vec<AddressRange>, Option<String>) {
             }
         }
     };
-    parse_netset_partial(&data, None)
-}
-
-/// A first load where one list failed installs that list's partial ranges (`load_partial`).
-fn load_iprep(c: &ReputationChecker, l1: &str, l2: &str) {
-    let msg = c.load_partial(
-        read_netset(l1, FIREHOL_LEVEL1_LIST_URL),
-        read_netset(l2, FIREHOL_LEVEL2_LIST_URL),
-        !l1.is_empty() || !l2.is_empty(),
-    );
-    info!("{msg}");
-}
-
-/// The good-bot sources. `WAFIO_TEST_GOODBOT_SOURCES=Name=url,Name=url`
-/// replaces them (set but empty: none), so the binary's tests never call Google and Bing
-/// (a test seam).
-fn good_bot_sources() -> Vec<(String, String)> {
-    match std::env::var("WAFIO_TEST_GOODBOT_SOURCES") {
-        Ok(v) => v
-            .split(',')
-            .filter_map(|kv| kv.split_once('='))
-            .map(|(n, u)| (n.trim().to_string(), u.trim().to_string()))
-            .collect(),
-        Err(_) => BOT_RANGE_SOURCES
-            .iter()
-            .map(|s| (s.name.to_string(), s.url.to_string()))
-            .collect(),
+    match parse_netset_partial(&data, None) {
+        (ranges, None) if path.is_empty() && ranges.is_empty() => {
+            (ranges, Some("an empty download".into()))
+        }
+        read => read,
     }
 }
 
-/// Refreshes from every known source, merged; a failed source keeps nothing of
-/// its own but the others still publish.
-fn refresh_good_bots(c: &VerifiedBotChecker) {
+/// A first load where one list failed installs that list's partial ranges (`load_partial`).
+/// What the loads of the two lists keep between them.
+#[derive(Clone, Default)]
+struct ListState {
+    /// The security data directory; empty without one.
+    data_dir: String,
+    downloaded: Arc<[AtomicBool; 2]>,
+    told: Arc<AtomicBool>,
+}
+
+/// Loads both lists, each a `(file, url)`; the file is empty for a list that is downloaded.
+/// Whether both were read.
+fn load_iprep(c: &ReputationChecker, lists: [(&str, &str); 2], state: &ListState) -> bool {
+    let mut read = true;
+    let mut local = false;
+    let mut level = |i: usize| {
+        let (file, url) = lists[i];
+        let got = read_netset(file, url);
+        local |= !file.is_empty();
+        read &= got.1.is_none();
+        if !file.is_empty() {
+            return got;
+        }
+        let Some(error) = &got.1 else {
+            state.downloaded[i].store(true, Ordering::Relaxed);
+            return got;
+        };
+        // A list that was downloaded stays: the file may be older.
+        if state.data_dir.is_empty() || state.downloaded[i].load(Ordering::Relaxed) {
+            return got;
+        }
+        let name = url.rsplit('/').next().unwrap_or_default();
+        let kept = std::path::Path::new(&state.data_dir)
+            .join("firehol")
+            .join(name);
+        match read_netset(&kept.to_string_lossy(), url) {
+            (ranges, None) if !ranges.is_empty() => {
+                local = true;
+                if !state.told.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "[iprep] download failed ({error}): using the lists in {}/firehol",
+                        state.data_dir
+                    );
+                }
+                (ranges, None)
+            }
+            _ => got,
+        }
+    };
+    let (level1, level2) = (level(0), level(1));
+    let msg = c.load_partial(level1, level2, local);
+    info!("{msg}");
+    read
+}
+
+/// The good-bot sources. In a build with `test-good-bot-sources`, `WAFIO_TEST_GOODBOT_SOURCES=Name=url,Name=url`
+/// replaces them (set but empty: none), so the binary's tests never call Google and Bing.
+fn good_bot_sources() -> Vec<(String, String)> {
+    #[cfg(feature = "test-good-bot-sources")]
+    if let Ok(v) = std::env::var("WAFIO_TEST_GOODBOT_SOURCES") {
+        return v
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(n, u)| (n.trim().to_string(), u.trim().to_string()))
+            .collect();
+    }
+    BOT_RANGE_SOURCES
+        .iter()
+        .map(|s| (s.name.to_string(), s.url.to_string()))
+        .collect()
+}
+
+/// Refreshes from every source; one that fails keeps the ranges it had. Whether all of them loaded.
+fn refresh_good_bots(c: &VerifiedBotChecker, sources: Vec<(String, String)>) -> bool {
     let mut per_source = Vec::new();
-    for (name, url) in good_bot_sources() {
+    let count = sources.len();
+    for (name, url) in sources {
         // Timeout 30 s, body cut at 2 MiB.
         let fetched = crate::httpclient::get_blocking(
             &url,
@@ -252,18 +345,49 @@ fn refresh_good_bots(c: &VerifiedBotChecker) {
             Duration::from_secs(30),
         )
         .and_then(|r| {
+            if r.status != 200 {
+                return Err(format!("HTTP {}", r.status));
+            }
             let body = &r.body[..r.body.len().min(GOOD_BOT_BODY_LIMIT)];
             parse_bot_ip_ranges(body)
         });
         match fetched {
-            Ok(r) => {
-                info!("[goodbot] loaded {name}: {} IPv4 ranges", r.len());
-                per_source.push(r);
+            Ok(cidrs) => {
+                let v4 = ranges_from_cidrs(&cidrs).len();
+                info!(
+                    "[goodbot] loaded {name}: {v4} IPv4 ranges, {} IPv6",
+                    cidrs.len() - v4
+                );
+                per_source.push((name, cidrs));
             }
             Err(e) => info!("[goodbot] fetch {name}: {e} (keeping previous data)"),
         }
     }
-    c.refresh(per_source);
+    c.refresh(&per_source);
+    per_source.len() == count
+}
+
+/// Runs `load` now, once a period and after each download the control plane asked for; after a run that failed, sooner.
+async fn keep_loaded(
+    load: impl Fn() -> bool + Clone + Send + 'static,
+    downloads: &'static tokio::sync::Notify,
+) {
+    let mut pause = FIRST_RETRY;
+    loop {
+        let mut fetched = std::pin::pin!(downloads.notified());
+        // From here on, so that a download during the load counts.
+        fetched.as_mut().enable();
+        let loaded = tokio::task::spawn_blocking(load.clone())
+            .await
+            .unwrap_or(false);
+        let wait = if loaded { IPREP_REFRESH } else { pause };
+        pause = if loaded {
+            FIRST_RETRY
+        } else {
+            (pause * 2).min(IPREP_REFRESH)
+        };
+        let _ = tokio::time::timeout(wait, fetched).await;
+    }
 }
 
 /// The whole siteverify exchange (connect, send, read): the visitor waits on it and a verify
@@ -334,6 +458,7 @@ pub async fn run_waf_agent(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+    let is_upgrade = !inherited.is_empty();
 
     let mut cfg = ControlConfig::load(
         &f.grpc_server,
@@ -358,6 +483,10 @@ pub async fn run_waf_agent(
         FEATURE_PATH_UPSTREAMS.into(),
         FEATURE_BODY_SPOOL.into(),
         FEATURE_RULE_EACH_VALUE.into(),
+        FEATURE_FINGERPRINT_HEADERS.into(),
+        FEATURE_CRAWLER_ADDRESSES.into(),
+        FEATURE_RULE_LONG_TEXT.into(),
+        FEATURE_POLICY_CHOICES.into(),
     ];
     // Only an agent that could use its key directory at start takes certificates: without one the
     // `tls` objects of its bundles are ignored, and the control plane must not send a key.
@@ -367,6 +496,11 @@ pub async fn run_waf_agent(
     if !wafio_engine_api::engine().info().installed {
         cfg.features
             .push(crate::gaps::FEATURE_NO_SEMANTIC_ENGINE.into());
+    }
+    // One model for the life of the agent: it keeps what clients did across bundles.
+    let bot_model = wafio_engine_api::engine().new_bot_model();
+    if bot_model.is_some() {
+        cfg.features.push(FEATURE_BOT_SCORE.into());
     }
     cfg.component_paths = f.component_paths();
     let data_dir = f.resolved_security_data_dir();
@@ -447,7 +581,7 @@ pub async fn run_waf_agent(
             } else {
                 info!(
                     "IP jail threshold off; a block policy with target kernel still jails at {}",
-                    f.jail_url
+                    wafio_bytetext::url::without_userinfo(&f.jail_url)
                 )
             }
         }
@@ -457,6 +591,7 @@ pub async fn run_waf_agent(
     }
     let stores = Stores::new();
     let base = startup_executor(&stores, &f.geo_country_db, jail)?;
+    let countries = base.countries.clone();
     let iprep = Arc::new(ReputationChecker::new());
     let good_bots = Arc::new(VerifiedBotChecker::new());
 
@@ -477,6 +612,8 @@ pub async fn run_waf_agent(
     opts.body_spool = crate::cache::body_spool(&cache, &spool_limit);
     opts.ip_rep = Some(iprep.clone());
     opts.good_bots = Some(good_bots.clone());
+    opts.bot_model = bot_model;
+    let crawler_lists = opts.crawler_lists_current.clone();
     opts.captcha = Some(Arc::new(Captcha {
         timeout: SITEVERIFY_TIMEOUT,
     }));
@@ -499,7 +636,10 @@ pub async fn run_waf_agent(
     let agent = Arc::new(agent);
     if ordering {
         let directory = f.resolved_acme_directory()?;
-        info!("[acme] certificates are ordered from {directory}");
+        info!(
+            "[acme] certificates are ordered from {}",
+            wafio_bytetext::url::without_userinfo(&directory)
+        );
         agent.start_acme(
             Arc::new(crate::tls::acme::instant::InstantAcme::new(
                 crate::tls::acme::http::Http::new(),
@@ -514,7 +654,7 @@ pub async fn run_waf_agent(
             bundles: Arc::new(Sink(agent.clone())),
             certificates: Arc::new(Certificates(agent.clone())),
             edge: Arc::new(Edge(agent.clone())),
-            stats: Arc::new(Stats),
+            stats: Arc::new(Stats(Some(proxy.clone()))),
             security_data: Arc::new(crate::security_data::AgentSecurityData),
             redact: crate::redact::mask_decision_event,
             on_dial,
@@ -522,13 +662,58 @@ pub async fn run_waf_agent(
         cache_write(),
     );
     let _ = LINK.set(link.clone());
+    let watched = link.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CRAWLER_LISTS_TICK);
+        let mut up = None;
+        loop {
+            tick.tick().await;
+            let now = Instant::now();
+            if watched.connected() {
+                up = Some(now);
+            }
+            let source = watched.bundle_status().0;
+            crawler_lists.store(crawler_lists_current(&source, up, now), Ordering::Relaxed);
+        }
+    });
     let status_link = link.clone();
     tokio::spawn(pacer::run(offers, move |status| {
         status_link.report_certificate_status(status)
     }));
 
     // Probe the control plane: credential errors exit; an outage starts from the cache.
-    if let Err(e) = link.exchange_hello().await {
+    // Visitors wait for this answer, so with a cache one that does not come soon counts as an outage. On an upgrade the
+    // old process still serves, and a refused new one must end before it takes over.
+    let (l, probe) = (link.clone(), link.clone());
+    let cached = tokio::task::spawn_blocking(move || l.is_cached_bundle_usable());
+    let mut hello = tokio::spawn(async move { probe.exchange_hello().await });
+    let first = if is_upgrade {
+        Ok((&mut hello).await)
+    } else {
+        tokio::time::timeout(HELLO_WAIT, &mut hello).await
+    };
+    let usable = !matches!(first, Ok(Ok(Ok(())))) && cached.await.unwrap_or(false);
+    let answer = match first {
+        Ok(answer) => answer,
+        Err(_) if usable => {
+            info!(
+                "[wafio-waf-agent] no answer from the control plane yet; starting from cached bundle and connecting in the background"
+            );
+            tokio::spawn(async move {
+                // An agent that the control plane refuses ends, also when it says so late.
+                if let Ok(Err(e)) = hello.await
+                    && e.rejected()
+                {
+                    tracing::error!("control-plane rejected agent: {e}");
+                    std::process::exit(1);
+                }
+            });
+            Ok(Ok(()))
+        }
+        Err(_) => hello.await,
+    };
+    let failed = answer.map_err(|e| e.to_string())?.err();
+    if let Some(e) = failed {
         if e.rejected() {
             let msg = e
                 .grpc_status()
@@ -536,12 +721,6 @@ pub async fn run_waf_agent(
                 .unwrap_or_default();
             return Err(format!("control-plane rejected agent: {msg}"));
         }
-        let usable = {
-            let l = link.clone();
-            tokio::task::spawn_blocking(move || l.is_cached_bundle_usable())
-                .await
-                .unwrap_or(false)
-        };
         if !usable {
             return Err(format!("initial handshake failed: {e}"));
         }
@@ -624,21 +803,44 @@ pub async fn run_waf_agent(
         });
     }
     let gb = good_bots.clone();
-    tokio::spawn(async move {
-        loop {
-            let g = gb.clone();
-            let _ = tokio::task::spawn_blocking(move || refresh_good_bots(&g)).await;
-            tokio::time::sleep(IPREP_REFRESH).await;
-        }
-    });
+    let downloads = &crate::security_data::LISTS_FETCHED;
+    let country_db = f.geo_country_db.clone();
+    if !country_db.is_empty() {
+        tokio::spawn(async move {
+            let mut fetched = Box::pin(downloads.notified());
+            loop {
+                fetched.await;
+                // From here on, so that a download during the load counts.
+                fetched = Box::pin(downloads.notified());
+                fetched.as_mut().enable();
+                let (countries, path) = (countries.clone(), country_db.clone());
+                let _ = tokio::task::spawn_blocking(move || match countries.reload(&path) {
+                    Ok(()) => info!("[geo] country database loaded again"),
+                    Err(e) => {
+                        info!("[geo] country database not loaded: {e} (keeping previous data)")
+                    }
+                })
+                .await;
+            }
+        });
+    }
+    tokio::spawn(keep_loaded(
+        move || refresh_good_bots(&gb, good_bot_sources()),
+        downloads,
+    ));
     let (l1, l2) = (f.iprep_level1_file.clone(), f.iprep_level2_file.clone());
-    tokio::spawn(async move {
-        loop {
-            let (c, a, b) = (iprep.clone(), l1.clone(), l2.clone());
-            let _ = tokio::task::spawn_blocking(move || load_iprep(&c, &a, &b)).await;
-            tokio::time::sleep(IPREP_REFRESH).await;
-        }
-    });
+    let lists = ListState {
+        data_dir: f.resolved_security_data_dir(),
+        ..Default::default()
+    };
+    let load = move || {
+        let both = [
+            (l1.as_str(), FIREHOL_LEVEL1_LIST_URL),
+            (l2.as_str(), FIREHOL_LEVEL2_LIST_URL),
+        ];
+        load_iprep(&iprep, both, &lists)
+    };
+    tokio::spawn(keep_loaded(load, downloads));
 
     // A process that finds the key directory lock taken (the one it replaces holds it until it has
     // stopped accepting) takes it as soon as it is free.
@@ -763,6 +965,27 @@ fn whole_seconds_text(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crawler_addresses_count_only_from_a_live_bundle_and_a_link_up_in_two_days() {
+        let start = super::Instant::now();
+        let hours = |h: u64| start + super::Duration::from_secs(h * 3600);
+        for (source, up, now, current) in [
+            ("live", Some(start), start, true),
+            ("live", Some(start), hours(47), true),
+            ("live", Some(start), hours(48), false),
+            ("live", None, start, false),
+            ("cache", Some(start), start, false),
+            ("cache_stale", Some(start), start, false),
+            ("", Some(start), start, false),
+        ] {
+            assert_eq!(
+                super::crawler_lists_current(source, up, now),
+                current,
+                "{source} {up:?}"
+            );
+        }
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -778,8 +1001,6 @@ mod tests {
         let dir = crate::test_dir::TestDir::new(&format!("wafio-iprep-{}", std::process::id()));
         let (l1, l2) = (dir.join("l1.netset"), dir.join("l2.netset"));
         std::fs::write(&l1, "# block\n5.6.7.8\n").unwrap();
-        // The partial ranges are unsorted and unmerged (they are returned as read), so only a list
-        // that happens to be in order answers the binary search.
         let mut long = b"7.7.7.0/24\n9.9.9.9\n".to_vec();
         long.extend(std::iter::repeat_n(b'1', 70_000));
         long.extend_from_slice(b"\n8.8.8.8\n");
@@ -798,7 +1019,7 @@ mod tests {
         );
 
         let c = ReputationChecker::new();
-        load_iprep(&c, l1.to_str().unwrap(), l2.to_str().unwrap());
+        assert!(!load_iprep(&c, files(&l1, &l2), &ListState::default()));
         assert_eq!(c.check(b"5.6.7.8"), ReputationLevel::Block);
         assert_eq!(
             c.check(b"9.9.9.9"),
@@ -814,13 +1035,145 @@ mod tests {
         // Level 1 failing on a later load keeps the cached level 1 list.
         std::fs::write(&l1, &long).unwrap();
         std::fs::write(&l2, "9.9.9.9\n").unwrap();
-        load_iprep(&c, l1.to_str().unwrap(), l2.to_str().unwrap());
+        assert!(!load_iprep(&c, files(&l1, &l2), &ListState::default()));
         assert_eq!(c.check(b"5.6.7.8"), ReputationLevel::Block);
         assert_eq!(
             c.check(b"7.7.7.9"),
             ReputationLevel::Clean,
             "level 2 reloaded whole"
         );
+        assert!(load_iprep(&c, files(&l2, &l2), &ListState::default()));
+    }
+
+    #[test]
+    fn a_crawler_source_that_fails_counts_as_a_failed_refresh() {
+        let answer = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let list = r#"{"prefixes":[{"ipv4Prefix":"66.249.64.0/27"}]}"#;
+        let (good, _seen, _hold) = provider(answer("200 OK", list), false);
+        let c = VerifiedBotChecker::new();
+        let sources = |second: &str| {
+            vec![
+                ("Googlebot".into(), good.clone()),
+                ("Bingbot".into(), second.into()),
+            ]
+        };
+        assert!(refresh_good_bots(&c, sources(&good)));
+        for (status, body) in [("429 Too Many Requests", list), ("200 OK", "{}")] {
+            let (url, _seen, _hold) = provider(answer(status, body), false);
+            assert!(!refresh_good_bots(&c, sources(&url)), "{status} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_loads_the_lists_again() {
+        static DOWNLOADS: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        let (tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(keep_loaded(move || tx.send(()).is_ok(), &DOWNLOADS));
+        ran.recv().await.expect("the first load");
+        DOWNLOADS.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(10), ran.recv())
+            .await
+            .expect("a second load")
+            .expect("the loop runs");
+    }
+
+    /// After a load that failed the next one comes within minutes, then later and later, up to the
+    /// period of a load that went well.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_load_is_tried_again_sooner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
+        let runs = Arc::new(AtomicUsize::new(0));
+        static NONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        let load = move || {
+            let _ = tx.send(());
+            runs.fetch_add(1, Ordering::SeqCst) == 10
+        };
+        tokio::spawn(keep_loaded(load, &NONE));
+        let mut last = None;
+        let mut minutes = Vec::new();
+        for _ in 0..13 {
+            ran.recv().await.unwrap();
+            let now = tokio::time::Instant::now();
+            if let Some(last) = last.replace(now) {
+                minutes.push((now - last).as_secs() / 60);
+            }
+        }
+        assert_eq!(
+            minutes,
+            [5, 10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440, 5]
+        );
+    }
+
+    fn files<'a>(l1: &'a std::path::Path, l2: &'a std::path::Path) -> [(&'a str, &'a str); 2] {
+        [(l1.to_str().unwrap(), ""), (l2.to_str().unwrap(), "")]
+    }
+
+    /// Without a download, the lists of the security data directory are used; a downloaded list is
+    /// not replaced by them.
+    #[test]
+    fn a_failed_download_reads_the_lists_of_the_data_directory() {
+        let dir =
+            crate::test_dir::TestDir::new(&format!("wafio-iprep-kept-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("firehol")).unwrap();
+        let l1 = dir.join("firehol/firehol_level1.netset");
+        std::fs::write(&l1, "5.6.7.8\n").unwrap();
+        std::fs::write(dir.join("firehol/firehol_level2.netset"), "9.9.9.9\n").unwrap();
+        // Nothing listens on port 1.
+        let lost = [
+            ("", "http://127.0.0.1:1/firehol_level1.netset"),
+            ("", "http://127.0.0.1:1/firehol_level2.netset"),
+        ];
+        let state = ListState {
+            data_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let c = ReputationChecker::new();
+        assert!(!load_iprep(&c, lost, &state), "the download is tried again");
+        assert_eq!(c.check(b"5.6.7.8"), ReputationLevel::Block);
+        assert_eq!(c.check(b"9.9.9.9"), ReputationLevel::Challenge);
+        // A file that was updated is read at the next try.
+        std::fs::write(&l1, "1.1.1.1\n").unwrap();
+        assert!(!load_iprep(&c, lost, &state));
+        assert_eq!(c.check(b"1.1.1.1"), ReputationLevel::Block);
+
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n2.2.2.2\n";
+        let (url, _seen, _hold) = provider(answer.into(), false);
+        load_iprep(&c, [("", url.as_str()), lost[1]], &state);
+        assert_eq!(c.check(b"2.2.2.2"), ReputationLevel::Block);
+        load_iprep(&c, lost, &state);
+        assert_eq!(c.check(b"2.2.2.2"), ReputationLevel::Block);
+        assert_eq!(c.check(b"1.1.1.1"), ReputationLevel::Clean);
+
+        let without = ReputationChecker::new();
+        assert!(!load_iprep(&without, lost, &ListState::default()));
+        assert_eq!(without.check(b"5.6.7.8"), ReputationLevel::Clean);
+    }
+
+    /// A status other than 200, or a body without an address, leaves the list in use.
+    #[test]
+    fn a_failed_download_keeps_the_list() {
+        for answer in [
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\nConnection: close\r\n\r\n1.2.3.4/32",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let (url, _seen, _hold) = provider(answer.into(), false);
+            let c = ReputationChecker::new();
+            c.load_partial(
+                parse_netset_partial(b"5.6.7.8\n", None),
+                (vec![], None),
+                false,
+            );
+            c.load_partial(read_netset("", &url), (vec![], None), false);
+            assert_eq!(c.check(b"5.6.7.8"), ReputationLevel::Block, "{answer}");
+            assert_eq!(c.check(b"1.2.3.4"), ReputationLevel::Clean, "{answer}");
+        }
     }
 
     /// A local siteverify provider: reads one request, sends `answer`, then closes the connection

@@ -13,6 +13,7 @@ use common::*;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use wafio_proxy::BodySpool;
 
 enum Step {
     Send(Vec<u8>),
@@ -279,4 +280,39 @@ async fn a_long_body_with_a_length_is_relayed_as_it_arrives() {
     within("the body", c.read_exact(&mut body)).await.unwrap();
     assert!(body[..FIRST].iter().all(|&b| b == b'a'));
     assert!(body[FIRST..].iter().all(|&b| b == b'b'));
+}
+
+/// Clients that take nothing hold every connection to the application, one with a body too long
+/// to be read ahead and one whose file takes no more: they lose it to the visitor who waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_takes_nothing_does_not_keep_the_last_connection_to_the_application() {
+    let dir = std::env::temp_dir().join(format!("stalled-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    // Of the short ones ten are held whole and eight more in the memory for replies.
+    for (mib, idlers) in [(20, 2), (6, 20)] {
+        let body = vec![b'a'; mib << 20];
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let answer = [head.as_bytes(), &body].concat();
+        let upstream = scripted_upstream(vec![Step::Send(answer)], false).await;
+        let mut site = app("files", free_port(), &format!("http://{upstream}"));
+        site.proxy_config = br#"{"max_conns":2,"conn_wait_ms":20000}"#.to_vec();
+        let mut spool = BodySpool::new(dir.clone());
+        spool.disk_bytes = 2 << 20;
+        let (_h, proxy) = Harness::serve_with(vec![site], |o| o.body_spool = Some(spool));
+        let mut held = Vec::new();
+        for _ in 0..idlers {
+            let mut c = TcpStream::connect(proxy).await.unwrap();
+            c.write_all(&get("/file")).await.unwrap();
+            held.push(c);
+            settle().await;
+        }
+        let mut visitor = Client::connect(proxy).await.unwrap();
+        visitor.0.get_mut().write_all(&get("/file")).await.unwrap();
+        let read = read_reply(&mut visitor.0);
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        let r = read.expect("no connection for the visitor").unwrap();
+        assert!(r.status == 200 && r.body == body, "{mib} MiB: {}", r.status);
+        drop(held);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

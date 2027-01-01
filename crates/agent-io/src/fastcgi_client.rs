@@ -19,12 +19,15 @@
 //! narrow that risk and do not replace the PHP update: every request carries a random id and every reply
 //! record must carry it, and a connection with input waiting is never pooled or reused.
 //!
+//! A reply is held whole up to the length the caller asks for. A longer body is read as it is taken
+//! ([`FastCgiBody`]), so PHP-FPM waits while the taker does.
+//!
 //! Neither mode sends a request again after a failed write: PHP-FPM starts the script before it has read
 //! the whole body, so a second copy could run a POST twice. Request headers are `(name, value)` lines,
 //! grouped by exact name in first-appearance order.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -33,8 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crate::fair_slots::{FairSlots, Slot};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout_at;
 
 use wafio_bytetext::strings::{to_lowercase, to_uppercase, trim_whitespace};
@@ -54,6 +57,10 @@ pub const FCGI_RESPONDER: u8 = 1;
 pub const FCGI_KEEP_CONN: u8 = 1;
 pub const FCGI_VERSION: u8 = 1;
 pub const FCGI_HEADER_SIZE: usize = 8;
+
+/// The most parts of a script path, from the doc root on, that
+/// [`FastCgiConnectionPool::runs_no_script`] looks at.
+const SCRIPT_PATH_PARTS: usize = 64;
 pub const FCGI_MAX_CONTENT: usize = 65535;
 
 /// The request id when connections are not kept: one request for each connection.
@@ -76,7 +83,7 @@ pub struct FastCgiConnection {
     pub id: u64,
     buffered_stream: BufReader<Box<dyn FcgiStream>>,
     last_used_at: Instant,
-    _slot: OwnedSemaphorePermit,
+    slot: Slot,
 }
 
 impl FastCgiConnection {
@@ -157,18 +164,103 @@ pub struct FastCgiConnectionPool {
     keep_conn: bool,
     dial: DialFn,
     timeouts: FastCgiDeadlines,
-    sem: Arc<Semaphore>,
+    slots: Arc<FairSlots>,
     state: Mutex<PoolState>,
     next_connection_id: AtomicU64,
 }
 
 /// The parsed response from PHP-FPM. Headers are grouped
 /// by exact name in first-appearance order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct FastCgiReply {
     pub status: i64,
     pub headers: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     pub body: Vec<u8>,
+    /// Set for a body longer than the caller holds: all of it is read from here, `body` is empty.
+    pub rest: Option<FastCgiBody>,
+}
+
+/// A reply body that is read from PHP-FPM as it is taken. It owns the connection and its pool slot:
+/// only a reply read to its END_REQUEST goes back to the pool. A body dropped before that closes
+/// the connection, which ends the script at its next write.
+pub struct FastCgiBody {
+    pool: Arc<FastCgiConnectionPool>,
+    /// `None` once the reply ended, failed or was left in the middle of a read.
+    connection: Option<FastCgiConnection>,
+    request_id: u16,
+    /// The records read before the body was known to be long, not taken yet.
+    held: VecDeque<Vec<u8>>,
+    length: Option<u64>,
+    /// Bytes still due of `length`.
+    due: u64,
+}
+
+impl std::fmt::Debug for FastCgiBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastCgiBody")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FastCgiBody {
+    /// The exact length of the body, when the reply declared one.
+    pub fn length(&self) -> Option<u64> {
+        self.length
+    }
+
+    /// Whether pieces that were read before the body was known to be long are still to be taken.
+    pub fn is_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The next piece of the body; `None` at the end of the reply. PHP-FPM may be quiet for the
+    /// read deadline before each piece. A reply that breaks off or ends short of its declared
+    /// length is an error; bytes past that length are dropped.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        while let Some(piece) = self.held.pop_front() {
+            let piece = self.within_length(piece);
+            if !piece.is_empty() {
+                return Ok(Some(piece));
+            }
+        }
+        // Out of `self` while it is read: an error or a dropped future closes it.
+        let Some(mut c) = self.connection.take() else {
+            return Err("fcgi: the reply is over".into());
+        };
+        let deadline = self.pool.deadline(self.pool.timeouts.read);
+        loop {
+            match read_record(&mut c.buffered_stream, deadline, self.request_id).await? {
+                (FCGI_STDOUT, content) => {
+                    let content = self.within_length(content);
+                    if !content.is_empty() {
+                        self.connection = Some(c);
+                        return Ok(Some(content));
+                    }
+                }
+                (FCGI_END_REQUEST, end) => {
+                    request_completed(&end)?;
+                    if self.due > 0 {
+                        return Err(format!(
+                            "fcgi: the reply ended {} bytes short of its Content-Length",
+                            self.due
+                        ));
+                    }
+                    self.pool.put(c);
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn within_length(&mut self, mut piece: Vec<u8>) -> Vec<u8> {
+        if self.length.is_some() {
+            piece.truncate(usize::try_from(self.due).unwrap_or(usize::MAX));
+            self.due -= piece.len() as u64;
+        }
+        piece
+    }
 }
 
 impl FastCgiConnectionPool {
@@ -215,7 +307,7 @@ impl FastCgiConnectionPool {
             keep_conn: false,
             dial,
             timeouts: to,
-            sem: Arc::new(Semaphore::new(max_conns)),
+            slots: FairSlots::new(max_conns),
             state: Mutex::new(PoolState {
                 idle: Vec::new(),
                 closed: false,
@@ -253,7 +345,7 @@ impl FastCgiConnectionPool {
 
     /// Open connections (slots in use).
     pub fn open_connection_count(&self) -> usize {
-        self.connection_limit - self.sem.available_permits()
+        self.connection_limit - self.slots.free()
     }
 
     /// Idle connections waiting in the pool.
@@ -265,9 +357,14 @@ impl FastCgiConnectionPool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The most recently used idle connection, or a new dial.
+    #[cfg(test)]
+    async fn get(self: &Arc<Self>) -> Result<FastCgiConnection, String> {
+        self.get_for(b"").await
+    }
+
+    /// The most recently used idle connection, or a new dial, for the client at `remote`.
     /// Stale idle connections are closed and give their slot back.
-    pub async fn get(self: &Arc<Self>) -> Result<FastCgiConnection, String> {
+    async fn get_for(self: &Arc<Self>, remote: &[u8]) -> Result<FastCgiConnection, String> {
         let mut stale = Vec::new();
         let found = {
             let mut st = self.lock();
@@ -284,25 +381,25 @@ impl FastCgiConnectionPool {
             found
         };
         drop(stale);
-        if let Some(c) = found {
+        if let Some(mut c) = found {
+            c.slot.move_to(remote);
             return Ok(c);
         }
-        let slot = match self.sem.clone().try_acquire_owned() {
-            Ok(s) => s,
-            Err(_) => match tokio::time::timeout(
-                self.timeouts.slot_wait,
-                self.sem.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => {
-                    return Err(format!(
-                        "fcgi pool exhausted (max {} conns)",
-                        self.connection_limit
-                    ));
+        let slot = match self.slots.try_acquire(remote) {
+            Some(s) => s,
+            None => {
+                let free = self.slots.acquire(remote);
+                let wait = tokio::time::timeout(self.timeouts.slot_wait, free);
+                match crate::queue::queued(wait).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return Err(format!(
+                            "fcgi pool exhausted (max {} conns)",
+                            self.connection_limit
+                        ));
+                    }
                 }
-            },
+            }
         };
         let conn = (self.dial)()
             .await
@@ -311,7 +408,7 @@ impl FastCgiConnectionPool {
             id: self.next_connection_id.fetch_add(1, Ordering::Relaxed),
             buffered_stream: BufReader::with_capacity(16384, conn),
             last_used_at: Instant::now(),
-            _slot: slot,
+            slot,
         })
     }
 
@@ -427,6 +524,46 @@ impl FastCgiConnectionPool {
         std::fs::metadata(std::ffi::OsStr::from_bytes(&file)).is_ok_and(|m| m.is_file())
     }
 
+    /// Whether `target`, as [`Self::build_cgi_variables`] gets it, names a script that is not there
+    /// and leads through a file that is no script, which the server would then take for the script
+    /// (`cgi.fix_pathinfo`). `false` for files this process cannot see. Reads the disk, once for each
+    /// folder of the path that exists; a path with more than [`SCRIPT_PATH_PARTS`] of them is `true`.
+    pub fn runs_no_script(&self, target: &[u8]) -> bool {
+        self.runs_no_script_with(target, |name| std::fs::metadata(name))
+    }
+
+    fn runs_no_script_with(
+        &self,
+        target: &[u8],
+        mut stat: impl FnMut(&std::ffi::OsStr) -> std::io::Result<std::fs::Metadata>,
+    ) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let path = target.split(|&c| c == b'?').next().unwrap_or_default();
+        let file = join_paths(&[&self.site_root, &normalize_path(path)]);
+        if self.site_root.is_empty() || !self.names_script(&file) {
+            return false;
+        }
+        let root = normalize_path(&self.site_root).len();
+        let mut ends = (root..file.len())
+            .filter(|&i| file[i] == b'/')
+            .chain([file.len()]);
+        // The first part that is no folder decides: nothing is below a file or a missing name.
+        for end in ends.by_ref().take(SCRIPT_PATH_PARTS) {
+            match stat(std::ffi::OsStr::from_bytes(&file[..end])) {
+                Ok(m) if m.is_dir() => {}
+                // PHP-FPM runs a `.phar` archive by default, and applications are shipped as one.
+                Ok(m) => {
+                    return m.is_file()
+                        && !self.names_script(&file[..end])
+                        && !file[..end].ends_with(b".phar");
+                }
+                Err(_) => return false,
+            }
+        }
+        // More folders than are looked at.
+        ends.next().is_some()
+    }
+
     /// The CGI/1.1 environment of one request. `script` is the script to run when the path names
     /// a folder (decoded, below the site root); `None` takes it from the path: the script it
     /// names, else the index of the site root.
@@ -539,7 +676,9 @@ impl FastCgiConnectionPool {
     /// One request over FastCGI. A failed write is not retried: PHP-FPM starts the script before it has read
     /// the whole body, so a retry could run a POST twice. Without `keep_conn` the connection is closed when
     /// this returns; with it, a connection that carried a good reply goes back to the idle stack and any other
-    /// is closed.
+    /// is closed. `whole` says of a length whether a body that long is held here: it is asked with the length
+    /// the reply declares and as the body grows. After a no the body comes in [`FastCgiReply::rest`], which
+    /// keeps the connection until it ends.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_request(
         self: &Arc<Self>,
@@ -550,6 +689,7 @@ impl FastCgiConnectionPool {
         remote_addr: &[u8],
         headers: &HeaderLines,
         body: &(impl BodyPieces + ?Sized),
+        whole: impl FnMut(usize) -> bool,
     ) -> Result<FastCgiReply, String> {
         // Random on a kept connection: the reply to a request smuggled in a body carries an id its
         // sender chose, and it must not match the id of a later request.
@@ -558,7 +698,7 @@ impl FastCgiConnectionPool {
         } else {
             FCGI_REQUEST_ID
         };
-        let mut c = self.get().await?;
+        let mut c = self.get_for(remote_addr).await?;
         self.execute(
             &mut c,
             req_id,
@@ -571,9 +711,8 @@ impl FastCgiConnectionPool {
             body,
         )
         .await?;
-        let reply = self.collect_reply(&mut c, req_id).await?;
-        self.put(c);
-        Ok(reply)
+        self.collect_reply(c, req_id, method == b"HEAD", whole)
+            .await
     }
 
     fn deadline(&self, d: Duration) -> Option<tokio::time::Instant> {
@@ -647,49 +786,153 @@ impl FastCgiConnectionPool {
         send_empty_record(w, deadline, req_id, FCGI_STDIN).await
     }
 
-    /// Reads STDOUT / STDERR / END_REQUEST records. A record for another request id means the
-    /// connection no longer carries our reply, so it is an error and the caller closes the connection.
+    /// Reads STDOUT / STDERR / END_REQUEST records until the reply ends, or until `whole` refuses
+    /// the length its body has or says it has: the rest then stays on the connection. An answer with
+    /// `no_body` has nothing to take piece by piece.
     async fn collect_reply(
-        &self,
-        c: &mut FastCgiConnection,
+        self: &Arc<Self>,
+        mut c: FastCgiConnection,
         req_id: u16,
+        mut no_body: bool,
+        mut whole: impl FnMut(usize) -> bool,
     ) -> Result<FastCgiReply, String> {
         let deadline = self.deadline(self.timeouts.read);
-        let mut stdout = Vec::new();
-        let mut hdr = [0u8; FCGI_HEADER_SIZE];
+        // STDOUT up to the blank line that ends the head; then the body, record by record, so that
+        // what is handed on is freed piece by piece.
+        let mut head = Vec::new();
+        let mut pieces = VecDeque::new();
+        let (mut headed, mut declares_more, mut len) = (false, false, 0);
         loop {
-            read_exact(&mut c.buffered_stream, deadline, &mut hdr)
-                .await
-                .map_err(|e| format!("fcgi: read header: {e}"))?;
-            let record_type = hdr[1];
-            let record_request_id = u16::from_be_bytes([hdr[2], hdr[3]]);
-            if record_request_id != req_id {
-                return Err(format!(
-                    "fcgi: reply record for request {record_request_id}, expected {req_id}"
-                ));
+            match read_record(&mut c.buffered_stream, deadline, req_id).await? {
+                (FCGI_STDOUT, content) if headed => {
+                    len += content.len();
+                    pieces.push_back(content);
+                }
+                (FCGI_STDOUT, content) => {
+                    head.extend_from_slice(&content);
+                    len = head.len();
+                    if let Some(at) = body_start(&head) {
+                        headed = true;
+                        let start = head.split_off(at);
+                        len = start.len();
+                        pieces.push_back(start);
+                        let parsed = parse_cgi_reply(&head);
+                        // 1xx, 204 and 304 send no body.
+                        if matches!(parsed.status, 100..=199 | 204 | 304) {
+                            no_body = true;
+                        }
+                        declares_more = !no_body
+                            && declared_length(&parsed)
+                                .is_some_and(|n| !whole(usize::try_from(n).unwrap_or(usize::MAX)));
+                    }
+                }
+                (FCGI_END_REQUEST, end) => {
+                    request_completed(&end)?;
+                    self.put(c);
+                    let mut reply = parse_cgi_reply(&head);
+                    if headed {
+                        reply.body = Vec::from(pieces).concat();
+                    }
+                    return Ok(reply);
+                }
+                // PHP errors (STDERR) go to the PHP-FPM log.
+                _ => continue,
             }
-            let content_len = usize::from(hdr[4]) << 8 | usize::from(hdr[5]);
-            let padding_len = usize::from(hdr[6]);
-            let mut content = vec![0u8; content_len];
-            if content_len > 0 {
-                read_exact(&mut c.buffered_stream, deadline, &mut content)
-                    .await
-                    .map_err(|e| format!("fcgi: read content: {e}"))?;
+            if no_body || (!declares_more && whole(len)) {
+                continue;
             }
-            if padding_len > 0 {
-                let mut pad = vec![0u8; padding_len];
-                read_exact(&mut c.buffered_stream, deadline, &mut pad)
-                    .await
-                    .map_err(|e| format!("fcgi: discard padding: {e}"))?;
+            // A reply with no blank line so far is all body.
+            if !headed {
+                pieces.push_back(std::mem::take(&mut head));
             }
-            match record_type {
-                FCGI_STDOUT => stdout.extend_from_slice(&content),
-                FCGI_STDERR => {} // PHP errors go to the PHP-FPM log
-                FCGI_END_REQUEST => return Ok(parse_cgi_reply(&stdout)),
-                _ => {}
-            }
+            let mut reply = parse_cgi_reply(&head);
+            // A length the body passed while it was still being held is not its length.
+            let length = declared_length(&reply).filter(|&n| n >= len as u64);
+            reply.rest = Some(FastCgiBody {
+                pool: self.clone(),
+                connection: Some(c),
+                request_id: req_id,
+                held: pieces,
+                length,
+                due: length.unwrap_or(0),
+            });
+            return Ok(reply);
         }
     }
+}
+
+/// The next record of the reply to request `req_id`: its type and content. A record for another
+/// request id means the connection no longer carries our reply, so it is an error and the caller
+/// closes the connection.
+async fn read_record<R: AsyncRead + Unpin>(
+    r: &mut R,
+    deadline: Option<tokio::time::Instant>,
+    req_id: u16,
+) -> Result<(u8, Vec<u8>), String> {
+    let mut hdr = [0u8; FCGI_HEADER_SIZE];
+    read_exact(r, deadline, &mut hdr)
+        .await
+        .map_err(|e| format!("fcgi: read header: {e}"))?;
+    let record_request_id = u16::from_be_bytes([hdr[2], hdr[3]]);
+    if record_request_id != req_id {
+        return Err(format!(
+            "fcgi: reply record for request {record_request_id}, expected {req_id}"
+        ));
+    }
+    let content_len = usize::from(hdr[4]) << 8 | usize::from(hdr[5]);
+    let padding_len = usize::from(hdr[6]);
+    let mut content = vec![0u8; content_len];
+    if content_len > 0 {
+        read_exact(r, deadline, &mut content)
+            .await
+            .map_err(|e| format!("fcgi: read content: {e}"))?;
+    }
+    if padding_len > 0 {
+        let mut pad = [0u8; 255];
+        read_exact(r, deadline, &mut pad[..padding_len])
+            .await
+            .map_err(|e| format!("fcgi: discard padding: {e}"))?;
+    }
+    Ok((hdr[1], content))
+}
+
+/// An END_REQUEST whose protocol status is not FCGI_REQUEST_COMPLETE: the server did not run the
+/// request to its end.
+fn request_completed(end_request: &[u8]) -> Result<(), String> {
+    match end_request.get(4) {
+        Some(&status) if status != 0 => Err(format!(
+            "fcgi: request not completed, protocol status {status}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Where the body of a CGI reply starts: after its first blank line.
+fn body_start(data: &[u8]) -> Option<usize> {
+    let crlf = find(data, b"\r\n\r\n").map(|i| i + 4);
+    let lf = find(&data[..crlf.unwrap_or(data.len())], b"\n\n").map(|i| i + 2);
+    lf.or(crlf)
+}
+
+/// The body length the application declared: its `Content-Length` lines agree, and no
+/// `Transfer-Encoding` says otherwise.
+fn declared_length(reply: &FastCgiReply) -> Option<u64> {
+    let values = |name: &'static [u8]| {
+        reply
+            .headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .flat_map(|(_, v)| v)
+    };
+    if values(b"Transfer-Encoding").next().is_some() {
+        return None;
+    }
+    let mut lengths = values(b"Content-Length");
+    let first = lengths.next()?;
+    if !lengths.all(|v| v == first) || !first.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(first).ok()?.parse().ok()
 }
 
 /// A request body the client sends a piece at a time.
@@ -832,17 +1075,12 @@ pub fn encode_name_value_pairs(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 
 /// Parses CGI headers + body. `Status:` sets the status.
 pub fn parse_cgi_reply(data: &[u8]) -> FastCgiReply {
-    let (header_part, body): (&[u8], &[u8]) = if let Some(i) = find(data, b"\r\n\r\n") {
-        (&data[..i], &data[i + 4..])
-    } else if let Some(i) = find(data, b"\n\n") {
-        (&data[..i], &data[i + 2..])
-    } else {
-        (b"", data)
-    };
+    let (header_part, body) = data.split_at(body_start(data).unwrap_or(0));
     let mut resp = FastCgiReply {
         status: 200,
         headers: Vec::new(),
         body: body.to_vec(),
+        rest: None,
     };
     for raw in header_part.split(|&c| c == b'\n') {
         let mut end = raw.len();

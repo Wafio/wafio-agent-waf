@@ -1,5 +1,17 @@
-//! MD5 and SHA-1 for the `md5`/`sha1` transforms (no md5/sha1 crate in the workspace; both
-//! are small and checked against the RFC test vectors). SHA-256 comes from `sha2`.
+//! MD5 for the `md5` transform (no md5 crate in the workspace; it is small and checked against the RFC test vectors).
+//! SHA-1 and SHA-256 come from `sha1` and `sha2`, which use the CPU's SHA instructions.
+
+/// The one or two blocks that end the padded `data`, and their length: what is left of it, a 1 bit, zeros and the bit
+/// length. Kept on the stack, so that a short value costs no copy of itself.
+fn padded_tail(data: &[u8], length: [u8; 8]) -> ([u8; 128], usize) {
+    let rest = data.chunks_exact(64).remainder();
+    let mut tail = [0u8; 128];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let end = if rest.len() < 56 { 64 } else { 128 };
+    tail[end - 8..end].copy_from_slice(&length);
+    (tail, end)
+}
 
 /// MD5 digest (RFC 1321).
 pub fn md5(data: &[u8]) -> [u8; 16] {
@@ -22,18 +34,13 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     ];
     let (mut a0, mut b0, mut c0, mut d0) =
         (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-    for chunk in msg.chunks(64) {
-        let m: Vec<u32> = chunk
-            .chunks(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
+    let (tail, end) = padded_tail(data, bit_len.to_le_bytes());
+    for chunk in data.chunks_exact(64).chain(tail[..end].chunks_exact(64)) {
+        let mut m = [0u32; 16];
+        for (m, w) in m.iter_mut().zip(chunk.chunks_exact(4)) {
+            *m = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -60,66 +67,26 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
-/// SHA-1 digest (FIPS 180-4).
-pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i / 20 {
-                0 => ((b & c) | (!b & d), 0x5A827999),
-                1 => (b ^ c ^ d, 0x6ED9EBA1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let t = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hex::encode as hex;
+
+    /// Lengths around the block ends, where the padding takes one block or two.
+    #[test]
+    fn vectors_at_the_block_ends() {
+        for (n, one) in [
+            (55, "ef1772b6dff9a122358552954ad0df65"),
+            (56, "3b0c8ac703f828b04c6c197006d17218"),
+            (63, "b06521f39153d618550606be297466d5"),
+            (64, "014842d480b571495a4a0363793f7367"),
+            (119, "8a7bd0732ed6a28ce75f6dabc90e1613"),
+            (120, "5f61c0ccad4cac44c75ff505e1f1e537"),
+        ] {
+            let data = vec![b'a'; n];
+            assert_eq!(hex(&md5(&data)), one.as_bytes(), "{n}");
+        }
+    }
 
     #[test]
     fn vectors() {
@@ -131,15 +98,6 @@ mod tests {
         assert_eq!(
             hex(&md5(&[b'a'; 1000])),
             b"cabe45dcc9ae5b66ba86600cca6b8ba8"
-        );
-        assert_eq!(hex(&sha1(b"")), b"da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(
-            hex(&sha1(b"abc")),
-            b"a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
-        assert_eq!(
-            hex(&sha1(&[b'a'; 1000])),
-            b"291e9a6c66994949b57ba5e650361e98fc36b1ba"
         );
     }
 }

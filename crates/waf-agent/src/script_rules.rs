@@ -573,6 +573,10 @@ mod tests {
     }
 
     fn decide(script: &str, body: &str) -> String {
+        decide_as("application/json", script, body)
+    }
+
+    fn decide_as(content_type: &str, script: &str, body: &str) -> String {
         let (rules, runner) = compile("a", vec![rule("r", 0, script)]);
         let config = wafio_application::AnalyzeConfig {
             custom_script_rules: rules,
@@ -582,12 +586,28 @@ mod tests {
         let request = wafio_domain::IncomingRequest {
             method: b"POST".to_vec(),
             uri: b"/".to_vec(),
-            content_type: b"application/json".to_vec(),
+            content_type: content_type.into(),
             body: body.into(),
             body_size: body.len() as i64,
             ..Default::default()
         };
         wafio_application::analyze(&request, &config).action
+    }
+
+    #[test]
+    fn a_script_decides_on_the_strict_parts_of_a_multipart_body_too() {
+        crate::multipart_body::install_engine_hooks();
+        // The last field holds lines that only some readers take for one more file.
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"s.php\"\r\n\r\nx\r\n\
+                    --b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\na\
+                    \r--b\rContent-Disposition: form-data; name=\"f\"; filename=\"x.jpg\"\r\rjunk\r\n--b--\r\n";
+        for name in ["s.php", "x.jpg"] {
+            let script = format!(
+                "if (waf_field(\"multipart:filename\") == \"{name}\") then:\n    waf_block()\nend"
+            );
+            let decided = decide_as("multipart/form-data; boundary=b", &script, body);
+            assert_eq!(decided, "block", "{name}");
+        }
     }
 
     #[test]
@@ -605,10 +625,12 @@ mod tests {
     }
 
     #[test]
-    fn waf_values_has_no_entry_when_the_last_value_has_none() {
+    fn waf_values_lists_a_value_whichever_copy_of_its_name_has_it() {
         let script = "for (v in waf_values(\"json:/role\")):\n    waf_block()\nend";
-        assert_eq!(decide(script, r#"{"role":null,"role":"x"}"#), "block");
-        assert_eq!(decide(script, r#"{"role":"x","role":null}"#), "allow");
+        for body in [r#"{"role":null,"role":"x"}"#, r#"{"role":"x","role":null}"#] {
+            assert_eq!(decide(script, body), "block", "{body}");
+        }
+        assert_eq!(decide(script, r#"{"role":null,"role":""}"#), "allow");
     }
 
     #[test]
@@ -820,7 +842,7 @@ end"#;
             ctx.path = b"/p".to_vec();
             let budgets = BodyBudgets::new(0, 0);
             // With no budget of values left, the first one asked for spends it.
-            assert!(!spent || !budgets.pays_for_a_value(&[], 1));
+            assert!(!spent || !budgets.pays_for_a_value(&[], 1, false));
             ctx.body_budgets = Some(Arc::new(budgets));
             scripts.run_script_rules(&ctx, budget(5_000)).action == "allow"
         };

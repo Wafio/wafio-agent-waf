@@ -94,11 +94,24 @@ pub(crate) fn first_exception_on_reading(
                 break;
             }
         }
-        if matched {
+        if matched && (restricts || script_matches(rp, exc)) {
             return Some(i);
         }
     }
     None
+}
+
+/// With `match_script`, an exemption by file ending on a FastCGI application also has to match the
+/// script that runs. It does not hold when that script cannot be told.
+fn script_matches(rp: &RequestPathReadings, exc: &PathExceptionConfig) -> bool {
+    let Some(script) = &rp.runs else {
+        return true;
+    };
+    if !exc.match_script || !exc.matches_a_file_ending() {
+        return true;
+    }
+    let script = PathReading::new(script.clone());
+    !script.path.is_empty() && exception_matches_path(&script.path, &script.folded, exc)
 }
 
 /// One reading of the request path, cleaned for matching, with its lower-cased form.

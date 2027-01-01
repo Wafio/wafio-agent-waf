@@ -11,6 +11,11 @@ use wafio_engine_rules::ip_network;
 pub trait GeoLookup: Send + Sync {
     /// Country code of `ip` ("" = unknown).
     fn country(&self, ip: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// Whether a country database is loaded.
+    fn is_loaded(&self) -> bool {
+        true
+    }
 }
 
 /// Always unknown (no GeoIP database).
@@ -20,6 +25,10 @@ pub struct DisabledGeoLookup;
 impl GeoLookup for DisabledGeoLookup {
     fn country(&self, _ip: &[u8]) -> Result<Vec<u8>, String> {
         Ok(Vec::new())
+    }
+
+    fn is_loaded(&self) -> bool {
+        false
     }
 }
 

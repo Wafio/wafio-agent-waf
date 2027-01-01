@@ -66,6 +66,9 @@ pub fn security_data_dir_from_legacy_setting(d: &str) -> String {
 /// downloads (`FetchSecurityData`).
 pub struct AgentSecurityData;
 
+/// Wakes the loops that keep downloaded lists in memory, so that they take new files at once.
+pub static LISTS_FETCHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 static MALWARE_SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
 
 impl SecurityData for AgentSecurityData {
@@ -84,7 +87,9 @@ impl SecurityData for AgentSecurityData {
             force,
             ..Default::default()
         };
-        crate::setup::download_components(&cfg)
+        let results = crate::setup::download_components(&cfg);
+        LISTS_FETCHED.notify_waiters();
+        results
             .into_iter()
             .map(|r| FetchResult {
                 component: r.component,

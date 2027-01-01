@@ -1,7 +1,8 @@
 //! Operations with the real binary: start from the bundle cache while the control plane is
 //! unreachable, `READY=1` only once the cached bundle's listener serves, PID file, the request
 //! proxied, the metrics listener, SIGUSR2 handover to a successor (new MAINPID, same socket, old
-//! process exits) and SIGTERM. Everything listens on 127.0.0.1 and lives for seconds.
+//! process exits) and SIGTERM; a start and requests with a log that takes nothing. Everything listens on 127.0.0.1 and lives for
+//! seconds.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -111,6 +112,16 @@ fn wait_gone(pid: u32, timeout: Duration) -> bool {
     false
 }
 
+/// Stderr for an agent: a pipe that is full until somebody reads it.
+fn full_pipe() -> (std::io::PipeReader, Stdio) {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let stderr = writer.try_clone().unwrap();
+    // Larger than the pipe, so the thread fills it and stays in the write.
+    std::thread::spawn(move || writer.write_all(&[b'\n'; 1 << 20]));
+    std::thread::sleep(Duration::from_millis(200));
+    (reader, stderr.into())
+}
+
 struct Kill(Vec<u32>, Option<Child>);
 
 impl Drop for Kill {
@@ -125,15 +136,20 @@ impl Drop for Kill {
     }
 }
 
-#[test]
-fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
-    let dir = common::Scratch::new(&format!("wafio-ops-{}", std::process::id()));
+/// The agent with one cached app on `listen` in front of `upstream`, its control plane
+/// unreachable. READY goes to `<dir>/notify.sock`, the PID to `<dir>/agent.pid`.
+fn cached_agent(dir: &Path, listen: u16, upstream: u16, metrics: u16) -> Command {
+    cached_agent_of("127.0.0.1:1", dir, listen, upstream, metrics)
+}
+
+/// The same with a control plane at the address `cp`.
+fn cached_agent_of(cp: &str, dir: &Path, listen: u16, upstream: u16, metrics: u16) -> Command {
     std::fs::create_dir_all(dir.join("state")).unwrap();
     let data = dir.join("data.txt");
     std::fs::write(&data, "x\n").unwrap();
-    let (listen, up, metrics, bots) = (free_port(), upstream(), free_port(), bot_source());
+    let bots = bot_source();
     let bundle = format!(
-        r#"{{"agent_id":"ops","project_id":"p","apps":[{{"app_id":"c","listen_host":"127.0.0.1","listen_port":{listen},"upstream":"http://127.0.0.1:{up}","mode":"block"}}]}}"#
+        r#"{{"agent_id":"ops","project_id":"p","apps":[{{"app_id":"c","listen_host":"127.0.0.1","listen_port":{listen},"upstream":"http://127.0.0.1:{upstream}","mode":"block"}}]}}"#
     );
     wafio_control::save_bundle_cache(
         &dir.join("state"),
@@ -142,13 +158,11 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
         std::time::SystemTime::now(),
     )
     .unwrap();
-    let notify_path = dir.join("notify.sock");
-    let notify = UnixDatagram::bind(&notify_path).unwrap();
     let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/../control/tests/fixtures");
-    let pid_file = dir.join("agent.pid");
     let d = data.to_str().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_wafio-waf-agent-open"))
-        .args(["--grpc-server", "127.0.0.1:1", "--agent-name", "ops"])
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_wafio-waf-agent-open"));
+    agent
+        .args(["--grpc-server", cp, "--agent-name", "ops"])
         .args([
             "--client-cert",
             &format!("{fx}/client.crt"),
@@ -180,9 +194,9 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
             "--state-dir",
             dir.join("state").to_str().unwrap(),
             "--pid-file",
-            pid_file.to_str().unwrap(),
+            dir.join("agent.pid").to_str().unwrap(),
         ])
-        .env("NOTIFY_SOCKET", &notify_path)
+        .env("NOTIFY_SOCKET", dir.join("notify.sock"))
         .env("RUNTIME_DIRECTORY", dir.as_os_str())
         // A key directory of its own: the fixed one may belong to an agent installed on this host.
         .env("WAFIO_TEST_TLS_DIR", dir.join("tls"))
@@ -193,7 +207,38 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
         .env(
             "WAFIO_TEST_GOODBOT_SOURCES",
             format!("Googlebot=http://127.0.0.1:{bots}/googlebot.json"),
-        )
+        );
+    agent
+}
+
+/// A control plane behind a cut line takes the packets and never answers.
+#[test]
+fn a_control_plane_that_does_not_answer_holds_no_visitor() {
+    let dir = common::Scratch::new(&format!("wafio-ops-silent-{}", std::process::id()));
+    let (listen, up) = (free_port(), upstream());
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp = silent.local_addr().unwrap().to_string();
+    let notify = UnixDatagram::bind(dir.join("notify.sock")).unwrap();
+    let begin = Instant::now();
+    let child = cached_agent_of(&cp, &dir, listen, up, free_port())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = Kill(vec![child.id()], Some(child));
+    ready_message(&notify, Duration::from_secs(60));
+    let waited = begin.elapsed();
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    let resp = get(listen, "/hello").expect("proxied request");
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+}
+
+#[test]
+fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
+    let dir = common::Scratch::new(&format!("wafio-ops-{}", std::process::id()));
+    let (listen, up, metrics) = (free_port(), upstream(), free_port());
+    let notify = UnixDatagram::bind(dir.join("notify.sock")).unwrap();
+    let pid_file = dir.join("agent.pid");
+    let child = cached_agent(&dir, listen, up, metrics)
         .stderr(Stdio::from(
             std::fs::File::create(dir.join("agent.log")).unwrap(),
         ))
@@ -282,6 +327,109 @@ fn starts_from_cache_signals_ready_and_hands_over_on_sigusr2() {
         "successor did not exit on SIGTERM"
     );
     assert!(TcpStream::connect(("127.0.0.1", listen)).is_err());
+}
+
+/// A log that takes nothing (here a full pipe that nobody reads) holds up neither the start nor a
+/// request, and a stopping agent writes what it logged meanwhile once the log is read again.
+#[test]
+fn starts_and_answers_while_its_log_takes_nothing() {
+    let dir = common::Scratch::new(&format!("wafio-ops-log-{}", std::process::id()));
+    let notify = UnixDatagram::bind(dir.join("notify.sock")).unwrap();
+    // Nothing listens at the upstream, so each request logs a line.
+    let (listen, dead) = (free_port(), free_port());
+    let (mut log, stderr) = full_pipe();
+    let child = cached_agent(&dir, listen, dead, free_port())
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut guard = Kill(vec![pid], Some(child));
+    ready_message(&notify, Duration::from_secs(60));
+
+    for n in 0..20 {
+        let reply = get(listen, "/x").unwrap_or_default();
+        assert!(reply.starts_with("HTTP/1.1 502"), "request {n}: {reply:?}");
+    }
+
+    signal(pid, "-TERM");
+    std::thread::sleep(Duration::from_secs(2));
+    let mut text = String::new();
+    log.read_to_string(&mut text).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let errors = lines
+        .iter()
+        .filter(|l| l.contains("app=c ") && l.contains(" error: "))
+        .count();
+    assert_eq!(errors, 20, "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.contains("shutdown signal")),
+        "{lines:#?}"
+    );
+    assert!(guard.1.take().unwrap().wait().unwrap().success());
+}
+
+/// The agent, given what it refuses, says `error` and exits with 1: to a log that is read late,
+/// and to one that is never read.
+fn refused(name: &str, refuse: fn(&mut Command), error: &str) {
+    let dir = common::Scratch::new(&format!("wafio-ops-{name}-{}", std::process::id()));
+    let start = |stderr: Stdio| {
+        let mut agent = cached_agent(&dir, free_port(), free_port(), free_port());
+        refuse(&mut agent);
+        let child = agent.stderr(stderr).spawn().unwrap();
+        Kill(vec![child.id()], Some(child))
+    };
+
+    let (mut log, stderr) = full_pipe();
+    let mut read_late = start(stderr);
+    std::thread::sleep(Duration::from_secs(1));
+    let mut text = String::new();
+    log.read_to_string(&mut text).unwrap();
+    assert!(text.contains(error), "{}", text.trim());
+    assert_eq!(read_late.1.take().unwrap().wait().unwrap().code(), Some(1));
+
+    let (_log, stderr) = full_pipe();
+    let mut never_read = start(stderr);
+    assert!(
+        wait_gone(never_read.0[0], Duration::from_secs(30)),
+        "the process stayed"
+    );
+    assert_eq!(never_read.1.take().unwrap().wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn a_bad_setting_ends_the_start_also_when_the_log_is_never_read() {
+    let http = |agent: &mut Command| {
+        agent.env("WAFIO_ACME_DIRECTORY", "http://plain.test");
+    };
+    refused("setting", http, "--acme-directory: ");
+}
+
+#[test]
+fn a_refused_argument_ends_the_process_also_when_the_log_is_never_read() {
+    let unknown = |agent: &mut Command| {
+        agent.arg("--bogus");
+    };
+    refused("argument", unknown, "'--bogus'");
+}
+
+#[test]
+fn features_without_a_required_library_ends_also_when_the_log_is_never_read() {
+    let required = |agent: &mut Command| {
+        agent
+            .env("WAFIO_ENGINE_LIB_REQUIRED", "1")
+            .arg("--features");
+    };
+    refused("features", required, "WAFIO_ENGINE_LIB_REQUIRED=1");
+}
+
+#[test]
+fn a_failed_fetch_names_its_component_and_ends_also_when_the_log_is_never_read() {
+    // /dev/null is no directory, so the one component fails without a request.
+    let fetch = |agent: &mut Command| {
+        agent.args(["fetch-data", "--only", "ja4", "--dir", "/dev/null"]);
+    };
+    refused("fetch", fetch, "ERROR [ja4]: ");
 }
 
 #[test]

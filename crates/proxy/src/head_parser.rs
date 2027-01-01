@@ -1,6 +1,6 @@
 //! The request-head read: the request line, the header block and the URI the handler sees
-//! (scheme, host and userinfo split off, the host percent-decoded). The proxy runs it on the
-//! bytes it read before Pingora or anything else looks at them; an error is
+//! (the scheme and host of an absolute-form target split off, the host percent-decoded). The proxy
+//! runs it on the bytes it read before Pingora or anything else looks at them; an error is
 //! `400 Error when parsing request` + `Connection: close`, and `NeedMore` means read more bytes.
 //! Body framing follows from the parsed head (`content_length`: -2 none, -1 chunked, else the
 //! declared length) and is read by `body_reader.rs`.
@@ -371,10 +371,8 @@ pub(crate) fn is_forbidden_trailer(key: &[u8]) -> bool {
 }
 
 /// Every comma-separated name of a `Trailer` header must be a valid trailer key that is not
-/// forbidden; the names come back normalised, in order. `strict` stops at the first refused name
-/// (a bad request when a head carries it); otherwise a refused name is skipped (a `Trailer` set
-/// by a header rule).
-fn trailer_names_with(value: &[u8], strict: bool) -> Result<Vec<Vec<u8>>, HeadError> {
+/// forbidden, else the request is bad; the names come back normalised, in order.
+fn trailer_names(value: &[u8]) -> Result<Vec<Vec<u8>>, HeadError> {
     let (mut rest, mut i, mut out) = (value, -1isize, Vec::new());
     while i + 1 < rest.len() as isize {
         rest = &rest[(i + 1) as usize..];
@@ -383,23 +381,11 @@ fn trailer_names_with(value: &[u8], strict: bool) -> Result<Vec<Vec<u8>>, HeadEr
         let key = trim(&rest[..n]);
         if key.is_empty() || !key.iter().all(|&c| c < 128 && tchar(c)) || is_forbidden_trailer(key)
         {
-            if strict {
-                return Err(HeadError::Bad);
-            }
-            continue;
+            return Err(HeadError::Bad);
         }
         out.push(normalize_key(key));
     }
     Ok(out)
-}
-
-fn trailer_names(value: &[u8]) -> Result<Vec<Vec<u8>>, HeadError> {
-    trailer_names_with(value, true)
-}
-
-/// The names of a `Trailer` value set by a header rule: the valid ones.
-pub(crate) fn trailer_names_lenient(value: &[u8]) -> Vec<Vec<u8>> {
-    trailer_names_with(value, false).unwrap_or_default()
 }
 
 /// Trailer lines: (normalised name, value).
@@ -581,32 +567,6 @@ fn split_host_and_uri<'a>(host: &'a [u8], uri: &'a [u8]) -> (&'a [u8], &'a [u8],
     }
 }
 
-fn is_valid_userinfo(u: &[u8]) -> bool {
-    u.iter().all(|&c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-                    | b'@'
-            )
-    })
-}
-
 fn is_valid_port_suffix(p: &[u8]) -> bool {
     match p.split_first() {
         None => true,
@@ -781,44 +741,39 @@ pub struct UriParts {
     pub host: Vec<u8>,
     /// The request URI once an absolute-form scheme and authority are off.
     pub uri: Vec<u8>,
-    /// The userinfo of an absolute-form authority as (username, password), raw; the client
-    /// turns a non-empty username into `Authorization: Basic`.
-    pub user: Option<(Vec<u8>, Vec<u8>)>,
+    /// `host` is the one the target names, not the one of the `Host` header.
+    pub absolute: bool,
 }
 
-/// Parses the host part and the userinfo of the request target; `Err` is answered 400.
+/// Parses the host part of the request target; `Err` is answered 400. A target that starts with
+/// `/` is a path, whatever follows. An absolute URL names a host. Userinfo is refused: `@` is not
+/// a byte of a host.
 #[allow(clippy::result_unit_err)]
 pub fn uri_parts(host_header: &[u8], request_uri: &[u8]) -> Result<UriParts, ()> {
     if contains_ctl(request_uri) {
         return Err(());
     }
     let (mut host, mut uri) = (host_header, request_uri);
-    if host.is_empty() || find(uri, b"://").is_some() {
+    let mut absolute = false;
+    if !uri.starts_with(b"/") && (host.is_empty() || find(uri, b"://").is_some()) {
         let (scheme, h, u) = split_host_and_uri(host, uri);
-        if !scheme.is_empty() && !is_valid_scheme(scheme) {
+        if !is_valid_scheme(scheme) {
+            return Err(());
+        }
+        // Whether the split took an authority off, which then has to hold a host.
+        absolute = find(uri, b"//").is_some_and(|n| !uri[..n].contains(&b'/'));
+        if absolute && (h.is_empty() || h.starts_with(b":")) {
             return Err(());
         }
         host = h;
         uri = u;
-    }
-    let mut user = None;
-    if let Some(n) = host.iter().rposition(|&c| c == b'@') {
-        let auth = &host[..n];
-        if !is_valid_userinfo(auth) {
-            return Err(());
-        }
-        host = &host[n + 1..];
-        user = Some(match auth.iter().position(|&c| c == b':') {
-            Some(i) => (auth[..i].to_vec(), auth[i + 1..].to_vec()),
-            None => (auth.to_vec(), Vec::new()),
-        });
     }
     let mut parsed = unescape_host(host)?;
     parsed.make_ascii_lowercase();
     Ok(UriParts {
         host: parsed,
         uri: uri.to_vec(),
-        user,
+        absolute,
     })
 }
 
@@ -949,10 +904,6 @@ mod tests {
                 parse_head(format!("POST / HTTP/1.1\r\nHost: a\r\n{bad}\r\n").as_bytes()).is_err()
             );
         }
-        assert_eq!(
-            trailer_names_lenient(b"X-A, Host, ,x-b"),
-            [b"X-A".to_vec(), b"X-B".to_vec()]
-        );
     }
 
     #[test]
@@ -1053,20 +1004,18 @@ mod tests {
             (b"other.host".to_vec(), b"/p?q".to_vec())
         );
         assert_eq!(p("a", "http://h").unwrap().uri, b"/");
-        let x = p("a", "http://u:p%41@h:80/p").unwrap();
-        assert_eq!(x.host, b"h:80");
-        assert_eq!(x.user, Some((b"u".to_vec(), b"p%41".to_vec())));
-        assert_eq!(
-            p("a", "http://u@h/p").unwrap().user,
-            Some((b"u".to_vec(), Vec::new()))
-        );
-        assert_eq!(p("a", "/x").unwrap().user, None);
         assert_eq!(
             p("a", "/q?u=http://evil/x").unwrap().uri,
             b"/q?u=http://evil/x"
         );
         assert_eq!(p("[::1]:80", "/").unwrap().host, b"[::1]:80");
-        assert_eq!(hu("", "//x/y").unwrap(), (b"x".to_vec(), b"/y".to_vec()));
+        // A target that starts with `/` is a path, whatever follows, with or without a `Host`.
+        for (h, u) in [("", "//x/y"), ("a", "//x/y?://"), ("a", "//u:p@x/y?://")] {
+            assert_eq!(
+                hu(h, u).unwrap(),
+                (h.as_bytes().to_vec(), u.as_bytes().to_vec())
+            );
+        }
         for (h, u) in [
             ("a b", "/"),
             ("[::1", "/"),
@@ -1075,7 +1024,15 @@ mod tests {
             ("a%41", "/"),
             ("a", "http://[::1/x"),
             ("a", "http://h:80x/x"),
-            ("a", "http://u\"x@h/x"),
+            ("a", "http://u@h/x"),
+            ("a", "http://u:p@h/x"),
+            ("u@a", "/x"),
+            ("a", "://h/x"),
+            ("a", "http:///x"),
+            ("a", "http://?x=1"),
+            ("a", "http://#x"),
+            ("a", "http://:80/x"),
+            ("", "http:///x"),
             ("a", "ht_tp://h/x"),
             ("a", "?u=http://h"),
             ("[]", "/"),

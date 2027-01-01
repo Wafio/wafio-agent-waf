@@ -47,6 +47,8 @@ flate2 = "1.1"
 http = "1"
 # The body type of the ACME client's HTTP trait. Already in the tree through the ACME client.
 http-body = "1"
+# Already in the tree through tonic; its TokioIo wraps a proxy tunnel for tonic.
+hyper-util = { version = "0.1", features = ["tokio"] }
 # The ACME client (orders, challenges, account), with the ring provider only: no aws-lc-rs and none of its hyper client, the agent's own HTTP client carries its requests.
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring"] }
 libc = "0.2"
@@ -62,6 +64,8 @@ miniz_oxide = "0.9"
 # Safe wrappers of statfs, getifaddrs, if_nametoindex, shutdown, flock, geteuid and prctl. Already in the tree through pingora-core.
 nix = { version = "0.31", default-features = false, features = ["fs", "net", "process", "user"] }
 pingora = { version = "0.9", default-features = false, features = ["rustls"] }
+# The TLS layer of pingora, already in the tree through it: the control link's TLS to an `https://` proxy, without the proxy crates.
+pingora-rustls = "0.9"
 prost = "0.14"
 protox = "0.10"
 regex = "1.12"
@@ -77,6 +81,7 @@ rustls-pki-types = "1.16"
 sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

@@ -10,6 +10,21 @@ pub use wafio_bytetext::utf8::{
     push_code_point,
 };
 
+/// A byte of a header name as an application may read it: CGI makes `_` of a `-`, and PHP makes `_` of a `.` or a
+/// space, so all four are one.
+pub fn dash(c: u8) -> u8 {
+    if matches!(c, b'_' | b'.' | b' ') {
+        b'-'
+    } else {
+        c
+    }
+}
+
+/// Whether an application may read both header names as one ([`dash`]).
+pub fn same_header(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && (a.iter().zip(b)).all(|(&a, &b)| dash(a).eq_ignore_ascii_case(&dash(b)))
+}
+
 /// `trim_whitespace` on a `&str` (cuts only at rune boundaries of valid UTF-8).
 pub fn trim_whitespace_str(s: &str) -> &str {
     std::str::from_utf8(trim_whitespace(s.as_bytes())).unwrap_or(s)

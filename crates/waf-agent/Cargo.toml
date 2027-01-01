@@ -16,7 +16,10 @@ path = "src/main.rs"
 test-owner = ["wafio-engine-loader/test-owner"]
 # An agent whose key directory is the one WAFIO_TEST_TLS_DIR names, for tests that cannot own the fixed path; a release
 # build never enables it.
-test-tls = []
+test-tls = ["test-good-bot-sources"]
+# An agent that takes the sources of the good-bot ranges from WAFIO_TEST_GOODBOT_SOURCES, for tests that must not call the
+# real ones; a release build never enables it.
+test-good-bot-sources = []
 # An agent that waits WAFIO_TEST_CACHE_WRITE_DELAY_MS milliseconds before it writes the bundle cache, for tests that signal it
 # while a write is pending; a release build never enables it.
 test-cache-delay = []
@@ -28,6 +31,10 @@ test-response-cache = []
 # control plane test also expects the Hello of an agent that has one, and starts it with a cache directory of its own
 # (test-response-cache); the part of it that holds cache writes back needs test-cache-delay as well and is left out of a build
 # without it.
+[[test]]
+name = "operations"
+required-features = ["test-good-bot-sources"]
+
 [[test]]
 name = "tls_bundle"
 required-features = ["test-tls"]
@@ -69,16 +76,20 @@ pingora.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# raw_value: the bundle cache is rewritten with the entries of a bundle verbatim.
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tracing.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Writes the compressed body of a test.
+flate2.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 # start_paused: the status pacing is seconds and minutes long.
 tokio = { workspace = true, features = ["test-util"] }
 tonic.workspace = true
+wafio-engine-fake.workspace = true
 wafio-proto.workspace = true

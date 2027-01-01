@@ -97,6 +97,10 @@ fn the_v1_default_document_reads_as_the_new_default() {
     assert_eq!(old.challenge.as_ref().unwrap().template_version, 0);
     assert_eq!(new.challenge.as_ref().unwrap().template_version, 3);
     new.challenge.as_mut().unwrap().template_version = 0;
+    // A new policy refuses a public address with no known country; a stored one has no key and lets it pass.
+    assert!(!old.geo.as_ref().unwrap().block_unknown_country);
+    assert!(new.geo.as_ref().unwrap().block_unknown_country);
+    new.geo.as_mut().unwrap().block_unknown_country = false;
     assert_eq!(old, new);
     assert_eq!(check_rules_json(V1_DEFAULT.as_bytes()).unwrap().len(), 0);
     assert_eq!(check_rules_json(builtin_rules_json()).unwrap().len(), 0);

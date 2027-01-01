@@ -49,7 +49,7 @@ pub struct FetchDataFlags {
         hide_default_value = true
     )]
     pub only: String,
-    /// Preset component set: "all", "control-plane", "agent" (default: agent)
+    /// Preset component set: "all", "control-plane", "agent", "host-agent" (default: agent)
     #[arg(long, allow_hyphen_values = true, default_value = "agent")]
     pub profile: String,
 }
@@ -59,6 +59,14 @@ fn say(s: &str) {
 }
 
 pub fn run(f: &FetchDataFlags) -> Result<(), String> {
+    if !matches!(f.profile.as_str(), "" | "all")
+        && setup::components_for_profile(&f.profile).is_none()
+    {
+        return Err(format!(
+            "unknown --profile {:?}: use all, control-plane, agent or host-agent",
+            f.profile
+        ));
+    }
     println!("WAFio Agent — Security Data Fetcher");
     println!("{}", "─".repeat(52));
     let mm_key = if f.maxmind_key.is_empty() {
@@ -115,9 +123,11 @@ pub fn run(f: &FetchDataFlags) -> Result<(), String> {
         return Ok(());
     }
     println!("⚠️   Completed with {failed} error(s) ({elapsed})");
+    // As every line of the log: a stderr that takes nothing does not keep the program from ending.
+    crate::stderr_log::write_in_background();
     for r in &results {
         if let Some(e) = &r.error {
-            eprintln!("  ERROR [{}]: {e}", r.component);
+            crate::stderr_log::write_line(&format!("  ERROR [{}]: {e}\n", r.component));
         }
     }
     Err(format!("{failed} component(s) failed"))
@@ -133,4 +143,30 @@ fn print_start_hint(dir: &str) {
     println!("  --bot-ja3-file       {dir}/ja3/ja3.txt");
     println!("  --iprep-level1-file  {dir}/firehol/firehol_level1.netset");
     println!("  --iprep-level2-file  {dir}/firehol/firehol_level2.netset");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_profile_is_refused() {
+        let flags = FetchDataFlags {
+            dir: String::new(),
+            maxmind_key: String::new(),
+            force: false,
+            only: String::new(),
+            profile: "controlplane".into(),
+        };
+        let err = run(&flags).unwrap_err();
+        for want in [
+            "controlplane",
+            "all",
+            "control-plane",
+            "agent",
+            "host-agent",
+        ] {
+            assert!(err.contains(want), "{err:?} does not name {want}");
+        }
+    }
 }

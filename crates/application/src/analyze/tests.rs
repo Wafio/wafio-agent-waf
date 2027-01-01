@@ -44,6 +44,112 @@ fn smuggling_dual_cl_te_blocks() {
 }
 
 #[test]
+fn a_part_header_longer_than_what_is_read_is_refused() {
+    let with = |filler: usize| {
+        let mut req = request("POST", "/api/x", &[]);
+        req.content_type = b"multipart/form-data; boundary=b".to_vec();
+        req.body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; x=\"{}\"\r\n\r\nv\r\n--b--\r\n",
+            "a".repeat(filler)
+        )
+        .into_bytes();
+        analyze(&req, &AnalyzeConfig::default())
+    };
+    let r = with(17 << 10);
+    assert_eq!((r.action.as_str(), r.status_code), ("block", 400));
+    assert_eq!(r.match_detail, b"multipart_part_header_too_long");
+    assert_eq!(with(4 << 10).action, "allow");
+}
+
+#[test]
+fn a_content_type_with_two_boundaries_is_refused() {
+    let with = |content_type: &[u8]| {
+        let mut req = request("POST", "/api/x", &[]);
+        req.content_type = content_type.to_vec();
+        analyze(&req, &AnalyzeConfig::default())
+    };
+    let r = with(b"multipart/form-data; boundary=a; boundary=b");
+    assert_eq!((r.action.as_str(), r.status_code), ("block", 400));
+    assert_eq!(r.match_detail, b"multipart_two_boundaries");
+    assert_eq!(r.match_source, b"header:content-type");
+    for honest in [
+        &b"multipart/form-data; boundary=----=_Part_1_16.17"[..],
+        b"multipart/form-data; boundary=abc ; charset=utf-8",
+        b"multipart/related; type=\"application/xop+xml\"; start=\"<r>\"; boundary=\"uuid:1\"",
+        b"application/json; boundary=a; boundary=b",
+    ] {
+        assert_eq!(with(honest).action, "allow", "{honest:?}");
+    }
+}
+
+#[test]
+fn a_rule_reads_the_query_of_an_iso_2022_request_without_its_escapes() {
+    let mut req = request("GET", "/api/x?q=%1B%28B<scr%1B%28Bipt>", &[]);
+    let value = |req: &IncomingRequest| {
+        let ctx = rule_context_for_request(req, b"/api/x", &AnalyzeConfig::default());
+        ctx.query_pairs()[0].value.clone()
+    };
+    assert_eq!(value(&req), b"\x1b(B<scr\x1b(Bipt>");
+    req.content_type = b"text/plain; charset=iso-2022-jp".to_vec();
+    assert_eq!(value(&req), b"<script>");
+}
+
+#[test]
+fn a_body_in_a_charset_that_rewrites_ascii_is_refused() {
+    let with = |content_type: &str, body: &[u8], cfg: &AnalyzeConfig| {
+        let mut req = request("POST", "/api/x", &[]);
+        req.content_type = content_type.as_bytes().to_vec();
+        req.body = body.to_vec();
+        analyze(&req, cfg)
+    };
+    let default = AnalyzeConfig::default();
+    for content_type in [
+        "application/x-www-form-urlencoded; charset=ibm037",
+        "multipart/form-data; boundary=b; charset=unicode_escape",
+        "application/json; charset=cp500",
+        "text/xml; charset=IBM1047",
+    ] {
+        let r = with(content_type, b"q=1", &default);
+        assert_eq!(
+            (r.action.as_str(), r.status_code),
+            ("block", 400),
+            "{content_type}"
+        );
+        assert!(
+            r.match_detail.starts_with(b"unreadable_charset:"),
+            "{content_type}"
+        );
+        assert_eq!(r.match_source, b"header:content-type");
+    }
+    // Django decodes the query with the charset of the request, so it counts without a body too.
+    let r = with("text/plain; charset=ibm037", b"", &default);
+    assert_eq!((r.action.as_str(), r.status_code), ("block", 400));
+    let part = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Type: text/plain; charset=ibm037\r\n\r\n1\r\n--b--\r\n";
+    let r = with("multipart/form-data; boundary=b", part, &default);
+    assert_eq!(r.match_detail, b"unreadable_charset:ibm037");
+    assert_eq!(r.match_source, b"body:content-type");
+    for content_type in [
+        "application/x-www-form-urlencoded; charset=UTF-8",
+        "text/xml; charset=Shift_JIS",
+        "application/json; charset=utf-16",
+    ] {
+        assert_eq!(
+            with(content_type, b"q=1", &default).action,
+            "allow",
+            "{content_type}"
+        );
+    }
+    let off = AnalyzeConfig {
+        inspection_off: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        with("text/xml; charset=ibm037", b"q=1", &off).action,
+        "allow"
+    );
+}
+
+#[test]
 fn smuggling_duplicate_cl() {
     assert_eq!(
         smuggling_indicator(&request("POST", "/", &[("Content-Length", &["5", "6"])]).headers),
@@ -99,10 +205,10 @@ fn header_lookup_and_policy_key() {
         "bogus".into(),
     ];
     assert_eq!(
-        composite_block_key(&rq, &fields),
+        composite_block_key(&rq, &fields, false),
         b"203.0.113.4:1234\x00agent\x00abc\x00"
     );
-    assert_eq!(composite_block_key(&rq, &[]), b"203.0.113.4:1234");
+    assert_eq!(composite_block_key(&rq, &[], false), b"203.0.113.4:1234");
     assert_eq!(
         canonical_header_name(b"content-type").as_ref(),
         b"Content-Type"
@@ -200,6 +306,55 @@ fn every_semantic_reason_has_a_category() {
 }
 
 #[test]
+fn a_request_with_no_key_part_is_counted_by_its_address() {
+    let rules = br#"{"block_policy":{"enabled":true,"key_fields":["request_id","header:X-Api-Key"],"block_after_n_blocks":1},"l7_flood":{"enabled":true,"key_fields":["header:X-Api-Key"],"max_requests":1,"window_sec":60},"bot_protection":{"enabled":true,"mode":"block","ua_blocklist":["badbot"]}}"#;
+    let loaded = crate::deps::engine::load_rules_json(rules).expect("rules");
+    let from = |address: &str, headers: &[(&str, &[&str])], user_agent: &str| {
+        let mut rq = request("GET", "/", headers);
+        rq.remote_address = address.into();
+        rq.user_agent = user_agent.into();
+        rq
+    };
+
+    let blocks = AnalyzeConfig {
+        block_policy: loaded.block_policy,
+        bot_protection: loaded
+            .bot_protection
+            .map(|b| Arc::new(crate::deps::engine::bot_protection_from_rules(&b))),
+        block_store: Some(Arc::new(crate::blocklist::MemoryStore::new())),
+        ..Default::default()
+    };
+    let by = |address: &str, user_agent: &str| {
+        analyze(&from(address, &[], user_agent), &blocks).categories
+    };
+    assert_eq!(by("198.51.100.1", "badbot"), vec!["Bot"]);
+    assert_eq!(by("198.51.100.1", "Mozilla/5.0"), vec!["Policy"]);
+    assert_ne!(by("198.51.100.2", "Mozilla/5.0"), vec!["Policy"]);
+
+    let flood = AnalyzeConfig {
+        l7_flood: loaded.l7_flood,
+        rate_limit_store: Some(Arc::new(RateStore::new())),
+        ..Default::default()
+    };
+    let flooded = |address: &str, key: &[&str]| {
+        let headers: &[(&str, &[&str])] = if key.is_empty() {
+            &[]
+        } else {
+            &[("X-Api-Key", key)]
+        };
+        analyze(&from(address, headers, "Mozilla/5.0"), &flood).categories == vec!["L7Flood"]
+    };
+    assert!(!flooded("198.51.100.1", &[]));
+    assert!(flooded("198.51.100.1", &[]));
+    assert!(!flooded("198.51.100.2", &[]));
+    // A header value that reads as an address is a key of its own.
+    assert!(!flooded("198.51.100.3", &["198.51.100.4"]));
+    assert!(!flooded("198.51.100.4", &[]));
+    // A key with a part present is shared by every client that sends it.
+    assert!(flooded("198.51.100.5", &["198.51.100.4"]));
+}
+
+#[test]
 fn rate_store_is_object_safe() {
     let s: Arc<dyn RateLimitStore> = Arc::new(RateStore::new());
     assert!(s.allow(b"x", b"y", 1, 1));
@@ -268,6 +423,87 @@ fn content_scan_without_database_is_incomplete_not_fail_open() {
     );
     assert_eq!(r.categories, vec!["ContentScanIncomplete"]);
     assert_eq!(r.match_detail, br#"content_scan:[{"status":"not_scanned","reason":"database_unavailable","bytes_read":0}]"#);
+}
+
+#[test]
+fn a_public_address_without_a_country_can_be_refused() {
+    use crate::geo::{DisabledGeoLookup, GeoLookup};
+
+    struct NoCountry;
+    impl GeoLookup for NoCountry {
+        fn country(&self, _ip: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+    // A database of another type, for one.
+    struct Broken;
+    impl GeoLookup for Broken {
+        fn country(&self, _ip: &[u8]) -> Result<Vec<u8>, String> {
+            Err("the Country method does not support the database".into())
+        }
+    }
+    let decision = |geo: &str, lookup: Arc<dyn GeoLookup>, from: &str| {
+        let rules = format!(r#"{{"geo":{{{geo}}}}}"#);
+        let cfg = AnalyzeConfig {
+            geo: crate::deps::engine::load_rules_json(rules.as_bytes())
+                .expect("rules")
+                .geo,
+            geo_lookup: Some(lookup),
+            ..Default::default()
+        };
+        let mut rq = request("GET", "/", &[]);
+        rq.remote_address = from.as_bytes().to_vec();
+        analyze(&rq, &cfg)
+    };
+    let action = |geo: &str, lookup, from: &str| decision(geo, lookup, from).action;
+    let off = r#""allow_countries":["ID"]"#;
+    let on = r#""allow_countries":["ID"],"block_unknown_country":true"#;
+    // Without a list of allowed countries the key refuses nobody.
+    let no_list = r#""block_countries":["RU"],"block_unknown_country":true"#;
+    let public = "203.0.113.4:1234";
+    let refused = decision(on, Arc::new(NoCountry), public);
+    assert_eq!(refused.action, "block");
+    assert_eq!(
+        refused.match_detail,
+        b"No country is known for this address (geo.block_unknown_country)"
+    );
+    assert_ne!(action(on, Arc::new(Broken), public), "block");
+    // A stored policy has no key and lets the address through, as before.
+    assert_ne!(action(off, Arc::new(NoCountry), public), "block");
+    assert_ne!(action(no_list, Arc::new(NoCountry), public), "block");
+    assert_ne!(action(on, Arc::new(DisabledGeoLookup), public), "block");
+    for local in ["127.0.0.1:1", "10.1.2.3:1", "100.64.0.9:1", "[fd00::1]:1"] {
+        assert_ne!(action(on, Arc::new(NoCountry), local), "block", "{local}");
+    }
+}
+
+// A body the agent cannot read is refused under `on_uninspected: block`, with content scanning on too.
+#[test]
+fn on_uninspected_block_holds_with_content_scanning_on() {
+    let cfg = |policy: &str| AnalyzeConfig {
+        content_scan: Some(crate::deps::engine::ContentScanConfig {
+            enabled: true,
+            mode: "block".into(),
+            scan_multipart: true,
+            ..Default::default()
+        }),
+        semantic_policies: Some(crate::deps::engine::SemanticPoliciesConfig {
+            on_uninspected: policy.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut rq = request("POST", "/api", &[]);
+    rq.body_scan_skipped = "content_encoding:zstd".into();
+    let r = analyze(&rq, &cfg("block"));
+    assert_eq!(
+        (r.action.as_str(), r.message.as_slice()),
+        (
+            "block",
+            &b"inspection_incomplete:body_content_encoding:zstd"[..]
+        )
+    );
+    assert_eq!(analyze(&rq, &cfg("log")).action, "log");
 }
 
 // Every app gets the default malware engine: its builtin EICAR signature blocks.

@@ -3,7 +3,8 @@
 # Extends the default rule set. The allowlists cover test code only: Rust
 # integration tests and test modules carry dummy secrets and JWTs on purpose,
 # and a few unit tests in non-test files use the RFC 6455 sample
-# Sec-WebSocket-Key. A new secret anywhere else fails the scan.
+# Sec-WebSocket-Key or, in one earlier commit, a placeholder key. A new
+# secret anywhere else fails the scan.
 
 title = "wafio-agent-waf"
 
@@ -21,3 +22,9 @@ paths = [
 [[allowlists]]
 description = "RFC 6455 sample Sec-WebSocket-Key"
 regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+
+[[allowlists]]
+description = "Placeholder key of a unit test"
+condition = "AND"
+commits = ["4528c0b537b56fd7c7fa1a6d53bd35436836f064"]
+regexes = ['''^0123456789abcdef$''']

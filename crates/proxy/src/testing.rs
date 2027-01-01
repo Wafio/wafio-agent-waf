@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use wafio_agent_pages::challenge::{ChallengeSettings, finalize_challenge_settings};
+use wafio_agent_pages::good_bots::GoodBots;
 use wafio_application::deps::engine::{bot_protection_from_rules, load_rules_json};
 use wafio_application::{
     AnalyzeConfig, DisabledGeoLookup, blocklist, cache_base_semantic_config, ratelimit,
@@ -54,7 +55,15 @@ pub fn analysis_setup(rules_json: &[u8]) -> AppAnalysisSetup {
     };
     AppAnalysisSetup {
         analyze: cfg,
+        regex_reads: Default::default(),
         challenge,
+        good_bots: GoodBots::new(
+            res.bot_protection
+                .as_ref()
+                .map_or(&[][..], |b| &b.good_bots),
+            &Default::default(),
+        ),
+        own_bot_lists: res.bot_protection.as_ref().map(bot_protection_from_rules),
         jail: None,
         siem: None,
     }

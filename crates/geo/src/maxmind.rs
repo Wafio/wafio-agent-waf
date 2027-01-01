@@ -38,6 +38,16 @@ pub fn open_country_lookup(path: &str) -> Result<Arc<dyn GeoLookup>, String> {
 }
 
 impl MmdbCountryLookup {
+    /// A lookup without a database, which `reload` may give one.
+    pub fn closed() -> MmdbCountryLookup {
+        MmdbCountryLookup {
+            state: RwLock::new(State {
+                db: None,
+                path: String::new(),
+            }),
+        }
+    }
+
     /// Opens `path` (not trimmed, not empty).
     pub fn open(path: &str) -> Result<MmdbCountryLookup, String> {
         let db = Reader::open(path)?;
@@ -103,6 +113,14 @@ impl GeoLookup for MmdbCountryLookup {
         };
         let record = db.country(&parsed)?;
         Ok(to_uppercase(record.country.iso_code.as_bytes()))
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .db
+            .is_some()
     }
 }
 

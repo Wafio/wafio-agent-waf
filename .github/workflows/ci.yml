@@ -26,10 +26,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: wafio-agent-waf
-      # The script interpreter is a path dependency: ../uddin-lang-rs.
+      # The script interpreter is a path dependency: ../uddin-lang-rs, at the commit of uddin-lang-rs.rev.
+      - id: uddin
+        run: |
+          ref=$(grep -xE '[0-9a-f]{40}' uddin-lang-rs.rev)
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Wafio/uddin-lang-rs
+          ref: ${{ steps.uddin.outputs.ref }}
           path: uddin-lang-rs
       - name: Install gitleaks 8.30.1
         run: |

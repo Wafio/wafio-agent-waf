@@ -30,7 +30,7 @@
         "copyright": "Copyright 2009 The Go Authors.",
         "licence": "BSD-3-Clause",
         "licence_file": "go-authors.txt",
-        "used_for": "The HTML tokenizer and tree builder (x/net/html), regular expression syntax (regexp/syntax), the gzip and zlib framing rules (compress/gzip, compress/zlib), strconv, strings, unicode, utf8, utf16, base64, hex, path, net, net/url, net/netip, mime/multipart, quoted-printable, net/textproto, sort, math/rand, the log function of math, net/http content sniffing and redirects, time.ParseDuration, encoding/json text rules, and the proxy environment rules of x/net/http/httpproxy. The Unicode property tables were extracted through the unicode package. Unicode normalisation was checked against x/text.",
+        "used_for": "The HTML tokenizer and tree builder (x/net/html), regular expression syntax (regexp/syntax), the gzip and zlib framing rules (compress/gzip, compress/zlib), strconv, strings, unicode, utf8, utf16, base64, hex, path, net, net/url, net/netip, mime/multipart, quoted-printable, net/textproto, sort, the log function of math, net/http content sniffing and redirects, time.ParseDuration, encoding/json text rules, and the proxy environment rules of x/net/http/httpproxy. The Unicode property tables were extracted through the unicode package. Unicode normalisation was checked against x/text.",
         "files": [
           "crates/bytetext/src/pattern_syntax.rs",
           "crates/bytetext/src/pattern.rs",
@@ -59,7 +59,6 @@
           "crates/domain/src/json_text.rs",
           "crates/agent-pages/src/multipart.rs",
           "crates/agent-pages/src/crypto.rs",
-          "crates/agent-pages/src/seeded_rng.rs",
           "crates/engine-rules/src/forwarded_path.rs",
           "crates/engine-rules/src/ip_network.rs",
           "crates/engine-rules/src/config.rs",

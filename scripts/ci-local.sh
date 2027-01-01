@@ -27,6 +27,14 @@ else
   gitleaks dir --redact --exit-code 1 --config .gitleaks.toml .
 fi
 
+echo '== build script'
+# The gate runs on the commit of uddin-lang-rs.rev, the one CI checks out. A copy without .git cannot be asked.
+rc=0
+uddin=$(scripts/uddin-commit.sh) || rc=$?
+echo "uddin-lang-rs: $uddin"
+[ "$rc" = 0 ] || [ "$rc" = 3 ] || { echo 'not the commit of uddin-lang-rs.rev: check that one out, or change the file' >&2; exit 1; }
+scripts/test-build-dist.sh
+
 echo '== proto'
 scripts/test-sync-proto.sh
 scripts/sync-proto.sh --check

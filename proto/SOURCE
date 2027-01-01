@@ -1,7 +1,9 @@
 # Vendored copy; scripts/sync-proto.sh <tag> rewrites this file.
 repo: Wafio/wafio-cp-backend
 path: shared/proto/agent/v1/agent_control.proto
-tag: shared/v0.4.0
-sha256: 0d42f14d62f2acff92e5e11a3e4095b013a742d5aad2dafb941da02e325cbf63
+tag: shared/v0.9.0
+sha256: f375675ddc5cf85a171ab575bada3e5bb78cce63dc987784c5213eb342369743
 fixture: trace-keep-names.json 182d698408e0b7ef392f48518aeade99dbf9b54a1caf734e589d72648d00290c
 fixture: delivery-checks.json 44f0cbb2853dafc7ff23c2fcaea94402d7901514d2481db8d716168f56ebc8b4
+fixture: policy-absent-keys.json 3b5551a2f019b2f1699569a398124d1d821fbd68bf6b8e33c3eb117875bbd0fb
+fixture: proxy-absent-keys.json ff7dc51b1824db347774597d7afdaa23c66b4436f22282e261853e7a0ef1a539

@@ -14,9 +14,11 @@ use crate::malware_database::{SecurityData, pull_malware_database};
 use crate::proxy_env;
 use crate::timestamp::{Timestamp, whole_seconds_text};
 use crate::waf_telemetry::{DecisionEvent, Redactor, Telemetry, TelemetryStats};
+use hyper_util::rt::TokioIo;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -37,8 +39,9 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const EDGE_STATUS_INTERVAL: Duration = Duration::from_secs(60);
 /// Bound on the initial handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-/// Connect timeout.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The longest each step of a dial waits for the control plane: the TCP connect, the TLS handshake and
+/// the answer to the stream, which comes with the Welcome.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Messages buffered between the senders and the gRPC request stream.
 const STREAM_SEND_BUFFER: usize = 16;
 /// Default security-data base directory.
@@ -420,7 +423,12 @@ impl ControlLink {
     /// looping.
     pub async fn exchange_hello(&self) -> Result<(), LinkError> {
         let cfg = self.config();
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, probe_stream(&cfg)).await {
+        // The wait for a silent proxy at an https:// address comes on top.
+        let mut bound = HANDSHAKE_TIMEOUT;
+        if proxy_env::global().https_proxy_says_https() {
+            bound += proxy_env::TLS_TIMEOUT;
+        }
+        match tokio::time::timeout(bound, probe_stream(&cfg)).await {
             Ok(r) => r,
             Err(_) => Err(LinkError::status(
                 None,
@@ -504,10 +512,16 @@ impl ControlLink {
         let mut tasks = JoinSet::new();
         tasks.spawn(self.clone().heartbeat_loop(send.clone()));
 
-        let mut inbound = client
-            .clone()
-            .stream(ReceiverStream::new(rx))
+        let mut opening = client.clone();
+        let opened = opening.stream(ReceiverStream::new(rx));
+        let mut inbound = tokio::time::timeout(CONNECT_TIMEOUT, opened)
             .await
+            .map_err(|_| {
+                LinkError::status(
+                    Some("open stream"),
+                    tonic::Status::deadline_exceeded("no answer from the control plane"),
+                )
+            })?
             .map_err(|s| LinkError::status(None, s))?
             .into_inner();
         loop {
@@ -706,15 +720,26 @@ impl ControlLink {
             }
             Err(BundleError::Apply(e)) if probe.management_only => return (Retry::No, Err(e)),
             Err(BundleError::Apply(e)) => return (Retry::Backoff, Err(e)),
-            Err(BundleError::Bind(e)) => return (Retry::UntilBound, Err(e)),
+            Err(BundleError::Bind(e)) => {
+                // In force but for what could not be bound, when the sink has a bundle to keep.
+                if let Some(kept) = self.sink().to_keep() {
+                    self.record_applied(&kept, generation);
+                }
+                return (Retry::UntilBound, Err(e));
+            }
         }
         if !probe.management_only {
-            *self.last_gen.lock().unwrap() = generation;
-            self.set_bundle_status(BUNDLE_SOURCE_LIVE, generation);
-            self.queue_applied_bundle(&bu.bundle_json, generation);
-            self.report_edge();
+            let kept = self.sink().to_keep();
+            self.record_applied(kept.as_deref().unwrap_or(&bu.bundle_json), generation);
         }
         (Retry::No, Ok(()))
+    }
+
+    fn record_applied(&self, kept: &[u8], generation: i64) {
+        *self.last_gen.lock().unwrap() = generation;
+        self.set_bundle_status(BUNDLE_SOURCE_LIVE, generation);
+        self.queue_applied_bundle(kept, generation);
+        self.report_edge();
     }
 
     /// The observer, then the "applied" log line for configuration bundles.
@@ -913,6 +938,25 @@ async fn probe_stream(cfg: &ControlConfig) -> Result<(), LinkError> {
 /// fails again, so it never gets a new configuration.
 const MAX_SERVER_MESSAGE_BYTES: usize = 4 << 20;
 
+/// Hands tonic the tunnel that is already open, once: a stream that loses it ends, and the link
+/// dials again with a new one.
+struct OpenTunnel(Option<TokioIo<Box<dyn proxy_env::Tunnel>>>);
+
+impl tonic::codegen::Service<tonic::transport::Uri> for OpenTunnel {
+    type Response = TokioIo<Box<dyn proxy_env::Tunnel>>;
+    type Error = std::io::Error;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: tonic::transport::Uri) -> Self::Future {
+        let used = || std::io::Error::other("the proxy tunnel is used up");
+        std::future::ready(self.0.take().ok_or_else(used))
+    }
+}
+
 /// Dial the control plane: mTLS (TLS 1.2+, CA pinned, client certificate), HTTP/2
 /// keepalive 30 s / 10 s while a stream is open.
 async fn connect(cfg: &ControlConfig) -> Result<AgentControlClient<Channel>, LinkError> {
@@ -932,7 +976,8 @@ async fn connect(cfg: &ControlConfig) -> Result<AgentControlClient<Channel>, Lin
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
         .identity(Identity::from_pem(&cfg.cert_pem, &cfg.key_pem))
-        .domain_name(server_name);
+        .domain_name(server_name)
+        .timeout(CONNECT_TIMEOUT);
     // The proxy is chosen for `https://host:port` (port 443 when the target names none);
     // HTTP_PROXY is never read for the channel.
     let (thost, tport) = proxy_env::split_url_host(&authority);
@@ -940,39 +985,38 @@ async fn connect(cfg: &ControlConfig) -> Result<AgentControlClient<Channel>, Lin
     let proxy = proxy_env::global()
         .proxy_for("https", thost, tport)
         .map_err(LinkError::other)?;
-    let origin = format!("https://{authority}");
-    let mut endpoint = Endpoint::from_shared(origin.clone())
-        .map_err(|e| LinkError::other(format!("dial {}: {}", cfg.server_address, chain(&e))))?;
-    if let Some(p) = proxy {
-        // tonic dials TCP itself: open the CONNECT tunnel first and point the endpoint at the
-        // loopback relay that serves it; the TLS name and the `:authority` stay the target's.
-        let target = proxy_env::format_host_port(thost, tport);
-        let port = proxy_env::open_grpc_relay(&p, &target, "wafio-waf-agent")
-            .await
-            .map_err(|e| {
-                LinkError::status(
-                    Some("open stream"),
-                    tonic::Status::unavailable(format!(
-                        "connection error: transport: Error while dialing: {e}"
-                    )),
-                )
-            })?;
-        endpoint = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
-            .map_err(|e| LinkError::other(format!("dial {}: {}", cfg.server_address, chain(&e))))?
-            .origin(
-                origin
-                    .parse()
-                    .map_err(|e| LinkError::other(format!("dial {}: {e}", cfg.server_address)))?,
-            );
-    }
-    let endpoint = endpoint
+    // tonic dials TCP itself: through a proxy, the tunnel is opened here and handed to it. The
+    // TLS name and the `:authority` stay the target's.
+    let tunnel = match proxy {
+        Some(p) => {
+            let target = proxy_env::format_host_port(thost, tport);
+            let tunnel = proxy_env::open_grpc_tunnel(&p, &target, "wafio-waf-agent")
+                .await
+                .map_err(|e| {
+                    LinkError::status(
+                        Some("open stream"),
+                        tonic::Status::unavailable(format!(
+                            "connection error: transport: Error while dialing: {e}"
+                        )),
+                    )
+                })?;
+            Some(OpenTunnel(Some(TokioIo::new(tunnel))))
+        }
+        None => None,
+    };
+    let endpoint = Endpoint::from_shared(format!("https://{authority}"))
+        .map_err(|e| LinkError::other(format!("dial {}: {}", cfg.server_address, chain(&e))))?
         .tls_config(tls)
         .map_err(|e| LinkError::other(format!("load client keypair: {}", chain(&e))))?
         .connect_timeout(CONNECT_TIMEOUT)
         .http2_keep_alive_interval(GRPC_CLIENT_KEEPALIVE_TIME)
         .keep_alive_timeout(GRPC_CLIENT_KEEPALIVE_TIMEOUT)
         .keep_alive_while_idle(false);
-    let channel = endpoint.connect().await.map_err(|e| {
+    let channel = match tunnel {
+        Some(t) => endpoint.connect_with_connector(t).await,
+        None => endpoint.connect().await,
+    }
+    .map_err(|e| {
         LinkError::status(
             Some("open stream"),
             tonic::Status::unavailable(format!("connection error: {}", chain(&e))),
@@ -1032,9 +1076,9 @@ fn chain(e: &dyn std::error::Error) -> String {
 /// there is none.
 async fn flush_decision_queue(
     link: Weak<ControlLink>,
-    mut rx: mpsc::Receiver<wafio_proto::v1::WafDecisionEvent>,
+    mut rx: mpsc::Receiver<crate::waf_telemetry::Queued>,
 ) {
-    while let Some(out) = rx.recv().await {
+    while let Some((out, _place)) = rx.recv().await {
         let Some(link) = link.upgrade() else { return };
         let Some(send) = link.active.lock().unwrap().clone() else {
             continue;
@@ -1654,7 +1698,7 @@ mod tests {
     /// A link not yet started, whose state directory holds a cached bundle of `generation`.
     fn link_with_cache(
         tag: &str,
-        sink: Arc<BindThenOk>,
+        sink: Arc<dyn BundleSink>,
         generation: i64,
     ) -> (Arc<ControlLink>, crate::test_dir::TestDir) {
         let dir = crate::test_dir::TestDir::new(&format!(
@@ -1672,6 +1716,26 @@ mod tests {
         let link = bare_link_with(sink);
         link.control_config.lock().unwrap().state_dir = dir.to_string_lossy().into_owned();
         (link, dir)
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_the_bundle_the_sink_says_is_in_force() {
+        struct Rewrites;
+        impl BundleSink for Rewrites {
+            fn apply(&self, _: &[u8], _: i64) -> Result<(), BundleError> {
+                Ok(())
+            }
+            fn to_keep(&self) -> Option<Vec<u8>> {
+                Some(br#"{"agent_id":"kept","apps":[]}"#.to_vec())
+            }
+        }
+        let (l, dir) = link_with_cache("rewritten", Arc::new(Rewrites), 1);
+        let (_, res) = l.apply_bundle_update(&bu("x", 2, r#"{"agent_id":"sent","apps":[]}"#));
+        assert!(res.is_ok());
+        l.finish_cache_write().await;
+        let cached = crate::bundle_cache::load_bundle_cache(&dir, &|_| Ok(())).unwrap();
+        assert_eq!(cached.generation, 2);
+        assert!(String::from_utf8_lossy(&cached.bundle).contains(r#""kept""#));
     }
 
     /// With the control plane out of reach and another program on the address, the agent still

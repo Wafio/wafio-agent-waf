@@ -8,26 +8,34 @@
 //! upstream. Detection runs via `run_detection` (16 MiB stack).
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wafio_agent_io::client_ip::{effective_client_ip, is_direct_local_client, tcp_peer_address};
+use wafio_agent_io::queue::queued;
+use wafio_agent_pages::browser_check::worker_response;
 use wafio_agent_pages::challenge::ChallengeSettings;
 use wafio_agent_pages::field_paths::{self as fp, RequestFieldRule, ResponseFieldTransformRule};
-use wafio_bodyinspect::{BODY_KIND_MULTIPART, BODY_KIND_TEXT, Options, decoded_size_cap, inspect};
+use wafio_bodyinspect::{
+    BODY_KIND_BINARY, BODY_KIND_MULTIPART, BODY_KIND_TEXT, EXPANSION_RATIO_LIMIT, Options,
+    decoded_size_cap, inspect,
+};
 use wafio_bytetext::strings::trim_whitespace;
 use wafio_domain::ip_address::IpAddress;
-use wafio_domain::{AnalysisResult, IncomingRequest};
+use wafio_domain::{AnalysisResult, BodyReading, IncomingRequest};
+use wafio_engine_rules::RegexReads;
 
 use crate::cache;
 use crate::config::{AppAnalysisSetup, Route, Target};
 use crate::decision::{
     AnalysisRequest, DecisionEvent, REQUEST_BODY_CAPTURE_LIMIT, Verdict, canonical_content_type,
-    emit_decision_event, first_header_value, now_unix,
+    decision_event, first_header_value, now_unix, recorded_headers,
 };
-use crate::fastcgi::fcgi_script;
+use crate::fastcgi::{fcgi_script, runs_script};
 use crate::proxy::Shared;
 use crate::redirect::outside_prefix;
 use crate::request::InboundRequest;
@@ -36,17 +44,18 @@ use crate::spool::{self, Payload, Refused};
 use crate::websocket::{WsPlan, route_accepts_websocket};
 
 mod gate;
+mod score;
 mod serve;
 
 pub(crate) use gate::is_verify_post;
-pub(crate) use serve::send_upstream;
+pub(crate) use serve::{Answered, Arriving, send_upstream};
 
 /// How a request ended.
 pub(crate) enum Done {
     /// The response for the client; the route writes it (keep-alive or close).
     Respond(OutboundResponse),
-    /// The head of a response whose body the route relays from the upstream as it arrives.
-    Stream(Box<crate::upstream::Streamed>),
+    /// The head of a response whose body the route relays from the application as it arrives.
+    Stream(Arriving),
     /// A file of the app's static folder that is sent from its open descriptor after the head.
     File(Box<crate::static_files::FileAnswer>),
     /// WebSocket takeover: the session becomes the relay's client stream.
@@ -60,6 +69,7 @@ fn request_field_rule_from_engine(r: &wafio_engine_rules::PathFieldRule) -> Requ
         action: r.action.clone(),
         cipher_key_hex: r.aes_key.clone(),
         methods: r.methods.clone(),
+        refuse_on_failure: r.on_failure == "refuse",
     }
 }
 
@@ -119,8 +129,9 @@ pub(crate) fn may_decrypt(route: &Route, method: &[u8], forward_path: &[u8]) -> 
 }
 
 /// JA4 and JA3 of the client. The JA4 of a handshake the agent terminated wins; otherwise they
-/// come from the headers of a proxy in front. When the agent is the edge of the app, a client
-/// could write them itself, so they count only from a peer the route trusts as a proxy.
+/// come from the headers of a proxy in front, which count from a peer the route trusts as a proxy
+/// and, unless the app says no, from any client of an app the agent is not the edge of (a CDN that
+/// sends them). Every header that is there counts: the values come one a line.
 fn read_client_fingerprints(
     req: &InboundRequest,
     route: &Route,
@@ -129,20 +140,53 @@ fn read_client_fingerprints(
     if let Some(ja4) = req.tls.as_ref().and_then(|t| t.ja4.as_ref()) {
         return (ja4.clone().into_bytes(), Vec::new());
     }
-    if route.edge && !route.proxy_config.may_supply_forwarded_headers(peer) {
+    let pxy = &route.proxy_config;
+    let any_peer = !route.edge && !pxy.fingerprint_any_peer_off;
+    if !any_peer && !pxy.may_supply_forwarded_headers(peer) {
         return (Vec::new(), Vec::new());
     }
-    let first = |names: &[&str]| {
-        names
+    let all = |names: &[&str]| {
+        req.headers
             .iter()
-            .map(|n| first_header_value(&req.headers, n.as_bytes()))
-            .find(|v| !v.is_empty())
-            .map_or(Vec::new(), |v| trim_whitespace(v).to_vec())
+            .filter(|(k, _)| names.iter().any(|n| k.eq_ignore_ascii_case(n.as_bytes())))
+            .flat_map(|(_, values)| values)
+            .map(|v| trim_whitespace(v))
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(&b'\n')
     };
     (
-        first(&["CF-JA4-Hash", "CF-JA4", "X-JA4", "X-JA4-Fingerprint", "JA4"]),
-        first(&["CF-JA3-Hash", "X-JA3", "X-JA3-Fingerprint", "JA3"]),
+        all(&["CF-JA4-Hash", "CF-JA4", "X-JA4", "X-JA4-Fingerprint", "JA4"]),
+        all(&["CF-JA3-Hash", "X-JA3", "X-JA3-Fingerprint", "JA3"]),
     )
+}
+
+/// A byte a regex condition reads can cost this many bytes of a body: text that leads a pattern to a
+/// new state at every byte is about that much slower than inspection.
+const RULE_TEXT_WEIGHT: usize = 4;
+
+/// The bytes the regex conditions of the app's rules may read of this request.
+fn rule_text(route: &Route, req: &InboundRequest, body: usize) -> usize {
+    let exec = &route.analysis;
+    let reads = exec.regex_reads.get_or_init(|| {
+        let rules = &exec.analyze;
+        RegexReads::of(&rules.custom_gui_rules, &rules.custom_tuning_rules)
+    });
+    if *reads == RegexReads::default() {
+        return 0;
+    }
+    let head = req
+        .headers
+        .iter()
+        .flat_map(|(name, values)| values.iter().map(move |v| (name.as_slice(), v.len())));
+    let trailer = req.trailer_lines.iter();
+    let trailer = trailer.map(|(name, v)| (name.as_slice(), v.len()));
+    reads.bytes(req.request_target.len(), body, head.chain(trailer))
+}
+
+/// What inspecting the request weighs when the body it is read with has this length.
+fn request_weight(route: &Route, req: &InboundRequest, body: usize) -> usize {
+    body.max(rule_text(route, req, body).saturating_mul(RULE_TEXT_WEIGHT))
 }
 
 /// What detection produced: the body variables and the verdict.
@@ -156,24 +200,75 @@ struct Detection {
     verdict: AnalysisResult,
 }
 
-/// Body preparation (decrypt rules, body inspection, audit preview) and the analysis (Analyze,
-/// latency/coverage metrics, IP jail hook).
-fn detect(
+/// Takes the headers that carry a good bot's secret out of what events and logs are made from.
+fn hide_secrets(
+    route: &Route,
+    req: &InboundRequest,
+    analyzed: &mut IncomingRequest,
+    verdict: &mut AnalysisResult,
+) {
+    let secrets = route.analysis.good_bots.secret_headers();
+    if secrets.is_empty() {
+        return;
+    }
+    analyzed.headers = recorded_headers(route, req);
+    if verdict
+        .match_source
+        .strip_prefix(b"header:")
+        .is_some_and(|name| {
+            secrets
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s.as_bytes()))
+        })
+    {
+        verdict.match_detail = b"a secret header".to_vec();
+        verdict.match_value = None;
+    }
+}
+
+/// A request body as the engines read it.
+struct OpenedBody {
+    /// The bytes that go to the application.
+    body: Vec<u8>,
+    raw_ct: Vec<u8>,
+    ct_cat: String,
+    /// What the engines read where it is not the body itself: a decoded copy, or nothing of a
+    /// binary upload. The body is in memory once.
+    view: Option<Vec<u8>>,
+    unpacked_upload: Option<Vec<u8>>,
+    several_members: bool,
+    other_readings: Vec<BodyReading>,
+    skipped: String,
+    past_unpack_limit: bool,
+    notes: Vec<String>,
+    preview: Option<Vec<u8>>,
+    category: String,
+}
+
+impl OpenedBody {
+    /// The bytes that the engines read.
+    fn weight(&self) -> usize {
+        let readings = self.other_readings.iter().map(|r| r.body.len());
+        self.view.as_ref().map_or(self.body.len(), Vec::len) + readings.sum::<usize>()
+    }
+}
+
+/// Body preparation: decrypt rules, body inspection, audit preview.
+fn open_body(
     route: &Route,
     req: &InboundRequest,
     mut body: Vec<u8>,
-    mut size: usize,
+    size: usize,
     field_rules: &[RequestFieldRule],
-    remote: &str,
-    peer: &IpAddress,
-) -> Detection {
-    let exec = &route.analysis;
+    decode_room: &wafio_bodyinspect::Room,
+) -> OpenedBody {
     let (mut raw_ct, mut ct_cat) = (Vec::new(), String::new());
-    // What the engines read where it is not the body itself: a decoded copy, or nothing of a
-    // binary upload. The body is in memory once.
     let mut view = None;
+    let (mut unpacked_upload, mut several_members) = (None, false);
+    let mut other_readings = Vec::new();
     let (mut skipped, mut notes, mut preview) = (String::new(), Vec::new(), None);
-    let whole = body.len() == size;
+    let mut past_unpack_limit = false;
+    let mut category = String::new();
     if size > 0 {
         raw_ct = req.content_type.clone();
         ct_cat = String::from_utf8_lossy(&canonical_content_type(&raw_ct)).into_owned();
@@ -194,32 +289,102 @@ fn detect(
         let opt = Options {
             output_limit: decoded_size_cap(route.proxy_config.max_body_bytes),
             transform: (!decrypt.is_empty()).then_some(&transform as &dyn Fn(Vec<u8>) -> Vec<u8>),
+            room: Some(decode_room),
         };
         let bi = inspect(&body, &raw_ct, &req.headers, &opt);
-        let preview_category = if bi.kind == BODY_KIND_TEXT && !bi.sniffed.is_empty() {
+        category = if bi.kind == BODY_KIND_TEXT && !bi.sniffed.is_empty() {
             bi.sniffed.to_string()
         } else {
             ct_cat.clone()
         };
-        let bi_scan = bi.scan.as_deref().unwrap_or_default();
-        if bi.kind == BODY_KIND_MULTIPART {
-            let mut p = fp::compose_multipart_preview(&raw_ct, bi_scan, field_rules);
-            p.truncate(REQUEST_BODY_CAPTURE_LIMIT);
-            preview = Some(p);
-        } else if bi.kind == BODY_KIND_TEXT {
-            let p = &bi_scan[..bi_scan.len().min(REQUEST_BODY_CAPTURE_LIMIT)];
-            preview = Some(if field_rules.is_empty() {
-                p.to_vec()
-            } else {
-                fp::redact_body_preview(p, &preview_category, field_rules)
-            });
+        if bi.kind != BODY_KIND_BINARY {
+            let bytes = bi.scan.as_deref().unwrap_or_default();
+            preview = Some(body_preview(
+                bi.kind,
+                &category,
+                &raw_ct,
+                bytes,
+                field_rules,
+            ));
         }
         skipped = bi.skipped;
+        past_unpack_limit = bi.past_limit;
         notes = bi.notes;
+        other_readings = bi.others;
+        (unpacked_upload, several_members) = (bi.unpacked, bi.several_members);
         if bi.decoded || bi.scan.is_none() {
             view = Some(bi.scan.map(Cow::into_owned).unwrap_or_default());
         }
     }
+    OpenedBody {
+        body,
+        raw_ct,
+        ct_cat,
+        view,
+        unpacked_upload,
+        several_members,
+        other_readings,
+        skipped,
+        past_unpack_limit,
+        notes,
+        preview,
+        category,
+    }
+}
+
+fn user_agent(req: &InboundRequest) -> Vec<u8> {
+    if req.user_agent.is_empty() {
+        first_header_value(&req.headers, b"User-Agent").to_vec()
+    } else {
+        req.user_agent.clone()
+    }
+}
+
+/// Counts a request that gets no [`detect`] toward the flood limits, by what `detect` reads of it.
+fn count_unanalyzed(route: &Route, req: &InboundRequest, remote: &str, bot: &score::Bot<'_>) {
+    let analyze = &route.analysis.analyze;
+    if !analyze.l7_flood.as_ref().is_some_and(|f| f.enabled) {
+        return;
+    }
+    let counted = IncomingRequest {
+        headers: req.inspected_headers(),
+        remote_address: remote.as_bytes().to_vec(),
+        host: req.host.clone(),
+        user_agent: user_agent(req),
+        skip_rate_limits: bot.skips_rate_limits(),
+        ..Default::default()
+    };
+    wafio_application::count_toward_flood(&counted, analyze);
+}
+
+/// The analysis of a request with an opened body (Analyze, latency/coverage metrics, IP jail hook).
+#[allow(clippy::too_many_arguments)]
+fn detect(
+    route: &Route,
+    req: &InboundRequest,
+    opened: OpenedBody,
+    whole: bool,
+    mut size: usize,
+    field_rules: &[RequestFieldRule],
+    remote: &str,
+    peer: &IpAddress,
+    bot: &score::Bot<'_>,
+) -> Detection {
+    let exec = &route.analysis;
+    let OpenedBody {
+        body,
+        raw_ct,
+        ct_cat,
+        view,
+        unpacked_upload,
+        several_members,
+        other_readings,
+        skipped,
+        past_unpack_limit,
+        mut notes,
+        mut preview,
+        category,
+    } = opened;
     // Decryption changes the length of a body that is here whole.
     if whole {
         size = body.len();
@@ -230,20 +395,26 @@ fn detect(
         uri: req.request_target.clone(),
         forwarded_path: req.forward_path.clone(),
         script_path: req.script_path().unwrap_or_default().to_vec(),
-        headers: req.headers.clone(),
+        runs_script: runs_script(route, req),
+        headers: req.inspected_headers(),
+        trailers: req.trailer_lines.clone(),
+        app_host: req.absolute.then(|| req.host.clone()),
         remote_address: remote.as_bytes().to_vec(),
         client_forwarded: remote != peer.to_string(),
         host: req.host.clone(),
         body_size: size as i64,
         content_type: raw_ct.clone(),
         body_scan_skipped: skipped,
-        user_agent: if req.user_agent.is_empty() {
-            first_header_value(&req.headers, b"User-Agent").to_vec()
-        } else {
-            req.user_agent.clone()
-        },
+        past_unpack_limit,
+        other_readings,
+        unpacked_upload,
+        several_members,
+        user_agent: user_agent(req),
         ja4,
         ja3,
+        plain_http: cache::is_plain_http(req, cache::trusts(route, peer)),
+        skip_rate_limits: bot.skips_rate_limits(),
+        skip_bot_block: bot.proven_and_unscored(),
         ..Default::default()
     };
     match view {
@@ -251,23 +422,45 @@ fn detect(
         None => dreq.body = body,
     }
     let t = Instant::now();
-    let verdict = wafio_application::analyze(&dreq, &exec.analyze);
-    // The final verdict is reported once, after every deferred adjustment.
-    if let Some(siem) = &exec.siem {
-        crate::siem::send_verdict(siem.as_ref(), &dreq, &verdict);
+    let mut verdict = wafio_application::analyze(&dreq, &exec.analyze);
+    hide_secrets(route, req, &mut dreq, &mut verdict);
+    // The event shows the bytes the verdict was made on.
+    if let Some(reading) = verdict.decided_by.and_then(|i| dreq.other_readings.get(i)) {
+        let kind = if raw_ct.to_ascii_lowercase().starts_with(b"multipart/") {
+            BODY_KIND_MULTIPART
+        } else {
+            BODY_KIND_TEXT
+        };
+        preview = Some(body_preview(
+            kind,
+            &category,
+            &raw_ct,
+            &reading.body,
+            field_rules,
+        ));
+        if reading.as_sent || reading.note.starts_with("body_unpacked_start") {
+            notes.retain(|n| !n.starts_with("body_decoded:"));
+        }
+        if !reading.note.is_empty() {
+            notes.push(reading.note.clone());
+        }
     }
     crate::metrics::ANALYZE_LATENCY_HISTOGRAM.observe(t.elapsed());
     crate::metrics::count_coverage_flags(&verdict.coverage);
-    wafio_agent_io::ip_jail::report_block_to_jail(
-        exec.jail.as_deref(),
-        &verdict.action,
-        verdict.coverage_raised,
-        dreq.client_forwarded,
-        remote,
-    );
-    // A block window of a kernel-target policy also reaches the host firewall, in block mode only.
+    // An app in monitor mode blocks nobody, so its verdicts reach neither the jail of the agent nor the
+    // host firewall.
+    let blocks = route.mode == "block";
+    if blocks {
+        wafio_agent_io::ip_jail::report_block_to_jail(
+            exec.jail.as_deref(),
+            &verdict.action,
+            verdict.coverage_raised,
+            dreq.client_forwarded,
+            remote,
+        );
+    }
     if verdict.action == "block"
-        && route.mode == "block"
+        && blocks
         && let Some(until) = verdict.block_until
         && exec
             .analyze
@@ -283,6 +476,17 @@ fn detect(
             remote,
         );
     }
+    // The score is applied after the jail and the kernel block: a refusal by it feeds neither.
+    if bot.scored()
+        && let Some(account) = wafio_application::login_attempt(&dreq, &exec.analyze)
+    {
+        bot.login_post(account);
+    }
+    bot.apply_refusal(&mut verdict);
+    // The final verdict is reported once, after every deferred adjustment.
+    if let Some(siem) = &exec.siem {
+        crate::siem::send_verdict(siem.as_ref(), &dreq, &verdict);
+    }
     Detection {
         body: dreq.content_scan_body.take().unwrap_or(dreq.body),
         size,
@@ -291,6 +495,27 @@ fn detect(
         notes,
         preview,
         verdict,
+    }
+}
+
+/// The copy of a body that the event of a decision shows, with the masked fields masked.
+fn body_preview(
+    kind: &str,
+    category: &str,
+    content_type: &[u8],
+    bytes: &[u8],
+    field_rules: &[RequestFieldRule],
+) -> Vec<u8> {
+    if kind == BODY_KIND_MULTIPART {
+        let mut p = fp::compose_multipart_preview(content_type, bytes, field_rules);
+        p.truncate(REQUEST_BODY_CAPTURE_LIMIT);
+        return p;
+    }
+    let p = &bytes[..bytes.len().min(REQUEST_BODY_CAPTURE_LIMIT)];
+    if field_rules.is_empty() {
+        p.to_vec()
+    } else {
+        fp::redact_body_preview(p, category, field_rules)
     }
 }
 
@@ -310,9 +535,11 @@ struct Call<'a> {
     started: Instant,
     /// A WebSocket handshake this route takes over.
     ws: bool,
+    bot: &'a score::Bot<'a>,
 }
 
 impl<'a> Call<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         shared: &'a Arc<Shared>,
         route: &'a Arc<Route>,
@@ -321,6 +548,7 @@ impl<'a> Call<'a> {
         remote: &'a str,
         started: Instant,
         ws: bool,
+        bot: &'a score::Bot<'a>,
     ) -> Self {
         Call {
             shared,
@@ -331,7 +559,14 @@ impl<'a> Call<'a> {
             mode: route.mode.as_str(),
             started,
             ws,
+            bot,
         }
+    }
+
+    /// Sends the request's event, with what it says of bots.
+    fn emit(&self, mut event: DecisionEvent) {
+        self.bot.mark(&mut event);
+        (self.shared.decisions)(event);
     }
 
     fn challenge(&self) -> Option<&'a ChallengeSettings> {
@@ -376,7 +611,7 @@ impl<'a> Call<'a> {
         source: &[u8],
         status: u16,
     ) {
-        (self.shared.decisions)(DecisionEvent {
+        self.emit(DecisionEvent {
             app_id: self.route.app_id.as_bytes().to_vec(),
             host: self.req.host.clone(),
             method: method.to_vec(),
@@ -396,19 +631,23 @@ impl<'a> Call<'a> {
     }
 
     fn record(&self, dec: &Decision, status: u16) {
-        emit_decision_event(
-            &self.shared.decisions,
+        let mut verdict = Cow::Borrowed(&dec.verdict);
+        if let Some(crawler_refused) = self.bot.would_have_checked() {
+            gate::note_would_check(verdict.to_mut(), crawler_refused, self.blocked_source());
+        }
+        self.emit(decision_event(
             &self.route.app_id,
             self.mode,
             &dec.request,
-            &dec.verdict,
+            &verdict,
             dec.latency,
             status,
-        );
+        ));
     }
 }
 
 /// What the decision event of a request holds, and the status a block page carries.
+#[derive(Clone)]
 struct Decision {
     request: AnalysisRequest,
     verdict: Verdict,
@@ -418,7 +657,8 @@ struct Decision {
 
 /// One request. `size` is the length of its body; `body` is shorter where the route refused it
 /// for that length without reading it all. A body in a file is read back for what looks at it and
-/// goes to the application from the file.
+/// goes to the application from the file. `client_left` ends when the client has closed its side: a
+/// request that waits for its inspection then ends as an error, with nothing sent anywhere.
 pub(crate) async fn handle(
     shared: &Arc<Shared>,
     route: &Arc<Route>,
@@ -426,22 +666,46 @@ pub(crate) async fn handle(
     body: Payload,
     size: usize,
     peer_ip: Option<IpAddr>,
+    client_left: impl Future<Output = ()>,
 ) -> pingora::Result<Done> {
+    let mut client_left = pin!(client_left);
     let started = Instant::now();
     let peer = tcp_peer_address(peer_ip);
     let remote = effective_client_ip(&peer, &req.lines, &route.proxy_config);
 
     if is_verify_post(&req.method, &req.forward_path) {
+        let room = queued(body.inspect_room());
+        let room = wait_with_client(&route.app_id, room, client_left).await?;
         // The room is held until the answer is made.
-        let (body, _file, _room) = match body.into_memory().await {
+        let (body, _file, _room) = match body.into_memory(room).await {
             Ok(loaded) => loaded,
             Err(why) => return answer(no_room(route, &why)),
         };
         return answer(gate::verify_post(shared, route, &req, body, &peer, &remote).await);
     }
+    // Before anything that could refuse the page whose script loads it.
+    if let Some(page) = worker_response(
+        &req.method,
+        &req.forward_path,
+        &req.query,
+        route.analysis.challenge.as_ref(),
+    ) {
+        return answer(OutboundResponse::from_page(page));
+    }
 
     let ws = route_accepts_websocket(route, &req);
-    let c = Call::new(shared, route, &req, &peer, &remote, started, ws);
+    // Counted when it is dropped, however the request ends.
+    let seen = score::see(shared, route, &req, &peer, &remote, ws);
+    let bot = score::Bot::new(
+        shared,
+        route,
+        seen,
+        &req.method,
+        &req.forward_path,
+        &req.headers,
+    );
+    let c = Call::new(shared, route, &req, &peer, &remote, started, ws, &bot);
+    gate::note_real_ip_disagrees(&c);
     let bad_path = gate::has_bad_path_escape(&c);
     if bad_path && c.mode == "block" {
         return answer(gate::reject_bad_path(&c, size));
@@ -456,19 +720,57 @@ pub(crate) async fn handle(
 
     req.fcgi_script = fcgi_script(shared, route, &req).await;
     // The call borrowed the request; it is built again around the request that now has its script.
-    let c = Call::new(shared, route, &req, &peer, &remote, started, ws);
+    let c = Call::new(shared, route, &req, &peer, &remote, started, ws, &bot);
     let field_rules = rules_for_request_path(&route.analysis, &req);
-    let (body, file, room) = match body.into_memory().await {
+    let app_id = &route.app_id;
+    // One that leaves before its analysis, or is ended while it queues for it, counts toward the
+    // flood limits all the same.
+    let mut unanalyzed = OnDrop(Some(|| count_unanalyzed(route, &req, &remote, &bot)));
+    let room = queued(body.inspect_room());
+    let room = wait_with_client(app_id, room, client_left.as_mut()).await?;
+    let (body, file, room) = match body.into_memory(room).await {
         Ok(loaded) => loaded,
-        Err(why) => return answer(no_room(route, &why)),
+        Err(why) => {
+            unanalyzed.0 = None;
+            return answer(no_room(route, &why));
+        }
     };
-    let weight = body.len();
-    let whole = weight >= size;
+    let whole = body.len() >= size;
     let body_read = size > 0;
-    let mut det = crate::run_detection_async(weight, || {
-        detect(route, &req, body, size, &field_rules, &remote, &peer)
-    })
-    .await;
+    // Waited for here, so that the wait holds no detection slot.
+    let cap = decoded_size_cap(route.proxy_config.max_body_bytes);
+    let decode_room = queued(wafio_bodyinspect::room_for(&req.headers, &body, cap));
+    let decode_room = wait_with_client(app_id, decode_room, client_left.as_mut()).await?;
+    let mut weight = request_weight(route, &req, body.len());
+    let complete = body.len() == size;
+    let packed = !wafio_bodyinspect::declared_codings(&req.headers).is_empty();
+    let open = |body| open_body(route, &req, body, size, &field_rules, &decode_room);
+    // A packed body is unpacked first, and weighs what it unpacks to.
+    let (opened, body) = if packed && !body.is_empty() {
+        let most = body.len().saturating_mul(EXPANSION_RATIO_LIMIT as usize);
+        let unpack = crate::run_detection_async(most.min(crate::HEAVY_WEIGHT - 1), || open(body));
+        let opened = wait_with_client(app_id, unpack, client_left.as_mut()).await?;
+        weight = weight.max(request_weight(route, &req, opened.weight()));
+        (Some(opened), Vec::new())
+    } else {
+        (None, body)
+    };
+    let inspection = crate::run_detection_async(weight, || {
+        detect(
+            route,
+            &req,
+            opened.unwrap_or_else(|| open(body)),
+            complete,
+            size,
+            &field_rules,
+            &remote,
+            &peer,
+            &bot,
+        )
+    });
+    let mut det = wait_with_client(app_id, inspection, client_left).await?;
+    unanalyzed.0 = None;
+    drop(decode_room);
     // A body in a file goes to the application from there and leaves memory now, unless a rule
     // of the path rewrites it.
     // shortcut: a rewritten body is sent from memory and no longer counted; write it back to a
@@ -484,13 +786,21 @@ pub(crate) async fn handle(
         return answer(gate::block_response(&c, &mut dec, verdict));
     }
     if dec.verdict.action == "challenge" {
-        if let Some(r) = gate::rule_challenge(&c, &dec) {
+        if let Some(r) = gate::rule_challenge(&c, &mut dec) {
             return answer(r);
         }
         gate::challenge_fallback(&mut dec, verdict, &notes.unchallenged);
     }
     if dec.verdict.action == "block" && c.mode == "monitor" {
         dec.verdict.action = "monitor".into();
+    }
+
+    // The login in the body made the score ask again, and so does the check.
+    if c.bot.is_login_post()
+        && dec.verdict.action != "block"
+        && let Some(r) = gate::bot_challenge(&c, notes.force_challenge)
+    {
+        return answer(r);
     }
 
     // Only the length of a partial body is known to the verdict, so it must not travel on.
@@ -512,6 +822,16 @@ pub(crate) async fn handle(
         return answer(r);
     }
 
+    let packed = !wafio_bodyinspect::declared_codings(&req.headers).is_empty();
+    let plain = fp::unencryptable_field(&det.body, &det.raw_ct, &det.ct_cat, packed, &field_rules);
+    if let Some(field) = plain
+        && let Some(r) = gate::field_not_encrypted(&c, &mut dec, field)
+    {
+        return answer(r);
+    }
+
+    // From here the request goes to the cache, the app's folder or the application.
+    c.bot.sent();
     let plan = cache::plan(route, &req, &dec.verdict.action, body_read, &peer);
     let mut pending = match serve::enter_cache(&c, &dec, &plan).await {
         ControlFlow::Break(hit) => return answer(hit),
@@ -531,6 +851,46 @@ pub(crate) async fn handle(
         }
     };
     serve::forward(&c, &dec, &plan, pending, &body, ct_override.as_deref()).await
+}
+
+/// Runs what it holds when it is dropped.
+struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run();
+        }
+    }
+}
+
+/// What `wait` gives, or an error when the client leaves while it waits, which is counted and
+/// logged. What is ready at once goes on without a look at the client: some send a request and
+/// close without reading the answer.
+async fn wait_with_client<T>(
+    app_id: &str,
+    wait: impl Future<Output = T>,
+    client_left: Pin<&mut impl Future<Output = ()>>,
+) -> pingora::Result<T> {
+    let mut wait = pin!(wait);
+    tokio::select! {
+        biased;
+        done = &mut wait => return Ok(done),
+        () = std::future::ready(()) => {}
+    }
+    tokio::select! {
+        biased;
+        () = client_left => {
+            if let Some(n) = crate::metrics::count_left_waiting(app_id, Instant::now()) {
+                tracing::warn!(
+                    "[inline-proxy] app={app_id} {n} request(s) not inspected and not forwarded: \
+                     the client closed the connection while the request waited for its inspection"
+                );
+            }
+            Err(pingora::Error::new(pingora::ErrorType::ConnectionClosed))
+        }
+        done = wait => Ok(done),
+    }
 }
 
 /// Whether a field rule changes the body: the application then gets other bytes than arrived.
@@ -665,13 +1025,70 @@ mod tests {
             read_client_fingerprints(&req, &trusting, &proxy),
             from_header
         );
+    }
 
-        // An app the agent is not the edge of reads the headers from any peer, as before.
-        let behind = route(false, "");
-        assert_eq!(
-            read_client_fingerprints(&req, &behind, &client),
-            from_header
+    #[test]
+    fn an_app_behind_a_proxy_reads_fingerprint_headers_by_its_proxy_settings() {
+        let req = request(None);
+        let from_header = (LISTED.to_vec(), b"ja3-from-header".to_vec());
+        let nothing = (Vec::new(), Vec::new());
+        // Inside and outside `trusted_proxies`.
+        let (inside, outside) = (peer("10.1.2.3"), peer("203.0.113.9"));
+        let trust = r#""trust_forwarded":true,"trusted_proxies":["10.1.2.3"]"#;
+        for (config, from_inside, from_outside) in [
+            // The choice decides, with trust on too, and a stored config without it keeps reading them.
+            (format!("{{{trust}}}"), &from_header, &from_header),
+            (
+                format!(r#"{{{trust},"fingerprint_headers_any_peer":true}}"#),
+                &from_header,
+                &from_header,
+            ),
+            // Off: the listed proxy only.
+            (
+                format!(r#"{{{trust},"fingerprint_headers_any_peer":false}}"#),
+                &from_header,
+                &nothing,
+            ),
+            (String::new(), &from_header, &from_header),
+            (
+                r#"{"fingerprint_headers_any_peer":true}"#.to_string(),
+                &from_header,
+                &from_header,
+            ),
+            (
+                r#"{"fingerprint_headers_any_peer":false}"#.to_string(),
+                &nothing,
+                &nothing,
+            ),
+        ] {
+            let route = route(false, &config);
+            assert_eq!(
+                &read_client_fingerprints(&req, &route, &inside),
+                from_inside,
+                "{config} from a listed peer"
+            );
+            assert_eq!(
+                &read_client_fingerprints(&req, &route, &outside),
+                from_outside,
+                "{config} from another peer"
+            );
+        }
+    }
+
+    #[test]
+    fn every_fingerprint_header_of_a_request_is_read() {
+        let trusting = route(false, r#"{"trust_forwarded":true}"#);
+        let mut req = request(None);
+        req.headers.insert(
+            b"X-JA4".to_vec(),
+            vec![b" one ".to_vec(), Vec::new(), b"two".to_vec()],
         );
+        req.headers
+            .insert(b"cf-ja4".to_vec(), vec![b"three".to_vec()]);
+        let (ja4, _) = read_client_fingerprints(&req, &trusting, &peer("10.1.2.3"));
+        let mut values: Vec<&[u8]> = ja4.split(|&b| b == b'\n').collect();
+        values.sort();
+        assert_eq!(values, [&b"one"[..], b"three", b"two"]);
     }
 
     #[test]
@@ -682,5 +1099,31 @@ mod tests {
             read_client_fingerprints(&req, &trusting, &peer("10.1.2.3")),
             (b"t13d1516h2_8daaf6152771_02713d6af862".to_vec(), Vec::new())
         );
+    }
+
+    #[test]
+    fn a_request_weighs_what_its_rules_read_of_the_body() {
+        let mut route = route(false, "");
+        assert_eq!(request_weight(&route, &request(None), 1_000), 1_000);
+        let mut setup = crate::testing::analysis_setup(b"{}");
+        setup.analyze.custom_gui_rules = vec![wafio_engine_rules::CustomGuiRule {
+            id: "r".into(),
+            enabled: true,
+            action: "block".into(),
+            conditions: vec![wafio_engine_rules::RuleCondition {
+                field: "body".into(),
+                operator: "regex".into(),
+                value: "union.{0,100}exec".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        route.analysis = Arc::new(setup);
+        for body in [1_000, 100_000] {
+            assert_eq!(
+                request_weight(&route, &request(None), body),
+                body * RULE_TEXT_WEIGHT
+            );
+        }
     }
 }

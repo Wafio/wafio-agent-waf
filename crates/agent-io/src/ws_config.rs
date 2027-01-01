@@ -17,12 +17,14 @@ pub struct WsOriginPolicy {
     pub allowed_origins: Vec<String>,
 }
 
-/// Per-field overrides of the relay defaults; 0 keeps the default.
+/// Per-field overrides of the relay defaults; 0 keeps the default. `max_connections` is the most
+/// connections of the app open at once, without a limit by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WsConfiguredLimits {
     pub max_text_bytes: i64,
     pub max_binary_bytes: i64,
     pub max_msgs_per_min: i64,
+    pub max_connections: i64,
 }
 
 /// The parsed `websocket` block.
@@ -122,10 +124,14 @@ pub fn parse_ws_app_policy(rules_json: &[u8]) -> Result<WsAppPolicy, String> {
         if l.max_msgs_per_min < 0 {
             return Err("websocket.limits: max_messages_per_min must be >= 0".into());
         }
+        if l.max_connections < 0 {
+            return Err("websocket.limits: max_connections must be >= 0".into());
+        }
         cfg.limits = WsConfiguredLimits {
             max_text_bytes: l.max_text_bytes,
             max_binary_bytes: l.max_binary_bytes,
             max_msgs_per_min: l.max_msgs_per_min,
+            max_connections: l.max_connections,
         };
     }
     Ok(cfg)
@@ -192,7 +198,7 @@ mod tests {
             "websocket": {
                 "enabled": false,
                 "origin_check": {"enabled": true, "allowed_origins": ["https://a.test", "https://b.test:8443"]},
-                "limits": {"max_text_bytes": 1024, "max_binary_bytes": 4096, "max_messages_per_min": 5},
+                "limits": {"max_text_bytes": 1024, "max_binary_bytes": 4096, "max_messages_per_min": 5, "max_connections": 100},
                 "scan_binary_hashes": true,
                 "scan_server_frames": true
             }
@@ -212,7 +218,8 @@ mod tests {
             WsConfiguredLimits {
                 max_text_bytes: 1024,
                 max_binary_bytes: 4096,
-                max_msgs_per_min: 5
+                max_msgs_per_min: 5,
+                max_connections: 100
             }
         );
         assert!(cfg.scan_binary_hashes && cfg.scan_server_frames);
@@ -251,6 +258,8 @@ mod tests {
             r#"{"websocket": {"limits": {"max_text_bytes": -1}}}"#,
             r#"{"websocket": {"limits": {"max_binary_bytes": -5}}}"#,
             r#"{"websocket": {"limits": {"max_messages_per_min": -2}}}"#,
+            r#"{"websocket": {"limits": {"max_connections": -1}}}"#,
+            r#"{"websocket": {"limits": {"max_connections": null}}}"#,
             r#"{"websocket": {"origin_check": {"enabled": true, "allowed_origins": [""]}}}"#,
             r#"{"websocket": {"origin_check": {"enabled": true, "allowed_origins": ["https://ok.test", "  "]}}}"#,
             "  ",

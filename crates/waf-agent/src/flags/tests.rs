@@ -340,7 +340,7 @@ fn check_required_lists_every_missing_flag() {
 
 #[test]
 fn check_paths_reports_os_error_text() {
-    let dir = crate::test_dir::TestDir::new(&format!("wafio-flags-{}", std::process::id()));
+    let dir = crate::test_dir::TestDir::new(&format!("wafio-flags-paths-{}", std::process::id()));
     let full = dir.join("full");
     std::fs::write(&full, "x").unwrap();
     let empty = dir.join("empty");
@@ -463,6 +463,11 @@ fn the_acme_directory_is_the_one_of_lets_encrypt_unless_named_and_must_be_https(
         f.resolved_acme_directory().unwrap(),
         "https://flag.test/dir"
     );
+    let f = parse(&["--acme-directory", "http://bob:s3cret@acme.test/dir"]);
+    assert_eq!(
+        f.resolved_acme_directory().unwrap_err(),
+        "--acme-directory: \"http://acme.test/dir\" is not an https address"
+    );
     // The account key and every request go there: nothing but https is taken, from either.
     for bad in [
         "http://acme.test/dir",
@@ -489,4 +494,41 @@ fn the_acme_directory_is_the_one_of_lets_encrypt_unless_named_and_must_be_https(
             .is_ok(),
         "the scheme is not case sensitive"
     );
+}
+
+#[test]
+fn a_relative_default_file_counts_only_when_it_is_ours() {
+    use std::os::unix::fs::MetadataExt;
+    let base = crate::test_dir::TestDir::new(&format!("wafio-flags-owner-{}", std::process::id()));
+    let file = Path::new("security-data/ja4/ja4.txt");
+    std::fs::create_dir_all(base.join("security-data/ja4")).unwrap();
+    std::fs::write(base.join(file), "x").unwrap();
+    let uid = std::fs::metadata(base.join(file)).unwrap().uid();
+    assert!(owned_down_to(&base, file, uid));
+    // As the agent of another user would see it. Root's files count for everyone.
+    if uid != 0 {
+        assert!(!owned_down_to(&base, file, uid + 1));
+    }
+}
+
+#[test]
+fn a_relative_file_counts_only_for_the_user_that_owns_it() {
+    struct As(u32);
+    impl Env for As {
+        fn get(&self, _: &str) -> String {
+            String::new()
+        }
+        fn user(&self) -> u32 {
+            self.0
+        }
+    }
+    let me = nix::unistd::geteuid().as_raw();
+    // The working directory of a test is the package: its manifest is a relative file of ours.
+    assert!(As(me).non_empty_file("Cargo.toml"));
+    // Root's files count for every user.
+    if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("Cargo.toml").unwrap()) != 0 {
+        assert!(!As(me + 1).non_empty_file("Cargo.toml"));
+    }
+    let absolute = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    assert!(As(me + 1).non_empty_file(absolute));
 }

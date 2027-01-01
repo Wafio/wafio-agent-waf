@@ -12,17 +12,20 @@
 //! [`Proxy::handover_fds`], [`runtime_builder`], the decision sink in [`ProxyOptions`] and the
 //! counters in [`metrics`].
 
-// One audited `unsafe` site in this crate carries `#[allow(unsafe_code)]`; anything new needs the same, with its reason.
+// Every audited `unsafe` site in this crate carries `#[allow(unsafe_code)]`; anything new needs the same, with its reason.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod answer_room;
 mod body_limit;
 mod body_reader;
 mod cache;
 pub mod cert_store;
 pub mod client_hello;
+mod client_stream;
 mod compress;
 pub mod config;
+mod connections;
 pub mod decision;
 mod edge_stats;
 pub mod fastcgi;
@@ -35,6 +38,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod proxy;
 mod redirect;
+mod reply_spool;
 pub mod request;
 pub mod response;
 pub mod route;
@@ -54,6 +58,7 @@ pub use cache::{
     CacheSpec, CacheTotals, HostFacts, PurgeError, PurgeScope, valid_app_id,
 };
 pub use config::{AppAnalysisSetup, AppSpec, CompressionSpec, MAX_MIN_COMPRESS_BYTES, TlsSite};
+pub use connections::{ConnectionReport, MAX_CONNECTIONS, MIN_CONNECTIONS};
 pub use decision::{DecisionEvent, DecisionSink};
 pub use edge_stats::CompressionCounters;
 pub use proxy::{Proxy, ProxyOptions};
@@ -62,6 +67,9 @@ pub use spool::BodySpool;
 pub use static_files::{MAX_BROWSER_CACHE_S, RefusalCode, StaticRefusal, StaticSpec};
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use wafio_engine_api::inspection::{InspectionScope, QUICK_TIME};
 
 /// Stack size of every thread that runs detection (bodyinspect + Analyze). Engine parsers recurse
 /// up to their depth caps (XSS: 1,000 nested JS levels) and a Rust stack does not grow.
@@ -178,6 +186,24 @@ pub fn default_worker_threads() -> usize {
     default_parallelism(affinity_cpus(), cgroup_cpu_limit())
 }
 
+/// How long a thread beside the workers lives without work, see [`give_back_memory`].
+const IDLE_THREAD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Hands back what this blocking thread holds of freed memory, twice a second at most. The role of a
+/// worker moves to another thread with every big detection, and the allocator keeps what the old one
+/// made, and others freed since, until that thread allocates again or ends. With some forty threads
+/// that was more than all connections together.
+pub(crate) fn give_back_memory() {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+    thread_local!(static LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) });
+    if LAST.get().is_none_or(|last| last.elapsed() >= PAUSE)
+        && let Some(release) = wafio_engine_rules::rule_memory::AFTER_BODY.get()
+    {
+        release();
+        LAST.set(Some(std::time::Instant::now()));
+    }
+}
+
 /// The tokio runtime builder the agent must use: multi-thread, every worker and blocking thread
 /// with a [`DETECTION_STACK_SIZE`] stack and marked, sized by [`default_worker_threads`] unless
 /// `TOKIO_WORKER_THREADS` says otherwise. Detection runs on the worker that owns the request;
@@ -193,6 +219,7 @@ pub fn runtime_builder() -> tokio::runtime::Builder {
     let mut b = tokio::runtime::Builder::new_multi_thread();
     b.enable_all()
         .worker_threads(workers)
+        .thread_keep_alive(IDLE_THREAD)
         .thread_stack_size(DETECTION_STACK_SIZE)
         .on_thread_start(|| {
             BIG_STACK.with(|c| c.set(true));
@@ -202,11 +229,12 @@ pub fn runtime_builder() -> tokio::runtime::Builder {
     b
 }
 
-/// A request whose body is at least this long is inspected under `tokio::task::block_in_place`
-/// (`usize::MAX` = never, 0 = always). Detection of a smaller one costs 0.3-3 ms, below the price
-/// of handing the worker over (an extra thread with its own allocator heap: the 2026-11-12 load
-/// run, which handed over every request, went from 100 to 165-190 MiB RSS and 7 to 17 threads); a
-/// big one costs 35-380 ms and would stall every connection its worker serves.
+/// A request whose body is at least this long, or whose regex conditions may read text that weighs
+/// as much (`RULE_TEXT_WEIGHT` in pipeline.rs), is inspected under `tokio::task::block_in_place`
+/// (`usize::MAX` = never, 0 = always). Detection of a smaller one costs 0.3-3 ms and its rules a few
+/// ms at most, below the price of handing the worker over (an extra thread with its own allocator
+/// heap: the 2026-11-12 load run, which handed over every request, went from 100 to 165-190 MiB RSS
+/// and 7 to 17 threads); a big one costs 35-380 ms and would stall every connection its worker serves.
 static BLOCK_IN_PLACE_FROM: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(32 << 10);
 
@@ -220,11 +248,111 @@ pub fn set_block_in_place(on: bool) {
     );
 }
 
-/// Detections that run under `block_in_place` at once: `max(2, workers)`, so the replacement
-/// threads and the per-request memory stay bounded; the rest wait here, holding no thread.
-fn detection_slots() -> &'static tokio::sync::Semaphore {
+/// A request of this weight or more waits apart from the lighter ones.
+const HEAVY_WEIGHT: usize = 256 << 10;
+
+/// Detections that run under `block_in_place` at once: `max(2, workers)` heavy ones and as many
+/// light ones, so the replacement threads and the per-request memory stay bounded and a light
+/// request does not queue behind heavy ones. The rest wait here in turn, holding no thread.
+fn detection_slots(weight: usize) -> &'static tokio::sync::Semaphore {
+    static SLOTS: [std::sync::OnceLock<tokio::sync::Semaphore>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    SLOTS[usize::from(weight >= HEAVY_WEIGHT)]
+        .get_or_init(|| tokio::sync::Semaphore::new(worker_count().max(2)))
+}
+
+/// Inspections that take long go on in here, half as many at once as there are workers, so that the slots are for the
+/// quick ones: what a body costs is known only when it is read.
+fn long_slots() -> &'static tokio::sync::Semaphore {
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(worker_count().max(2)))
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new((worker_count() / 2).max(1)))
+}
+
+/// Inspections that may wait for one of the [`long_slots`]: each holds its thread and its request in memory.
+static LONG_WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+/// How long one of them waits. Then it is cut short, and what is left of it runs in whichever slot is free first: one
+/// that has little left does not stand behind all the others.
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Inspections that wait for one of the [`detection_slots`].
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the [`detection_slots`], for a request that stands in a queue for it.
+async fn wait_for_slot(weight: usize) -> Option<SlotPermit> {
+    wafio_agent_io::queue::queued(slot_in_turn(weight)).await
+}
+
+/// One of the [`detection_slots`], in turn. For an inspection under way, which cannot be dropped.
+async fn slot_in_turn(weight: usize) -> Option<SlotPermit> {
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            WAITERS.fetch_sub(1, Relaxed);
+        }
+    }
+    WAITERS.fetch_add(1, Relaxed);
+    let _waiting = Waiting;
+    detection_slots(weight).acquire().await.ok()
+}
+
+/// How many wait for a slot, for the tests.
+#[doc(hidden)]
+pub fn waiting_for_a_slot() -> usize {
+    WAITERS.load(Relaxed)
+}
+
+/// How many wait for each slot.
+fn waiters_for_a_slot() -> usize {
+    WAITERS.load(Relaxed) / worker_count().max(2)
+}
+
+/// What an inspection may take before it counts as long. The more of them wait, the less each one takes, so that all of
+/// it together adds no more than [`QUICK_TIME`] to the wait of the last one.
+fn quick_time() -> std::time::Duration {
+    QUICK_TIME / u32::try_from(waiters_for_a_slot().max(1)).unwrap_or(u32::MAX)
+}
+
+type SlotPermit = tokio::sync::SemaphorePermit<'static>;
+
+thread_local! {
+    /// The slot of the inspection that runs on this thread.
+    static SLOT: Cell<Option<SlotPermit>> = const { Cell::new(None) };
+}
+
+/// Gives the slot of this inspection to another one and waits for one of the [`long_slots`]. False when it is cut short:
+/// too many wait there, or it waited too long, or others wait for what it holds.
+fn move_to_long_slots() -> bool {
+    let Ok(_place) = LONG_WAITERS.try_acquire() else {
+        return false;
+    };
+    SLOT.set(None);
+    let (slot, in_time) = tokio::runtime::Handle::current().block_on(async {
+        let long = long_slots().acquire();
+        tokio::pin!(long);
+        if let Ok(slot) = tokio::time::timeout(LONG_WAIT, &mut long).await {
+            return (slot.ok(), true);
+        }
+        tokio::select! {
+            slot = long => (slot.ok(), false),
+            slot = slot_in_turn(HEAVY_WEIGHT) => (slot, false),
+        }
+    });
+    SLOT.set(slot);
+    in_time && waiters_for_a_slot() < 2 && wafio_bodyinspect::waiting_for_room() == 0
+}
+
+/// Runs `f` in `slot`, which is free again when it ends.
+fn run_in_slot<R>(slot: Option<SlotPermit>, f: impl FnOnce() -> R) -> R {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            SLOT.set(None);
+        }
+    }
+    SLOT.set(slot);
+    let _leave = Leave;
+    let _inspection = InspectionScope::enter(quick_time(), move_to_long_slots);
+    f()
 }
 
 /// The worker threads of the runtime, or the CPUs when it was not built by [`runtime_builder`].
@@ -235,16 +363,17 @@ fn worker_count() -> usize {
     }
 }
 
-/// [`run_detection`] for a request of `weight` bytes (its body): a big one first waits for one of
-/// the [`detection_slots`] and then runs under `block_in_place`, so the worker's other connections
-/// move to another thread meanwhile; a small one runs inline.
+/// [`run_detection`] for a request of `weight` bytes (its body, or more for its rules): a big one
+/// first waits for one of the [`detection_slots`] and then runs under `block_in_place`, so the
+/// worker's other connections move to another thread meanwhile; a small one runs inline. One that takes
+/// long goes on in one of the [`long_slots`].
 pub async fn run_detection_async<R: Send>(weight: usize, f: impl FnOnce() -> R + Send) -> R {
     let on_worker = BIG_STACK.with(Cell::get)
         && tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
     if on_worker && weight >= BLOCK_IN_PLACE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-        let _slot = detection_slots().acquire().await;
-        return tokio::task::block_in_place(f);
+        let slot = wait_for_slot(weight).await;
+        return tokio::task::block_in_place(|| run_in_slot(slot, f));
     }
     run_detection(f)
 }
@@ -275,6 +404,83 @@ pub fn run_detection<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_request_and_a_heavy_one_do_not_wait_for_each_other() {
+        let runtime = runtime_builder().build().unwrap();
+        for (busy, weight) in [(HEAVY_WEIGHT, 32 << 10), (0, HEAVY_WEIGHT)] {
+            let slots = detection_slots(busy);
+            let all = u32::try_from(worker_count().max(2)).unwrap();
+            let held = runtime.block_on(slots.acquire_many(all)).unwrap();
+            let other = runtime.spawn(run_detection_async(weight, || ()));
+            runtime
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(20), other).await
+                })
+                .expect("waited for the other kind")
+                .unwrap();
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn long_inspections_leave_their_slots_and_wait_for_a_limited_time() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static LONG: AtomicUsize = AtomicUsize::new(0);
+        static CUT_SHORT: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let step = std::time::Duration::from_millis(1);
+        let within = std::time::Duration::from_secs(60);
+        let runtime = runtime_builder().build().unwrap();
+        let long = move || {
+            if !wafio_engine_api::inspection::note_long_scan() {
+                CUT_SHORT.fetch_add(1, SeqCst);
+                return;
+            }
+            LONG.fetch_add(1, SeqCst);
+            while !DONE.load(SeqCst) {
+                std::thread::sleep(step);
+            }
+        };
+        let most = (worker_count() / 2).max(1);
+        runtime.block_on(async {
+            let start = || tokio::spawn(run_detection_async(HEAVY_WEIGHT, long));
+            let reached = async |count: &AtomicUsize, n: usize| {
+                let reach = async {
+                    while count.load(SeqCst) < n {
+                        tokio::time::sleep(step).await;
+                    }
+                };
+                tokio::time::timeout(within, reach).await.expect("in time");
+            };
+            let mut all = Vec::new();
+            for n in 1..=most {
+                all.push(start());
+                reached(&LONG, n).await;
+            }
+            // More than there are slots, and they leave those to the quick ones.
+            for _ in 0..10 {
+                all.push(start());
+            }
+            for _ in 0..100 {
+                let quick = tokio::spawn(run_detection_async(HEAVY_WEIGHT, || ()));
+                let quick = tokio::time::timeout(within, quick).await;
+                quick.expect("waited for a long one").unwrap();
+            }
+            reached(&CUT_SHORT, 10).await;
+            // No place to wait in: cut short at once.
+            let places = LONG_WAITERS.acquire_many(16).await.unwrap();
+            all.push(start());
+            reached(&CUT_SHORT, 11).await;
+            drop(places);
+            DONE.store(true, SeqCst);
+            for one in all {
+                tokio::time::timeout(within, one).await.unwrap().unwrap();
+            }
+        });
+        assert_eq!(LONG.load(SeqCst), most);
+        assert_eq!(long_slots().available_permits(), most);
+    }
 
     /// The JSON reader accepts 10,000 levels, and reading, copying and dropping the tree recurse.
     #[test]

@@ -1168,7 +1168,7 @@ async fn connect_agent(conns: &mut mpsc::UnboundedReceiver<Conn>) -> (Vec<String
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_entry_that_fails_a_check_refuses_the_whole_bundle_and_the_previous_one_serves_on() {
+async fn an_entry_that_fails_a_check_keeps_only_that_app_out() {
     let s = Setup::new("refused");
     let (cp, mut conns) = serve_fake().await;
     let agent = Agent::spawn(&s, &cp, |_| {});
@@ -1183,24 +1183,23 @@ async fn an_entry_that_fails_a_check_refuses_the_whole_bundle_and_the_previous_o
     let mut client = Https::connect(s.https, &s.client, HOST).await.unwrap();
     assert_eq!(client.send(&get("/one")).await.unwrap().status, 200);
 
-    // A second app whose entry names a wildcard: the whole bundle is refused.
+    // A second app whose entry names a wildcard: it is left out, and the bundle is taken.
     let bad = format!(
         r#"{{"app_id":"{BLOG}","listen_host":"127.0.0.1","listen_port":1,"upstream":"http://127.0.0.1:1","mode":"block","tls":{{"listen":"0.0.0.0:443","hosts":["*.shop.test"],"source":"acme"}}}}"#
     );
     let (ok, error) = c.bundle("b2", 2, s.bundle(&[shop.clone(), bad])).await;
-    assert_eq!((ok, error.as_str()), (false, "invalid TLS site settings"));
+    assert_eq!((ok, error.as_str()), (true, ""));
     let log = s.log_text();
     assert!(log.contains(BLOG) && log.contains("wildcard"), "{log}");
-    // The first bundle serves on: the open connection and a new one.
+    // The first app serves on: the open connection and a new one.
     assert_eq!(client.send(&get("/two")).await.unwrap().status, 200);
     let mut fresh = Https::connect(s.https, &s.client, HOST).await.unwrap();
     assert_eq!(fresh.send(&get("/three")).await.unwrap().status, 200);
-    let cache = common::cached_bundle(&s.dir.join("state"), 1).await;
+    let cache = common::cached_bundle(&s.dir.join("state"), 2).await;
     assert!(
-        cache.contains("\"generation\":1,"),
-        "the cache still has the first bundle: {cache}"
+        !cache.contains(r#""upstream":"http://127.0.0.1:1""#),
+        "the cache has no entry that failed: {cache}"
     );
-    assert!(!cache.contains(BLOG));
 
     // A bundle without the bad entry applies.
     let (ok, error) = c.bundle("b3", 3, s.bundle(&[shop])).await;
@@ -2548,9 +2547,9 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
     .await;
     assert!(record_number(&s, "attempt_started") != 0);
 
-    // The successor has no cached bundle, so it reports ready, which ends the hand-over, only
-    // when the control plane gives it one. Until then the order runs on in the process that began
-    // it, which is the only one that accepts.
+    // The successor has no cached bundle, so it reports ready, which ends the hand-over, when the
+    // control plane gives it one or 20 seconds after its start. Until then the order runs on in the
+    // process that began it, which is the only one that accepts.
     // The write of the cache comes after the ack: remove the file once it is there, or it appears
     // again.
     common::cached_bundle(&s.dir.join("state"), 1).await;
@@ -2562,16 +2561,15 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
     })
     .await;
     relay.open();
-    let active = stream
-        .status_where(HANG, SHOP, |s| s.state == "active")
-        .await;
-    assert_eq!(active.request_id, "r1");
+    // Not waited for as a status: on a slow disk those 20 seconds end first, and the process that
+    // ordered closes its stream before `active` is on it.
+    until(
+        "the process that ordered to take the certificate in",
+        || s.log_text().contains("issued, served from"),
+    )
+    .await;
     let file = s.keys.join(format!("acme-{SHOP}.pem"));
     let issued = fs::read(&file).unwrap();
-    assert!(
-        s.log_text().contains("issued, served from"),
-        "the process that ordered took the certificate in"
-    );
 
     // The control plane gives the successor its bundle: it is ready, the process before it lets go
     // of the directory, and the successor finds the certificate there.
@@ -2589,6 +2587,10 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
         .expect(&message);
     assert_ne!(second, agent.first);
     exit_of(agent.child.as_mut().unwrap(), Duration::from_secs(40)).await;
+    // What it sent before it went is checked for keys below.
+    while let Ok(Some(message)) = stream.inbound.message().await {
+        stream.received.push(format!("{message:?}"));
+    }
     until("the successor to take the directory", || {
         s.log_text()
             .contains("[tls] this process writes in the key directory now")
@@ -2598,14 +2600,16 @@ async fn pebble_a_reload_in_the_middle_of_an_order_gives_the_successor_the_certi
     // Nothing is ordered again: the successor serves what the process before it was given.
     assert_no_order_begins(&s, Duration::from_secs(5)).await;
     let adopted = next.status_where(HANG, SHOP, |s| s.state == "active").await;
-    assert_eq!(
-        (adopted.request_id.as_str(), adopted.leaf_sha256.as_str()),
-        ("r1", active.leaf_sha256.as_str())
+    assert_eq!(adopted.request_id, "r1");
+    assert!(
+        String::from_utf8_lossy(&issued)
+            .contains(String::from_utf8_lossy(&adopted.chain_pem).trim()),
+        "the successor reports the certificate the process before it took in"
     );
     let mut served = Https::connect(listen, &client_taking_any(), HOST)
         .await
         .unwrap();
-    assert_eq!(served.peer_leaf(), active.leaf_sha256);
+    assert_eq!(served.peer_leaf(), adopted.leaf_sha256);
     assert_eq!(served.send(&get("/")).await.unwrap().status, 200);
     assert_eq!(
         fs::read(&file).unwrap(),

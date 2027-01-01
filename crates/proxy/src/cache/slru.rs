@@ -2,7 +2,8 @@
 //! a key that is touched again moves to the protected segment, which may hold four fifths of the
 //! capacity and gives its oldest key back to probation when it grows past that. The victim is the
 //! oldest key of probation, so a crawl that touches every key once only cycles probation and the
-//! keys that were asked for twice stay.
+//! keys that were asked for twice stay. An LRU made with [`Slru::sharing`] has a second limit, and
+//! the protected segment holds at most four fifths of that one too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -10,6 +11,8 @@ use std::hash::Hash;
 #[derive(Clone, Copy)]
 struct Item {
     size: u64,
+    /// What the key takes of the second limit.
+    share: u64,
     tick: u64,
     protected: bool,
 }
@@ -21,6 +24,9 @@ pub(crate) struct Slru<K: Copy + Eq + Hash> {
     tick: u64,
     bytes: u64,
     protected_bytes: u64,
+    protected_share: u64,
+    /// The second limit, whichever the owner of the keys evicts by besides their size.
+    share_cap: u64,
 }
 
 impl<K: Copy + Eq + Hash> Default for Slru<K> {
@@ -32,11 +38,25 @@ impl<K: Copy + Eq + Hash> Default for Slru<K> {
             tick: 0,
             bytes: 0,
             protected_bytes: 0,
+            protected_share: 0,
+            share_cap: u64::MAX,
         }
     }
 }
 
 impl<K: Copy + Eq + Hash> Slru<K> {
+    /// An empty LRU whose keys also take shares of `share_cap`.
+    pub fn sharing(share_cap: u64) -> Self {
+        Slru {
+            share_cap,
+            ..Slru::default()
+        }
+    }
+
+    pub fn set_share_cap(&mut self, share_cap: u64) {
+        self.share_cap = share_cap;
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
@@ -60,6 +80,11 @@ impl<K: Copy + Eq + Hash> Slru<K> {
     /// Puts `key` in probation as the newest, replacing a key of the same name (whichever segment
     /// it was in).
     pub fn insert(&mut self, key: K, size: u64) {
+        self.insert_sharing(key, size, 0);
+    }
+
+    /// [`Slru::insert`] for a key that takes `share` of the second limit.
+    pub fn insert_sharing(&mut self, key: K, size: u64, share: u64) {
         self.remove(&key);
         let tick = self.next_tick();
         self.probation.insert(tick, key);
@@ -67,6 +92,7 @@ impl<K: Copy + Eq + Hash> Slru<K> {
             key,
             Item {
                 size,
+                share,
                 tick,
                 protected: false,
             },
@@ -90,6 +116,7 @@ impl<K: Copy + Eq + Hash> Slru<K> {
             self.probation.remove(&item.tick);
             self.protected.insert(tick, *key);
             self.protected_bytes += item.size;
+            self.protected_share += item.share;
             true
         } else {
             self.probation.remove(&item.tick);
@@ -109,10 +136,11 @@ impl<K: Copy + Eq + Hash> Slru<K> {
     }
 
     /// Gives the oldest protected keys back to probation while the segment holds more than four
-    /// fifths of `cap`.
-    fn demote(&mut self, cap: u64) {
-        let room = cap - cap / 5;
-        while self.protected_bytes > room {
+    /// fifths of `cap`, or of the second limit.
+    pub fn demote(&mut self, cap: u64) {
+        let fifths = |limit: u64| limit - limit / 5;
+        let (room, share_room) = (fifths(cap), fifths(self.share_cap));
+        while self.protected_bytes > room || self.protected_share > share_room {
             // A key that fills the whole segment alone goes too, so the loop ends.
             let Some((_, key)) = self.protected.pop_first() else {
                 break;
@@ -122,6 +150,7 @@ impl<K: Copy + Eq + Hash> Slru<K> {
             item.protected = false;
             item.tick = tick;
             self.protected_bytes -= item.size;
+            self.protected_share -= item.share;
             self.probation.insert(tick, key);
         }
     }
@@ -131,6 +160,7 @@ impl<K: Copy + Eq + Hash> Slru<K> {
         if item.protected {
             self.protected.remove(&item.tick);
             self.protected_bytes -= item.size;
+            self.protected_share -= item.share;
         } else {
             self.probation.remove(&item.tick);
         }

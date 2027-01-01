@@ -6,16 +6,24 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bot;
+pub mod browser_check;
 pub mod config;
 pub mod coverage;
 pub mod engine;
 pub mod engine_set;
+pub mod inspection;
 pub mod policy;
 pub mod reason;
 pub mod ssrf_config;
 pub mod taxonomy;
 pub mod tier;
 
+pub use bot::*;
+pub use browser_check::{
+    BrowserCheck, ButtonAsk, CHECK_WORKER_PATH, CheckFacts, CheckVerdict, Judgement,
+    MAX_CHECK_ANSWER_BYTES, Press,
+};
 pub use config::*;
 pub use coverage::ScanCoverage;
 pub use engine::{

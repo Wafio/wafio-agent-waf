@@ -4,9 +4,10 @@
 //! messages are relayed: client→upstream rate-limited, size-capped and scanned (`ws_scanner`),
 //! upstream→client only with `scan_server_frames`.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,19 +21,23 @@ use tokio::time::Instant;
 use wafio_agent_io::client_ip::outgoing_forwarded_for;
 use wafio_agent_io::ws_frame::{
     OP_BINARY, WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_NORMAL_CLOSURE,
-    WS_CLOSE_POLICY_VIOLATION, WsConnection, WsError, WsRequestHead, WsStream,
+    WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_TRY_AGAIN_LATER, WsConnection, WsError, WsRequestHead,
+    WsStream,
 };
 use wafio_agent_io::ws_scanner::{
     WsContentScan, WsDetailed, WsFieldCoverage, WsMessageRateLimiter, WsScanBudget, WsScanField,
     WsScanVerdict, WsSemantic, build_scan_input, default_scan_budget, incomplete_frame_action,
     scan_frame_payload, scan_printable_runs,
 };
+use wafio_application::client_network;
 use wafio_bytetext::strings::{eq_ignore_case, trim_whitespace};
 use wafio_domain::AnalysisResult;
 use wafio_domain::ip_address::IpAddress;
 use wafio_engine_api::{SemanticConfig, Tier, decision_score, disabled_key_from_reason, engine};
 
+use crate::client_stream::ClientStream;
 use crate::config::{HttpTarget, Route, Target};
+use crate::connections::Place;
 use crate::decision::{DecisionEvent, DecisionSink, now_unix};
 use crate::maintenance::Watch;
 use crate::proxy::Shared;
@@ -47,11 +52,17 @@ const WS_FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const WS_PREVIEW_BYTE_CAP: usize = 256;
 /// How long the close frames of a session that must end may take before the connections are cut.
 const WS_END_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often at most a message of the visitor starts the wait of its connection anew.
+const WS_RENEW: Duration = Duration::from_millis(100);
 /// The answer when the upstream cannot be reached.
 const WS_BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
 /// The body of the answer to a refused origin.
 const ORIGIN_REJECTED_BODY: &str =
     r#"{"error":"websocket origin not allowed","code":"ws_origin_rejected"}"#;
+
+/// The body of the answer to a handshake over the app's connection limit.
+const CONNECTION_LIMIT_BODY: &str =
+    r#"{"error":"too many websocket connections","code":"ws_connection_limit"}"#;
 
 // Standard base64: padding required, non-zero trailing bits accepted.
 const STANDARD_BASE64_PADDED: GeneralPurpose = GeneralPurpose::new(
@@ -136,6 +147,20 @@ impl WsSemantic for Sem<'_> {
     }
 }
 
+/// The open WebSocket connections of each app. Each holds a clone of its app's entry, so their number is the entry's strong
+/// count less the map's own. Kept outside the route: a new bundle counts the connections the one before it opened.
+#[derive(Default)]
+pub(crate) struct WsSessions(Mutex<HashMap<String, Arc<()>>>);
+
+impl WsSessions {
+    /// A place for one more connection of `app`; `None` when `max` are open (0 = no limit).
+    fn take(&self, app: &str, max: i64) -> Option<Arc<()>> {
+        let mut apps = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = apps.entry(app.to_string()).or_default();
+        (max <= 0 || Arc::strong_count(entry) as i64 <= max).then(|| entry.clone())
+    }
+}
+
 /// Everything captured before the takeover: the session and the relay options.
 pub(crate) struct WsPlan {
     app_id: String,
@@ -153,6 +178,9 @@ pub(crate) struct WsPlan {
     /// A weak detection in a frame is logged (the project's `record_weak_detections`).
     records_weak: bool,
     on_incomplete: String,
+    /// This connection has logged a binary frame that was scanned only in part: one of the client's, one of
+    /// the server's.
+    partial_logged: [AtomicBool; 2],
     /// Upstream: unix socket or "host:port" + TLS, the client's Host and request-target.
     peer_host: String,
     unix: Option<String>,
@@ -165,6 +193,8 @@ pub(crate) struct WsPlan {
     idle: Duration,
     sink: DecisionSink,
     target: Arc<HttpTarget>,
+    /// The connection's place under the app's limit, free again when the plan is dropped.
+    _place: Arc<()>,
 }
 
 static SCAN_BINARY_NO_ENGINE: Once = Once::new();
@@ -271,6 +301,25 @@ pub(crate) fn hook(
     if route.ws.limits.max_msgs_per_min > 0 {
         limits.max_msgs_per_min = route.ws.limits.max_msgs_per_min;
     }
+    let Some(place) = shared
+        .ws_sessions
+        .take(&route.app_id, route.ws.limits.max_connections)
+    else {
+        (shared.decisions)(DecisionEvent {
+            action: b"block".to_vec(),
+            categories: vec![b"WebSocket".to_vec()],
+            match_detail: b"ws_connection_limit".to_vec(),
+            analyze_method: b"ws_connection_limit".to_vec(),
+            event_time_unix: now_unix(),
+            status: 503,
+            ..base
+        });
+        return Hook::Respond(OutboundResponse::with(
+            503,
+            "application/json",
+            CONNECTION_LIMIT_BODY,
+        ));
+    };
     let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     Hook::Takeover(Box::new(WsPlan {
         app_id: route.app_id.clone(),
@@ -284,6 +333,7 @@ pub(crate) fn hook(
         binary_scanner: scan_bin,
         records_weak: exec.analyze.records_weak_detections(),
         on_incomplete: incomplete_frame_action(cs.as_ref()),
+        partial_logged: Default::default(),
         peer_host: t.host.clone(),
         unix: t.unix.clone(),
         tls: t.scheme == "https",
@@ -303,6 +353,7 @@ pub(crate) fn hook(
         idle: WS_FALLBACK_IDLE_TIMEOUT,
         sink: shared.decisions.clone(),
         target: t.clone(),
+        _place: place,
     }))
 }
 
@@ -401,6 +452,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 impl WsPlan {
+    /// The address the handshake came from, as the pipeline resolved it.
+    pub(crate) fn visitor(&self) -> Option<std::net::IpAddr> {
+        self.remote.parse().ok()
+    }
+
+    /// The answer to a handshake when the WebSockets of all apps hold their share of the agent's
+    /// connections.
+    pub(crate) fn refuse(&self) -> OutboundResponse {
+        (self.sink)(DecisionEvent {
+            app_id: self.app_id.as_bytes().to_vec(),
+            host: self.host.clone(),
+            method: b"WEBSOCKET".to_vec(),
+            uri: self.uri.clone(),
+            remote_addr: self.remote.as_bytes().to_vec(),
+            action: b"block".to_vec(),
+            categories: vec![b"WebSocket".to_vec()],
+            match_detail: b"ws_connection_limit".to_vec(),
+            analyze_method: b"ws_connection_limit".to_vec(),
+            mode: self.mode.as_bytes().to_vec(),
+            event_time_unix: now_unix(),
+            match_source: b"ws:handshake".to_vec(),
+            status: 503,
+            ..Default::default()
+        });
+        OutboundResponse::with(503, "application/json", CONNECTION_LIMIT_BODY)
+    }
+
     fn emit_scan_event(
         &self,
         source: &[u8],
@@ -472,7 +550,19 @@ impl WsPlan {
         payload: &[u8],
         max_text: usize,
     ) -> bool {
-        let view = build_scan_input(kind, payload, max_text);
+        let sem = self.sem.clone();
+        // A big frame is scanned under `block_in_place` like a big request body (lib.rs). The copy of
+        // its text is made there too, so that frames that wait for their turn hold none.
+        let (view, res) = crate::run_detection_async(payload.len(), || {
+            let view = build_scan_input(kind, payload, max_text);
+            let res = match &view.text {
+                Some(text) if !view.oversize && view.runs => scan_printable_runs(&Sem(&sem), text),
+                Some(text) if !view.oversize => scan_frame_payload(&Sem(&sem), text),
+                _ => WsScanVerdict::default(),
+            };
+            (view, res)
+        })
+        .await;
         if view.oversize {
             self.emit_scan_event(
                 source,
@@ -487,17 +577,13 @@ impl WsPlan {
             return true;
         }
         let Some(text) = view.text else { return false };
-        let sem = self.sem.clone();
-        let runs = view.runs;
-        // A big frame is scanned under `block_in_place` like a big request body (lib.rs).
-        let res: WsScanVerdict = crate::run_detection_async(text.len(), || {
-            if runs {
-                scan_printable_runs(&Sem(&sem), &text)
-            } else {
-                scan_frame_payload(&Sem(&sem), &text)
-            }
-        })
-        .await;
+        let (runs, mut res) = (view.runs, res);
+        // A binary frame scanned by its runs passes when part of it was not scanned, as a picture or a
+        // file of any size does. The connection logs that once for each direction.
+        let partial = runs && (view.cut || !res.incomplete.is_empty());
+        if partial {
+            res.incomplete = "value_truncated";
+        }
         let mut incomplete = format!("ws_scan_incomplete:{}", res.incomplete);
         if !res.reason.is_empty() {
             incomplete = format!("{incomplete}; {}", res.reason);
@@ -508,7 +594,7 @@ impl WsPlan {
                 .apply_block_action(source, close_to, &res.reason, score, &text)
                 .await;
         }
-        if !res.incomplete.is_empty() && self.on_incomplete == "block" {
+        if !partial && !res.incomplete.is_empty() && self.on_incomplete == "block" {
             return self
                 .apply_block_action(source, close_to, &incomplete, score, &text)
                 .await;
@@ -527,12 +613,30 @@ impl WsPlan {
                 &text,
                 &mark,
             );
-        } else if !res.incomplete.is_empty() && self.on_incomplete == "log" {
+        } else if !res.incomplete.is_empty()
+            && if partial {
+                !self.partial_logged[usize::from(source == b"ws:server")]
+                    .swap(true, Ordering::Relaxed)
+            } else {
+                self.on_incomplete == "log"
+            }
+        {
             self.emit_scan_event(source, "log", &incomplete, score, &text);
         } else if res.tier == Tier::Weak && self.records_weak {
             self.emit_scan_event(source, "log", &res.reason, score, &text);
         }
         false
+    }
+}
+
+/// Notes in the log, at most once a minute, that a session ended for want of memory.
+fn log_no_room(app: &str) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if crate::spool::once_a_minute(&LAST) {
+        tracing::warn!(
+            "[ws-proxy] app={app}: connection closed: {}",
+            WsError::NoRoom
+        );
     }
 }
 
@@ -560,10 +664,11 @@ async fn bad_gateway(mut client: impl AsyncWrite + Unpin) {
 pub(crate) async fn serve(
     shared: Arc<Shared>,
     plan: Box<WsPlan>,
-    client: pingora::protocols::Stream,
+    client: ClientStream,
     prefix: Vec<u8>,
     route: watch::Receiver<Arc<Route>>,
     stop: ShutdownWatch,
+    place: Arc<Place>,
 ) {
     let client = PrefixedStream {
         prefix,
@@ -638,12 +743,16 @@ pub(crate) async fn serve(
         }
     };
     let watch = Watch::new(route, plan.remote.clone(), plan.forward_path.clone());
+    let address: Arc<[u8]> = client_network(plan.remote.as_bytes()).into();
+    let in_room =
+        |c: WsConnection| Arc::new(c.sharing(shared.ws_messages.clone(), address.clone()));
     relay(
-        Arc::new(client),
-        Arc::new(upstream),
+        in_room(client),
+        in_room(upstream),
         Arc::new(*plan),
         watch,
         stop,
+        &place,
     )
     .await;
 }
@@ -657,6 +766,7 @@ async fn relay(
     s: Arc<WsPlan>,
     mut watch: Watch,
     mut stop: ShutdownWatch,
+    place: &Place,
 ) {
     let limits = s.limits;
     client.set_max_message_bytes(limits.max_binary_size as i64);
@@ -699,6 +809,11 @@ async fn relay(
                             let _ = client
                                 .send_close(WS_CLOSE_MESSAGE_TOO_BIG, "Message too large")
                                 .await;
+                        } else if e == WsError::NoRoom {
+                            log_no_room(&s.app_id);
+                            let _ = client
+                                .send_close(WS_CLOSE_TRY_AGAIN_LATER, "Try again later")
+                                .await;
                         } else {
                             relay_close_frame(&client, &e).await;
                         }
@@ -726,7 +841,10 @@ async fn relay(
                             }
                         }
                         client.set_write_expiry(Some(Instant::now() + s.idle));
-                        if client.send_data_message(kind, &payload).await.is_err() {
+                        if let Err(e) = client.pass_data_message(kind, payload).await {
+                            if e == WsError::NoRoom {
+                                log_no_room(&s.app_id);
+                            }
                             break;
                         }
                     }
@@ -735,13 +853,30 @@ async fn relay(
             close_both().await;
         })
     };
+    // An established session always waits, since the last message of its visitor, so that no rhythm
+    // of messages keeps it out of the ranking. A quiet honest visitor is protected there: the
+    // address with the most waiting connections loses one first.
+    place.wait();
     let client_loop = async {
+        let mut renewed = Instant::now();
         loop {
             client.set_read_expiry(Some(Instant::now() + s.idle));
             let (kind, payload) = match client.next_data_message().await {
-                Ok(m) => m,
+                Ok(m) => {
+                    // Not for each message: one lock is for the table of all connections.
+                    if renewed.elapsed() >= WS_RENEW {
+                        place.wait_anew();
+                        renewed = Instant::now();
+                    }
+                    m
+                }
                 Err(WsError::ReadLimit) => {
                     s.emit_scan_event(b"ws:client", "block", "ws_binary_oversize", 0, b"");
+                    break;
+                }
+                Err(WsError::NoRoom) => {
+                    log_no_room(&s.app_id);
+                    let _ = upstream.send_close(WS_CLOSE_GOING_AWAY, "").await;
                     break;
                 }
                 Err(e) => {
@@ -770,8 +905,15 @@ async fn relay(
             {
                 break;
             }
+            // Ended for another connection while the message was scanned: it goes no further.
+            if place.is_ended() {
+                break;
+            }
             upstream.set_write_expiry(Some(Instant::now() + s.idle));
-            if upstream.send_data_message(kind, &payload).await.is_err() {
+            if let Err(e) = upstream.pass_data_message(kind, payload).await {
+                if e == WsError::NoRoom {
+                    log_no_room(&s.app_id);
+                }
                 break;
             }
         }
@@ -784,6 +926,8 @@ async fn relay(
     };
     tokio::select! {
         biased;
+        // Ended for another connection: cut at once.
+        () = place.ended() => {}
         reason = ended => {
             // The client's frame goes first. A peer that does not answer is cut after the timeout.
             let _ = tokio::time::timeout(WS_END_TIMEOUT, async {

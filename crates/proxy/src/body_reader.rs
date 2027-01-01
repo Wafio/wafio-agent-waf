@@ -9,12 +9,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::OwnedSemaphorePermit;
+use wafio_agent_io::shared_room::{Lease, PACE, SMALL, SharedRoom};
 
+use crate::connections::{Place, STEADY_BYTES, STEADY_WINDOW};
 use crate::head_parser::{self, HeadError};
 use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute, warn_kept};
 
@@ -23,9 +25,16 @@ use crate::spool::{PIECE, Payload, Refused, Spool, SpoolFile, once_a_minute, war
 pub struct Body {
     pub data: Payload,
     pub trailers: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The shared room a long body that stayed in memory takes, until it is done with.
-    pub room: Option<OwnedSemaphorePermit>,
+    /// What it takes of the memory that all bodies share, until it is done with.
+    pub room: Room,
 }
+
+/// The place of a longer body that stayed in memory, and what the others take.
+#[derive(Default)]
+pub struct Room(
+    #[allow(dead_code)] Option<OwnedSemaphorePermit>,
+    #[allow(dead_code)] Option<Lease>,
+);
 
 /// Why a body was not read to its end.
 #[derive(Debug)]
@@ -37,8 +46,12 @@ pub enum Stop {
     TooLong { data: Vec<u8>, size: usize },
     /// There is no memory to hold what arrived.
     NoMemory,
-    /// What was written of the body to a file cannot be read back.
+    /// No file takes the body and there is no memory for it, or it cannot be read back.
     Spool(Refused),
+    /// Too little came while there was little room for the bodies of others.
+    Slow,
+    /// The connection was ended for another while the body was awaited.
+    Ended,
 }
 
 /// Says that a body could not be held, in one line a minute.
@@ -62,9 +75,30 @@ pub struct BodyState {
     small_buffer: AtomicBool,
     silent_eof: AtomicBool,
     on_disk: AtomicBool,
+    /// The bytes that came from the client.
+    came: AtomicUsize,
+    /// The body holds some of the shared memory; some of the files.
+    in_room: AtomicBool,
+    in_file: AtomicBool,
+    /// The connection the body comes on, which waits while the body does.
+    place: Option<Arc<Place>>,
 }
 
 impl BodyState {
+    pub(crate) fn of(place: Arc<Place>) -> BodyState {
+        BodyState {
+            place: Some(place),
+            ..BodyState::default()
+        }
+    }
+
+    async fn ended(&self) {
+        match &self.place {
+            Some(place) => place.ended().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// The deadline passed while waiting for a fixed-length read or a chunk size: 408, else 400.
     pub fn timeout_is_408(&self) -> bool {
         self.in_raw_read.load(Ordering::Relaxed)
@@ -76,7 +110,7 @@ impl BodyState {
         self.silent_eof.load(Ordering::Relaxed)
     }
 
-    /// The deadline passed while waiting for the disk, which is not the client's doing: 503.
+    /// The deadline passed while waiting for the disk or for memory, which is not the client's doing: 503.
     pub fn on_disk(&self) -> bool {
         self.on_disk.load(Ordering::Relaxed)
     }
@@ -101,8 +135,11 @@ const SMALL_CHUNK: usize = 8 << 10;
 /// address space, which a memory limit of the process or strict overcommit counts in full, so
 /// past this a body's memory grows as the body arrives.
 const CLAIM_CAP: usize = 256 << 20;
-/// The most of a declared body that arrives before the room for long bodies is taken or not.
-const UNCOUNTED_MAX: usize = 1 << 20;
+/// The memory for all bodies up to 64 KiB, for the pieces of longer ones and for those that no file
+/// takes, beyond [`SMALL`] each.
+pub(crate) const BODIES: usize = 64 << 20;
+/// How long a body that no file takes waits for memory.
+const ROOM_WAIT: Duration = Duration::from_secs(20);
 
 /// The part of [`CLAIM_CAP`] in use.
 static CLAIMED: AtomicUsize = AtomicUsize::new(0);
@@ -145,9 +182,15 @@ impl Drop for Claim {
 
 /// Where a body is read to: memory, and past what one body may hold there, a file, with memory
 /// as the buffer of the next piece. Where the file takes no more, all of it is in memory, as
-/// without files.
+/// without files, when there is room for that.
 struct Sink<'a> {
     mem: Vec<u8>,
+    /// What `mem` takes of the room that all bodies share, when it is more than [`SMALL`].
+    lease: Lease,
+    /// The place of a longer body that stays in memory.
+    kept: Option<OwnedSemaphorePermit>,
+    /// The declared length of the body.
+    whole: Option<usize>,
     spool: Option<&'a Arc<Spool>>,
     file: Option<SpoolFile>,
     /// How many bytes of a refused body the decision looks at, and those bytes of a body that is
@@ -158,10 +201,19 @@ struct Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(spool: Option<&'a Arc<Spool>>, keep: usize, st: &'a BodyState) -> Sink<'a> {
+    fn new(
+        spool: Option<&'a Arc<Spool>>,
+        lease: Lease,
+        whole: Option<usize>,
+        keep: usize,
+        st: &'a BodyState,
+    ) -> Sink<'a> {
         Sink {
             st,
             mem: Vec::new(),
+            lease,
+            kept: None,
+            whole,
             spool,
             file: None,
             keep,
@@ -177,16 +229,27 @@ impl<'a> Sink<'a> {
     async fn flush(&mut self, spool: &Arc<Spool>) -> Result<(), Stop> {
         let file = match &mut self.file {
             Some(file) => file,
-            None => {
-                self.start = self.mem[..self.keep.min(self.mem.len())].to_vec();
-                self.file.insert(spool.file())
-            }
+            None => self
+                .file
+                .insert(spool.body_file(self.lease.client().clone())),
         };
+        let more = self
+            .keep
+            .saturating_sub(self.start.len())
+            .min(self.mem.len());
+        self.start.extend_from_slice(&self.mem[..more]);
         self.st.on_disk.store(true, Ordering::Relaxed);
+        self.st.in_file.store(true, Ordering::Relaxed);
         match file.append(&mut self.mem).await {
             Ok(()) => self.mem.shrink_to(PIECE),
             Err(why) => {
                 warn_kept(&why);
+                let len = file.len() + self.mem.len();
+                if !self.lease.grow(self.whole.unwrap_or(len), ROOM_WAIT).await {
+                    return Err(Stop::Spool(why));
+                }
+                self.st.in_file.store(false, Ordering::Relaxed);
+                self.st.in_room.store(true, Ordering::Relaxed);
                 let mut data = file.read_back(self.mem.len()).await.map_err(Stop::Spool)?;
                 data.extend_from_slice(&self.mem);
                 self.mem = data;
@@ -197,7 +260,59 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<Payload, Stop> {
+    /// How many of the next `n` bytes memory takes now. What it holds goes to the file first where
+    /// it must.
+    async fn next_step(&mut self, n: usize) -> Result<usize, Stop> {
+        let len = self.mem.len();
+        if self.kept.is_some() {
+            return Ok(n);
+        }
+        let Some(spool) = self.spool else {
+            // A body in chunks asks for as much again as it has.
+            let want = self.whole.unwrap_or(len + n.min(len.max(FIRST_RESERVE)));
+            if want > SMALL {
+                self.st.on_disk.store(true, Ordering::Relaxed);
+                if !self.lease.grow(want, ROOM_WAIT).await {
+                    return Err(Stop::NoMemory);
+                }
+                self.st.on_disk.store(false, Ordering::Relaxed);
+                self.st.in_room.store(true, Ordering::Relaxed);
+            }
+            return Ok(n.min(want - len));
+        };
+        let hold = if self.file.is_some() {
+            PIECE
+        } else {
+            spool.memory_per_body().max(self.keep)
+        };
+        // Without room for so much, the body goes to its file in small pieces.
+        let mut most = hold.min(len + n);
+        if most > SMALL {
+            if self.lease.take(most) {
+                self.st.in_room.store(true, Ordering::Relaxed);
+            } else {
+                most = SMALL;
+            }
+        }
+        if len < most {
+            return Ok(most - len);
+        }
+        // Memory holds what one body may. A longer one stays there while the place for long bodies
+        // lasts.
+        if self.file.is_none()
+            && let Some(whole) = self.whole.filter(|&whole| whole > hold)
+            && let Some(kept) = spool.keep_resident(whole)
+        {
+            self.kept = Some(kept);
+            self.lease.clear();
+            self.st.in_room.store(false, Ordering::Relaxed);
+            return Ok(n);
+        }
+        self.flush(spool).await?;
+        Ok(0)
+    }
+
+    async fn finish(mut self) -> Result<(Payload, Room), Stop> {
         if let Some(spool) = self.spool
             && self.file.is_some()
             && !self.mem.is_empty()
@@ -205,8 +320,8 @@ impl<'a> Sink<'a> {
             self.flush(spool).await?;
         }
         Ok(match self.file {
-            Some(file) => Payload::File(file),
-            None => Payload::Memory(self.mem),
+            Some(file) => (Payload::File(file), Room::default()),
+            None => (Payload::Memory(self.mem), Room(self.kept, Some(self.lease))),
         })
     }
 
@@ -225,6 +340,7 @@ struct Rd<'a, R> {
     buffer: &'a mut BytesMut,
     /// The read buffer size: what a trailer block may take from its first byte.
     cap: usize,
+    st: &'a BodyState,
 }
 
 impl<R: AsyncRead + Unpin> Rd<'_, R> {
@@ -232,7 +348,10 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
     async fn fill(&mut self) -> Result<(), ()> {
         self.buffer.reserve(8192);
         match self.io.read_buf(self.buffer).await {
-            Ok(n) if n > 0 => Ok(()),
+            Ok(n) if n > 0 => {
+                self.st.came.fetch_add(n, Ordering::Relaxed);
+                Ok(())
+            }
             _ => Err(()),
         }
     }
@@ -288,36 +407,26 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
             let left = end - data.len();
             let mut window = (&mut *data).limit(left);
             match self.io.read_buf(&mut window).await {
-                Ok(n) if n > 0 => claim.filled(n),
+                Ok(n) if n > 0 => {
+                    self.st.came.fetch_add(n, Ordering::Relaxed);
+                    claim.filled(n);
+                }
                 _ => return Err(Stop::Failed),
             }
         }
         Ok(())
     }
 
-    /// Appends the next `n` body bytes to the sink: [`Rd::append`] in memory, a piece at a
-    /// time past what one body may hold there.
-    async fn take(
-        &mut self,
-        sink: &mut Sink<'_>,
-        mut n: usize,
-        whole: Option<usize>,
-    ) -> Result<(), Stop> {
+    /// Appends the next `n` body bytes to the sink: [`Rd::append`], as much at a time as memory
+    /// takes.
+    async fn take(&mut self, sink: &mut Sink<'_>, mut n: usize) -> Result<(), Stop> {
         while n > 0 {
-            // Anew each time: a file that takes no more leaves the rest to memory.
-            let Some(spool) = sink.spool else {
-                return self.append(&mut sink.mem, n, whole).await;
-            };
-            let hold = spool.memory_per_body().max(sink.keep);
-            let most = if sink.file.is_some() { PIECE } else { hold };
-            let step = n.min(most.saturating_sub(sink.mem.len()));
-            if step == 0 {
-                sink.flush(spool).await?;
-                continue;
-            }
-            // A body that goes to a file claims nothing for its whole length.
-            self.append(&mut sink.mem, step, whole.filter(|&w| w <= hold))
-                .await?;
+            let step = sink.next_step(n).await?;
+            // Only a body that stays in memory as a whole claims its whole length.
+            let whole = sink
+                .whole
+                .filter(|_| sink.kept.is_some() || sink.spool.is_none());
+            self.append(&mut sink.mem, step, whole).await?;
             n -= step;
         }
         Ok(())
@@ -404,7 +513,8 @@ impl<R: AsyncRead + Unpin> Rd<'_, R> {
 
 /// Reads the body the head declares from `buf` (bytes already read) and then `io`. A body over
 /// `limit` is not read past its first `keep` bytes; `cap` is the read buffer size; `spool` takes a
-/// body too long for memory; `st` classifies a deadline that cuts the read off and a trailer that
+/// body too long for memory; `bodies` is the memory that all bodies share, with the client whose
+/// share this one counts in; `st` classifies a deadline that cuts the read off and a trailer that
 /// is too big.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_framed_body<R: AsyncRead + Unpin>(
@@ -415,88 +525,160 @@ pub async fn read_framed_body<R: AsyncRead + Unpin>(
     keep: usize,
     cap: usize,
     spool: Option<&Arc<Spool>>,
+    bodies: (&Arc<SharedRoom>, Arc<[u8]>),
     st: &BodyState,
 ) -> Result<Body, Stop> {
-    let mut rd = Rd {
+    // Neither a length nor chunked: a request has no body.
+    if content_length == -2 {
+        return Ok(Body::default());
+    }
+    let (room, client) = bodies;
+    let lease = Lease::new(room.clone(), client.clone());
+    let rd = Rd {
         io,
         buffer: buf,
         cap,
+        st,
     };
-    match content_length {
-        // Neither a length nor chunked: a request has no body.
-        -2 => Ok(Body::default()),
-        -1 => {
-            let mut sink = Sink::new(spool, keep, st);
-            loop {
-                let size = rd.read_chunk_length(st).await?;
-                if size == 0 {
-                    break;
-                }
-                st.in_raw_read.store(true, Ordering::Relaxed);
-                if sink.len() + size > limit {
-                    let total = sink.len() + size;
-                    let more = keep.saturating_sub(sink.len()).min(size);
-                    rd.take(&mut sink, more, None).await?;
-                    return Err(Stop::TooLong {
-                        data: sink.into_start(),
-                        size: total,
-                    });
-                }
-                if size < SMALL_CHUNK {
-                    rd.need(size + 2).await?;
-                }
-                rd.take(&mut sink, size, None).await?;
-                rd.need(2).await?;
-                if &rd.buffer[..2] != b"\r\n" {
-                    return Err(Stop::Failed);
-                }
-                rd.buffer.advance(2);
-            }
-            st.in_raw_read.store(false, Ordering::Relaxed);
-            let trailers = rd.trailer(st).await?;
-            let data = sink.finish().await?;
-            Ok(Body {
-                data,
-                trailers,
-                room: None,
-            })
-        }
-        n => {
-            let n = usize::try_from(n).map_err(|_| ())?;
-            st.in_raw_read.store(true, Ordering::Relaxed);
-            if n > limit {
-                let mut data = Vec::new();
-                rd.append(&mut data, keep.min(n), None).await?;
-                return Err(Stop::TooLong { data, size: n });
-            }
-            let mut sink = Sink::new(spool, 0, st);
-            let (mut room, mut rest) = (None, n);
-            // A body longer than one may hold in memory stays there while the shared room lasts.
-            // The room is taken once a sixteenth of the body has arrived, or 1 MiB of it: a head
-            // alone takes none, and no more than that stays outside the room.
-            if let Some(spool) = spool.filter(|s| s.may_keep(n)) {
-                let first = (n / 16).min(UNCOUNTED_MAX).max(spool.memory_per_body());
-                rd.append(&mut sink.mem, first, None).await?;
-                rest -= first;
-                room = spool.keep_resident(n);
-                if room.is_some() {
-                    sink.spool = None;
-                }
-            }
-            rd.take(&mut sink, rest, Some(n)).await?;
-            let data = sink.finish().await?;
-            Ok(Body {
-                data,
-                trailers: Vec::new(),
-                room,
-            })
-        }
+    let read = read_whole(rd, content_length, limit, keep, spool, lease, st);
+    tokio::pin!(read);
+    // A body that is all in the buffer is done at the first poll. Only a missing byte makes the
+    // connection wait.
+    tokio::select! {
+        biased;
+        done = &mut read => return done,
+        () = std::future::ready(()) => {}
     }
+    if let Some(place) = &st.place {
+        place.begin();
+    }
+    let (mut before, mut window, mut windows) = (0, 0, 0);
+    let done = loop {
+        tokio::select! {
+            biased;
+            () = st.ended() => return Err(Stop::Ended),
+            done = tokio::time::timeout(STEADY_WINDOW, &mut read) => {
+                if let Ok(done) = done {
+                    break done;
+                }
+            }
+        }
+        let came = st.came.load(Ordering::Relaxed);
+        if let Some(place) = &st.place {
+            if came >= window + STEADY_BYTES {
+                place.steady();
+            } else if st.on_disk() {
+                // The agent's own wait: no time against the client, and no credit either.
+                place.wait_anew();
+            }
+        }
+        window = came;
+        // The rest goes by [`PACE_TIME`], three windows.
+        windows += 1;
+        if windows % 3 != 0 {
+            continue;
+        }
+        // A client that sends next to nothing keeps no room that others wait for. While there are
+        // files for the others, nobody waits for memory.
+        let slow = came < before + PACE && !st.on_disk();
+        before = came;
+        let scarce = || {
+            let holds = st.in_file.load(Ordering::Relaxed) || st.in_room.load(Ordering::Relaxed);
+            holds
+                && room.is_waited_for(&client)
+                && spool.is_none_or(|spool| spool.is_scarce(&client))
+        };
+        if slow && scarce() {
+            return Err(Stop::Slow);
+        }
+    };
+    match &st.place {
+        Some(place) if !place.serve() => Err(Stop::Ended),
+        _ => done,
+    }
+}
+
+async fn read_whole<R: AsyncRead + Unpin>(
+    mut rd: Rd<'_, R>,
+    content_length: i64,
+    limit: usize,
+    keep: usize,
+    spool: Option<&Arc<Spool>>,
+    lease: Lease,
+    st: &BodyState,
+) -> Result<Body, Stop> {
+    let Ok(whole) = usize::try_from(content_length) else {
+        return read_chunks(rd, limit, Sink::new(spool, lease, None, keep, st), st).await;
+    };
+    st.in_raw_read.store(true, Ordering::Relaxed);
+    if whole > limit {
+        let mut sink = Sink::new(spool, lease, None, keep, st);
+        rd.take(&mut sink, keep.min(whole)).await?;
+        return Err(Stop::TooLong {
+            data: sink.into_start(),
+            size: whole,
+        });
+    }
+    let mut sink = Sink::new(spool, lease, Some(whole), 0, st);
+    rd.take(&mut sink, whole).await?;
+    let (data, room) = sink.finish().await?;
+    Ok(Body {
+        data,
+        trailers: Vec::new(),
+        room,
+    })
+}
+
+async fn read_chunks<R: AsyncRead + Unpin>(
+    mut rd: Rd<'_, R>,
+    limit: usize,
+    mut sink: Sink<'_>,
+    st: &BodyState,
+) -> Result<Body, Stop> {
+    loop {
+        let size = rd.read_chunk_length(st).await?;
+        if size == 0 {
+            break;
+        }
+        st.in_raw_read.store(true, Ordering::Relaxed);
+        if sink.len() + size > limit {
+            let total = sink.len() + size;
+            let more = sink.keep.saturating_sub(sink.len()).min(size);
+            rd.take(&mut sink, more).await?;
+            return Err(Stop::TooLong {
+                data: sink.into_start(),
+                size: total,
+            });
+        }
+        if size < SMALL_CHUNK {
+            rd.need(size + 2).await?;
+        }
+        rd.take(&mut sink, size).await?;
+        rd.need(2).await?;
+        if &rd.buffer[..2] != b"\r\n" {
+            return Err(Stop::Failed);
+        }
+        rd.buffer.advance(2);
+    }
+    st.in_raw_read.store(false, Ordering::Relaxed);
+    let trailers = rd.trailer(st).await?;
+    let (data, room) = sink.finish().await?;
+    Ok(Body {
+        data,
+        trailers,
+        room,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn room() -> (&'static Arc<SharedRoom>, Arc<[u8]>) {
+        static ROOM: std::sync::LazyLock<Arc<SharedRoom>> =
+            std::sync::LazyLock::new(|| SharedRoom::new(BODIES));
+        (&ROOM, b"client".as_slice().into())
+    }
 
     fn bytes(data: Payload) -> Vec<u8> {
         match data {
@@ -509,7 +691,8 @@ mod tests {
         let mut io = input;
         let mut buf = BytesMut::new();
         let st = BodyState::default();
-        let r = read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, None, &st).await;
+        let r =
+            read_framed_body(&mut io, &mut buf, cl, limit, 0, 16 << 10, None, room(), &st).await;
         // What is left: buffered, then still in the stream.
         (r, [&buf[..], io].concat())
     }
@@ -561,7 +744,8 @@ mod tests {
             let mut io = input;
             let mut buf = BytesMut::new();
             let st = BodyState::default();
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, 16 << 10, None, &st).await;
+            let r =
+                read_framed_body(&mut io, &mut buf, -1, 100, 0, 16 << 10, None, room(), &st).await;
             (r.is_err(), st.closed_silently())
         };
         assert_eq!(silent(b"").await, (true, true));
@@ -582,7 +766,7 @@ mod tests {
             let mut buf = BytesMut::from(&b"0\r\n"[..]);
             buf.extend_from_slice(&tail);
             let mut io: &[u8] = b"";
-            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, cap, None, &st).await;
+            let r = read_framed_body(&mut io, &mut buf, -1, 100, 0, cap, None, room(), &st).await;
             (r.is_ok(), st.too_big())
         };
         // X-T: <pad>\r\n\r\n is `pad + 9` bytes from the trailer's first byte.
@@ -621,7 +805,7 @@ mod tests {
             let mut io = input;
             let mut buf = BytesMut::new();
             let st = BodyState::default();
-            match read_framed_body(&mut io, &mut buf, cl, 4, 3, 16 << 10, None, &st).await {
+            match read_framed_body(&mut io, &mut buf, cl, 4, 3, 16 << 10, None, room(), &st).await {
                 Err(Stop::TooLong { data, size }) => (data, size),
                 _ => panic!("not too long"),
             }
@@ -646,9 +830,12 @@ mod tests {
             io: &mut io,
             buffer: &mut buf,
             cap: 16 << 10,
+            st: &st,
         };
-        let mut sink = Sink::new(Some(&spool), 0, &st);
-        assert!(rd.take(&mut sink, n, Some(n)).await.is_err(), "it is cut");
+        let (room, client) = room();
+        let lease = Lease::new(room.clone(), client);
+        let mut sink = Sink::new(Some(&spool), lease, Some(n), 0, &st);
+        assert!(rd.take(&mut sink, n).await.is_err(), "it is cut");
         assert!(sink.mem.capacity() < n, "{}", sink.mem.capacity());
     }
 
@@ -668,7 +855,18 @@ mod tests {
             let (start, mut io) = input.split_at(100);
             let mut buf = BytesMut::from(start);
             let st = BodyState::default();
-            let r = read_framed_body(&mut io, &mut buf, cl, 2 << 20, 0, 16 << 10, None, &st).await;
+            let r = read_framed_body(
+                &mut io,
+                &mut buf,
+                cl,
+                2 << 20,
+                0,
+                16 << 10,
+                None,
+                room(),
+                &st,
+            )
+            .await;
             let data = bytes(r.unwrap().data);
             assert!(data == body, "{cl}");
             if cl > 0 {

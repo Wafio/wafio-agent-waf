@@ -2,28 +2,197 @@
 //! app's folder of static files and the application itself.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::Duration;
 
-use wafio_agent_io::client_ip::outgoing_forwarded_for;
+use bytes::Bytes;
+use wafio_agent_io::client_ip::{is_client_address_header, outgoing_forwarded_for};
 use wafio_agent_io::fastcgi_client::cgi_header_param;
 use wafio_agent_pages::field_paths::{self as fp, RequestFieldRule};
 use wafio_domain::AnalysisResult;
 use wafio_domain::ip_address::IpAddress;
 
-use super::{Call, Decision, Done, answer};
+use super::score::{LateLogin, login_result};
+use super::{Call, Decision, Done, answer, gate};
 use crate::cache::{self, Label, Plan};
 use crate::compress;
 use crate::config::{Route, Target};
-use crate::decision::emit_upstream_error_event;
+use crate::decision::upstream_error_event;
 use crate::fastcgi::{FcgiScript, forward_fcgi};
 use crate::proxy::Shared;
 use crate::redirect::{upstream_target, without_prefix};
-use crate::request::InboundRequest;
+use crate::reply_spool::Reply;
+use crate::request::{InboundRequest, title_case_header_key};
 use crate::response::OutboundResponse;
-use crate::spool::Payload;
+use crate::spool::{Payload, Spool};
 use crate::upstream::{Forwarded, Streamed};
 use crate::websocket::Hook;
 
+/// How long the rest of a login page is still read once its visitor is gone.
+const LOGIN_READ_ON: Duration = Duration::from_secs(5);
+
 const UPSTREAM_UNAVAILABLE: &str = r#"{"error":"upstream unavailable"}"#;
+
+/// What the application answered.
+pub(crate) enum Answered {
+    Whole(OutboundResponse),
+    Stream(Arriving),
+}
+
+/// A response whose head is read and whose body is still on its way from the application.
+pub(crate) enum Arriving {
+    Http(Box<Streamed>),
+    /// Read as the application writes it, whether or not the client takes it.
+    Reply(Box<OutboundResponse>, Reply),
+    /// One of the two, whose body also says what came of a login.
+    Login(Box<LateLogin>, Box<Arriving>),
+}
+
+impl Arriving {
+    pub fn head(&self) -> &OutboundResponse {
+        match self {
+            Arriving::Http(s) => &s.head,
+            Arriving::Reply(head, _) => head,
+            Arriving::Login(_, rest) => rest.head(),
+        }
+    }
+
+    pub fn head_mut(&mut self) -> &mut OutboundResponse {
+        match self {
+            Arriving::Http(s) => &mut s.head,
+            Arriving::Reply(head, _) => head,
+            Arriving::Login(_, rest) => rest.head_mut(),
+        }
+    }
+
+    pub fn is_reply(&self) -> bool {
+        match self {
+            Arriving::Http(_) => false,
+            Arriving::Reply(..) => true,
+            Arriving::Login(_, rest) => rest.is_reply(),
+        }
+    }
+
+    /// Whether the body ends where the length in the head says, so that the client's connection
+    /// can be used again. A long HTTP answer with a length closes it.
+    pub fn exact_length(&self) -> bool {
+        match self {
+            Arriving::Http(s) => s.no_room,
+            Arriving::Reply(_, body) => body.length().is_some(),
+            Arriving::Login(_, rest) => rest.exact_length(),
+        }
+    }
+
+    /// Whether the rest can be read before the client takes it: an HTTP answer with a length that is
+    /// no more than the longest one held whole.
+    pub fn can_read_ahead(&self) -> bool {
+        match self {
+            Arriving::Http(s) => {
+                (1..=crate::upstream::WHOLE_BODY_MAX as u64).contains(&s.length)
+                    && !crate::maintenance::is_event_stream(s.head.content_type())
+            }
+            Arriving::Reply(..) => false,
+            Arriving::Login(_, rest) => rest.can_read_ahead(),
+        }
+    }
+
+    /// Whether this is an answer that is held whole when there is room.
+    pub fn had_no_room(&self) -> bool {
+        match self {
+            Arriving::Http(s) => s.no_room,
+            Arriving::Reply(..) => false,
+            Arriving::Login(_, rest) => rest.had_no_room(),
+        }
+    }
+
+    /// Reads the rest of an HTTP answer as the application writes it, so that its connection does
+    /// not wait for the client.
+    pub fn read_ahead(self, spool: &Arc<Spool>, shared: &Arc<Shared>) -> Arriving {
+        match self {
+            Arriving::Http(mut s) => {
+                let head = Box::new(std::mem::take(&mut s.head));
+                Arriving::Reply(head, Reply::of_http(spool, s, shared))
+            }
+            Arriving::Login(login, rest) => {
+                Arriving::Login(login, Box::new(rest.read_ahead(spool, shared)))
+            }
+            reply @ Arriving::Reply(..) => reply,
+        }
+    }
+
+    /// Whether the answer holds a connection to the application and no other is free.
+    pub fn holds_the_last(&self) -> bool {
+        match self {
+            Arriving::Http(s) => s.no_other_slot(),
+            Arriving::Reply(_, body) => body.holds_the_last(),
+            Arriving::Login(_, rest) => rest.holds_the_last(),
+        }
+    }
+
+    /// Whether a client that does not take the answer keeps room that others need.
+    pub fn holds_room(&self) -> bool {
+        match self {
+            Arriving::Http(_) => false,
+            Arriving::Reply(_, body) => body.holds_room(),
+            Arriving::Login(_, rest) => rest.holds_room(),
+        }
+    }
+
+    /// The next piece of the body; `None` at its end.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, String> {
+        match self {
+            Arriving::Http(s) => s.next().await.map_err(|e| e.to_string()),
+            Arriving::Reply(_, body) => Ok(body.next().await?.map(Bytes::from)),
+            Arriving::Login(login, rest) => {
+                let next = Box::pin(rest.next()).await;
+                match &next {
+                    Ok(Some(piece)) => login.take(piece),
+                    Ok(None) | Err(_) => login.tell(),
+                }
+                next
+            }
+        }
+    }
+
+    /// The visitor is gone. The rest of a login page is still read for the score: no more than
+    /// the score looks at, and for [`LOGIN_READ_ON`] at the most. Any other answer is dropped.
+    ///
+    /// The connection's own task reads it, so it keeps the connection's slot of the listener and,
+    /// from an HTTP upstream, the backend's `max_conns` slot the answer already held: no more
+    /// answers are read at once than could be on their way to visitors.
+    pub async fn visitor_left(mut self) {
+        let Arriving::Login(login, rest) = &mut self else {
+            return;
+        };
+        let read = async {
+            while !login.is_full()
+                && let Ok(Some(piece)) = rest.next().await
+            {
+                login.take(&piece);
+            }
+        };
+        // Dropping the answer then tells the score what was read.
+        let _ = tokio::time::timeout(LOGIN_READ_ON, read).await;
+    }
+
+    /// Gives back the upstream connection of a body that ended. A FastCGI one went back to its
+    /// pool with the end of the reply.
+    pub async fn finish(mut self, shared: &Shared) {
+        while let Arriving::Login(_, rest) = self {
+            self = *rest;
+        }
+        if let Arriving::Http(s) = self {
+            s.finish(shared).await;
+        }
+    }
+}
+
+/// The longest FastCGI reply body that is held whole: what the HTTP path reads whole, and any on a
+/// path whose rules rewrite the body (`None`).
+fn fcgi_whole_limit(route: &Route, fwd_path: &[u8]) -> Option<usize> {
+    (!crate::upstream::rewrites_response_body(route, fwd_path))
+        .then(|| crate::upstream::whole_limit(route))
+}
 
 /// A WebSocket handshake the route takes over: the hook decides, with the merged verdict.
 pub(super) fn websocket(c: &Call, dec: &Decision, verdict: &AnalysisResult) -> Done {
@@ -44,7 +213,11 @@ pub(super) fn websocket(c: &Call, dec: &Decision, verdict: &AnalysisResult) -> D
         &wsv,
     ) {
         Hook::Respond(r) => Done::Respond(r),
-        Hook::Takeover(plan) => Done::Upgrade(plan),
+        Hook::Takeover(plan) => {
+            c.bot.sent();
+            c.bot.upgraded();
+            Done::Upgrade(plan)
+        }
     }
 }
 
@@ -72,6 +245,9 @@ pub(super) async fn enter_cache(
     match cache::enter(&c.cache_context(), ask).await {
         cache::Entered::Answer(copy, label) => {
             let hit = from_copy(c.route, *copy, label);
+            if let Some(page) = seen_answer(c, dec, &hit) {
+                return ControlFlow::Break(page);
+            }
             c.record(dec, hit.status);
             ControlFlow::Break(hit)
         }
@@ -105,9 +281,18 @@ pub(super) async fn static_files(c: &Call<'_>, dec: &Decision, plan: &Plan) -> O
             }
             f.head.status
         }
-        Done::Stream(s) => s.head.status,
+        Done::Stream(s) => s.head().status,
         Done::Upgrade(_) => 101,
     };
+    let head = match &done {
+        Done::Respond(r) => Some(r),
+        Done::File(f) => Some(&f.head),
+        Done::Stream(s) => Some(s.head()),
+        Done::Upgrade(_) => None,
+    };
+    if let Some(page) = head.and_then(|head| seen_answer(c, dec, head)) {
+        return Some(Done::Respond(page));
+    }
     c.record(dec, status);
     Some(done)
 }
@@ -125,8 +310,40 @@ pub(super) async fn take_turn(
     };
     let (copy, label) = cache::take_turn(&c.cache_context(), ask, pending).await?;
     let hit = from_copy(c.route, *copy, label);
+    if let Some(page) = seen_answer(c, dec, &hit) {
+        return Some(page);
+    }
     c.record(dec, hit.status);
     Some(hit)
+}
+
+/// Tells the score what answers the request. A `GET` that got a page may only now count as a bot,
+/// or be asked to pass the check: then this returns what goes out in the answer's place.
+fn seen_answer(c: &Call<'_>, dec: &Decision, head: &OutboundResponse) -> Option<OutboundResponse> {
+    if !c.bot.answered(head) {
+        return None;
+    }
+    gate::refuse_answer(c, dec).or_else(|| gate::check_answer(c, dec))
+}
+
+/// The answer to a login post, with what came of the login told to the score. A streamed page
+/// goes to the visitor as it comes, and the score hears of the login when the page has ended.
+fn login_answer(c: &Call<'_>, answered: Answered) -> Answered {
+    match answered {
+        Answered::Whole(r) => {
+            c.bot
+                .login_result(login_result(c.route, c.req, &r, &r.body));
+            Answered::Whole(r)
+        }
+        Answered::Stream(s) => {
+            if let Some(late) = c.bot.login_in_body(s.head()) {
+                return Answered::Stream(Arriving::Login(Box::new(late), Box::new(s)));
+            }
+            c.bot
+                .login_result(login_result(c.route, c.req, s.head(), &[]));
+            Answered::Stream(s)
+        }
+    }
 }
 
 /// The body the application receives, with the encrypt rules applied, and the content type they
@@ -170,16 +387,29 @@ pub(super) async fn forward(
         plan.fills(),
     )
     .await;
+    if let Ok(answered) = &result {
+        let head = match answered {
+            Answered::Whole(r) => r,
+            Answered::Stream(s) => s.head(),
+        };
+        if let Some(page) = seen_answer(c, dec, head) {
+            return answer(page);
+        }
+    }
+    let result = match result {
+        Ok(answered) if c.bot.is_login_post() => Ok(login_answer(c, answered)),
+        other => other,
+    };
     // The application cannot answer and a copy may stand in for it, whether its error comes whole
     // or in pieces: a stream is dropped unread.
-    if let Ok(forwarded) = &result
-        && let Some(stale) = stale_for_failure(c, dec, &pending, forwarded)
+    if let Ok(answered) = &result
+        && let Some(stale) = stale_for_failure(c, dec, &pending, answered)
     {
         return answer(stale);
     }
     match result {
-        Ok(Forwarded::Whole(resp)) => answer(whole_answer(c, dec, plan, &mut pending, resp).await),
-        Ok(Forwarded::Stream(s)) => Ok(streamed_answer(c, dec, plan, s).await),
+        Ok(Answered::Whole(resp)) => answer(whole_answer(c, dec, plan, &mut pending, resp).await),
+        Ok(Answered::Stream(s)) => Ok(streamed_answer(c, dec, plan, s).await),
         Err((kind, e)) => answer(failed_answer(c, dec, plan, &pending, kind, &e)),
     }
 }
@@ -188,11 +418,11 @@ fn stale_for_failure(
     c: &Call<'_>,
     dec: &Decision,
     pending: &cache::Pending,
-    forwarded: &Forwarded,
+    answered: &Answered,
 ) -> Option<OutboundResponse> {
-    let status = match forwarded {
-        Forwarded::Whole(r) => r.status,
-        Forwarded::Stream(s) => s.head.status,
+    let status = match answered {
+        Answered::Whole(r) => r.status,
+        Answered::Stream(s) => s.head().status,
     };
     if !cache::is_failure(status) {
         return None;
@@ -203,9 +433,15 @@ fn stale_for_failure(
         c.route.app_id,
         c.route.backend(&c.req.forward_path).upstream
     );
-    let stale = from_copy(c.route, copy, Label::Stale);
-    c.record(dec, stale.status);
-    Some(stale)
+    Some(sent_copy(c, dec, from_copy(c.route, copy, Label::Stale)))
+}
+
+/// A stored copy that answers in the application's place, or what goes out instead of it.
+fn sent_copy(c: &Call<'_>, dec: &Decision, copy: OutboundResponse) -> OutboundResponse {
+    seen_answer(c, dec, &copy).unwrap_or_else(|| {
+        c.record(dec, copy.status);
+        copy
+    })
 }
 
 async fn whole_answer(
@@ -225,8 +461,7 @@ async fn whole_answer(
             cache::answer_of(&c.cache_context(), copy),
             Label::Miss,
         );
-        c.record(dec, kept.status);
-        return kept;
+        return sent_copy(c, dec, kept);
     }
     if let Some(spec) = &c.route.compression {
         let stats = c.shared.edge.app(&c.route.app_id);
@@ -250,23 +485,24 @@ async fn whole_answer(
     resp
 }
 
-async fn streamed_answer(c: &Call<'_>, dec: &Decision, plan: &Plan, mut s: Box<Streamed>) -> Done {
+async fn streamed_answer(c: &Call<'_>, dec: &Decision, plan: &Plan, mut s: Arriving) -> Done {
     if c.route.compression.is_some() {
         compress::note_streamed(
             &c.shared.edge.app(&c.route.app_id),
             c.req,
             &c.route.session,
-            &s.head,
+            s.head(),
         );
     }
     if let Plan::Lookup(ask) = plan {
         cache::note_streamed(c.route, ask);
     }
-    cache::drop_copies(c.shared, c.route, c.req, c.peer, s.head.status).await;
+    let status = s.head().status;
+    cache::drop_copies(c.shared, c.route, c.req, c.peer, status).await;
     if let Some(label) = plan.label() {
-        cache::tag(c.route, &mut s.head, label);
+        cache::tag(c.route, s.head_mut(), label);
     }
-    c.record(dec, s.head.status);
+    c.record(dec, status);
     Done::Stream(s)
 }
 
@@ -284,21 +520,20 @@ fn failed_answer(
         c.route.backend(&c.req.forward_path).upstream
     );
     if let Some(copy) = cache::on_error(&c.cache_context(), pending) {
-        let stale = from_copy(c.route, copy, Label::Stale);
-        c.record(dec, stale.status);
-        return stale;
+        return sent_copy(c, dec, from_copy(c.route, copy, Label::Stale));
     }
-    emit_upstream_error_event(
-        &c.shared.decisions,
+    c.emit(upstream_error_event(
         &c.route.app_id,
         c.mode,
         &dec.request,
         dec.latency,
-    );
+    ));
     let mut resp = OutboundResponse::with(502, "application/json", UPSTREAM_UNAVAILABLE);
     if let Some(label) = plan.label() {
         cache::tag(c.route, &mut resp, label);
     }
+    // The request is over: without a status the score would go on counting it as open.
+    c.bot.answered(&resp);
     resp
 }
 
@@ -319,7 +554,7 @@ fn from_copy(route: &Route, mut resp: OutboundResponse, label: Label) -> Outboun
 /// error is what the log says: how the request failed, and why.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_upstream(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     route: &Route,
     req: &InboundRequest,
     peer: &IpAddress,
@@ -328,7 +563,7 @@ pub(crate) async fn send_upstream(
     ct_override: Option<&[u8]>,
     validator: Option<&cache::Validator>,
     keep_copy: bool,
-) -> Result<Forwarded, (&'static str, String)> {
+) -> Result<Answered, (&'static str, String)> {
     let validator = validator.or_else(|| keep_copy.then_some(&cache::NO_CONDITIONS));
     let target = upstream_target(route, req);
     let backend = route.backend(&req.forward_path);
@@ -338,36 +573,32 @@ pub(crate) async fn send_upstream(
             if let Some(ct) = ct_override {
                 hm.insert(b"Content-Type".to_vec(), vec![ct.to_vec()]);
             }
-            // PHP sees the client headers an HTTP upstream does. Every spelling of a CGI param the
-            // agent writes (`X_Forwarded_For`, `X-Real_IP`) goes too: PHP-FPM keeps the last of a
-            // repeated param. With the cache on, an untrusted peer's headers outside the key are
-            // not sent on. `X-Forwarded-Proto` is a trusted proxy's own word, or from any other
-            // peer the scheme the key reads: no third kind of answer.
+            // PHP sees the client headers an HTTP upstream does. The client's lines of the
+            // forwarding headers the agent writes go in every spelling (`X_Forwarded_For`,
+            // `X.Real.IP`): PHP reads them all as one. With the cache on, an untrusted peer's
+            // headers outside the key are not sent on.
             let drop_unkeyed = cache::drops_unkeyed_inputs(route, peer);
-            // The host is the agent's word too, from every peer: a trusted proxy that passes the
-            // client's `X-Forwarded-Host` on would make the application write it into its links,
-            // and the key does not hold it.
-            let cache_on = route.cache_active().is_some();
-            hm.retain(|k, _| {
-                if crate::cache::forwarded_proto(k)
-                    || (drop_unkeyed && crate::cache::unkeyed_input(k))
-                {
-                    return false;
-                }
-                if cache_on && crate::cache::forwarded_host(k) {
-                    return false;
-                }
-                !matches!(
-                    cgi_header_param(k).as_slice(),
-                    b"HTTP_X_REAL_IP" | b"HTTP_X_FORWARDED_FOR" | b"HTTP_X_FORWARDED_PROTO"
-                )
+            // With the cache off, a trusted proxy's `X-Forwarded-Host` stays: the public name it
+            // was asked for. With it on, the key does not hold that name.
+            let proxys_host = route.cache_active().is_none() && cache::trusts(route, peer);
+            hm.retain(|name, _| {
+                let k = crate::upstream::dashed(name);
+                // `Trailer` is in the headers for the rules; an HTTP upstream is not sent it.
+                !(k.eq_ignore_ascii_case(b"Trailer")
+                    || is_client_address_header(&k)
+                    || (crate::cache::forwarded_host(&k)
+                        && !(proxys_host && name.eq_ignore_ascii_case(b"X-Forwarded-Host")))
+                    || crate::cache::forwarded_proto(&k)
+                    || (drop_unkeyed && crate::cache::unkeyed_input(&k)))
             });
+            // `X-Forwarded-Proto` is a trusted proxy's own word, or from any other peer the scheme
+            // the key reads: no third kind of answer.
             if let Some(scheme) = cache::forwarded_scheme(req, cache::trusts(route, peer)) {
                 hm.insert(b"X-Forwarded-Proto".to_vec(), vec![scheme.to_vec()]);
             }
-            if cache_on {
-                hm.insert(b"X-Forwarded-Host".to_vec(), vec![req.host.clone()]);
-            }
+            // Else the host is the agent's word.
+            hm.entry(b"X-Forwarded-Host".to_vec())
+                .or_insert_with(|| vec![req.host.clone()]);
             hm.insert(b"X-Real-IP".to_vec(), vec![remote.as_bytes().to_vec()]);
             hm.insert(
                 b"X-Forwarded-For".to_vec(),
@@ -377,6 +608,29 @@ pub(crate) async fn send_upstream(
                     &route.proxy_config,
                 )],
             );
+            // The request header rules of the app, as on the HTTP path. They act on headers, so a
+            // parameter no header makes (`SCRIPT_FILENAME`) is out of their reach.
+            let rules = &route.proxy_config.request_headers;
+            let set = rules.add.iter().flatten();
+            // A `Cookie` that is set is added to the visitor's cookies, so those stay.
+            let replaced = set
+                .clone()
+                .map(|(name, _)| name)
+                .filter(|name| !name.eq_ignore_ascii_case("cookie"));
+            for name in rules.remove.iter().chain(replaced) {
+                let name = crate::upstream::dashed(name.as_bytes());
+                hm.retain(|k, _| !crate::upstream::dashed(k).eq_ignore_ascii_case(&name));
+            }
+            for (name, value) in set {
+                let name = title_case_header_key(name.as_bytes());
+                let mut value = value.as_bytes().to_vec();
+                if name == b"Cookie"
+                    && let Some(sent) = hm.get(&name)
+                {
+                    value = [sent.join(&b"; "[..]), value].join(&b"; "[..]);
+                }
+                hm.insert(name, vec![value]);
+            }
             if keep_copy {
                 hm.retain(|k, _| cgi_header_param(k) != b"HTTP_ACCEPT_ENCODING");
                 hm.insert(
@@ -387,27 +641,48 @@ pub(crate) async fn send_upstream(
             if let Some(v) = validator {
                 v.apply_map(&mut hm);
             }
+            let most = fcgi_whole_limit(route, &req.forward_path);
             let script = match &req.fcgi_script {
                 Some(FcgiScript::Index(script)) => Some(without_prefix(&backend.strip, script)),
                 _ => None,
             };
-            let answered = if req.fcgi_script == Some(FcgiScript::AddSlash) {
-                Ok(crate::static_files::add_slash(req))
-            } else {
-                forward_fcgi(
-                    pool,
-                    &req.method,
-                    &target,
-                    script,
-                    &req.host,
-                    remote,
-                    &hm,
-                    fbody,
-                )
-                .await
+            let answered = match req.fcgi_script {
+                Some(FcgiScript::AddSlash) => Ok((crate::static_files::add_slash(req), None)),
+                Some(FcgiScript::NoScript) => Ok((OutboundResponse::error(404, "Not Found"), None)),
+                _ => {
+                    forward_fcgi(
+                        pool,
+                        &req.method,
+                        &target,
+                        script,
+                        &req.host,
+                        remote,
+                        &hm,
+                        fbody,
+                        if most.is_some() {
+                            &shared.answers
+                        } else {
+                            &shared.rewritten
+                        },
+                        most,
+                    )
+                    .await
+                }
             };
             answered
-                .map(|mut r| {
+                .map(|(mut r, rest)| {
+                    if let Some(body) = rest {
+                        // Not for an event stream, or a reply that asks not to be buffered: those
+                        // go at their client's pace. Read before the header rules can remove it.
+                        let live = crate::maintenance::is_event_stream(r.content_type())
+                            || r.peek(b"X-Accel-Buffering")
+                                .is_some_and(|v| v.eq_ignore_ascii_case(b"no"));
+                        let spool = shared.spool.as_ref();
+                        let spool = spool.filter(|_| !live && !route.proxy_config.body_spool_off);
+                        crate::upstream::apply_response_header_rules(route, &mut r);
+                        let body = Reply::new(spool, body, std::mem::take(&mut r.room));
+                        return Answered::Stream(Arriving::Reply(Box::new(r), body));
+                    }
                     if !keep_copy {
                         crate::upstream::apply_response_rules(
                             route,
@@ -416,7 +691,7 @@ pub(crate) async fn send_upstream(
                             &mut r,
                         );
                     }
-                    Forwarded::Whole(r)
+                    Answered::Whole(r)
                 })
                 .map_err(|e| ("fastcgi ", e))
         }
@@ -440,10 +715,10 @@ pub(crate) async fn send_upstream(
                 v.apply_http(&mut head);
             }
             let rewrites = crate::upstream::rewrites_response_body(route, &req.forward_path);
-            crate::upstream::forward_http(shared, route, t, head, fbody, !rewrites)
+            crate::upstream::forward_http(shared, route, t, remote, head, fbody, !rewrites)
                 .await
                 .map(|f| match f {
-                    Forwarded::Whole(r) if keep_copy => Forwarded::Whole(r),
+                    Forwarded::Whole(r) if keep_copy => Answered::Whole(r),
                     Forwarded::Whole(mut r) => {
                         crate::upstream::apply_response_rules(
                             route,
@@ -451,11 +726,11 @@ pub(crate) async fn send_upstream(
                             &req.request_target,
                             &mut r,
                         );
-                        Forwarded::Whole(r)
+                        Answered::Whole(r)
                     }
                     Forwarded::Stream(mut s) => {
                         crate::upstream::apply_response_header_rules(route, &mut s.head);
-                        Forwarded::Stream(s)
+                        Answered::Stream(Arriving::Http(s))
                     }
                 })
                 .map_err(|e| ("", e))

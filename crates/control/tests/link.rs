@@ -150,6 +150,8 @@ struct FakeOptions {
     reject: Option<Status>,
     auto_welcome: bool,
     malware: Vec<u8>,
+    /// `stream` takes the call and never answers it.
+    silent: bool,
     /// `DownloadMalwareDatabase` answers with this status.
     download_status: Option<Status>,
 }
@@ -170,6 +172,13 @@ impl AgentControl for Fake {
             return Err(s.clone());
         }
         let (tx, rx) = mpsc::channel(16);
+        if self.options.silent {
+            let _ = self.conns.send(Conn {
+                inbound: req.into_inner(),
+                out: tx,
+            });
+            return std::future::pending().await;
+        }
         if self.options.auto_welcome {
             let w = Welcome {
                 agent_id: "agent-uuid".into(),
@@ -1602,4 +1611,63 @@ fn a_bundle_that_finishes_applying_after_the_stream_is_cut_is_cached_once_the_ru
         1,
         "the bundle that finished applying during the drop is on the disk"
     );
+}
+
+/// A control plane that takes the connection and then says nothing is given up and dialled again,
+/// whether it is silent from the TLS handshake on or from the stream on; not so soon that one which
+/// is only slow is never reached. The clock is moved by hand, since the limit is a minute.
+#[tokio::test]
+async fn a_silent_control_plane_is_dialled_again() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let no_tls = listener.local_addr().unwrap().to_string();
+    let (dialled, mut dials) = mpsc::unbounded_channel();
+    let accepting = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+            let _ = dialled.send(());
+        }
+    });
+    let (no_answer, mut streams) = start_fake(FakeOptions {
+        silent: true,
+        ..Default::default()
+    })
+    .await;
+    let start = |addr: &str, state: &Path| {
+        link(
+            config(addr, "localhost", "client", state),
+            Arc::default(),
+            Arc::default(),
+        )
+        .start()
+    };
+    let (a, b) = (tmpdir("silent-tls"), tmpdir("silent-stream"));
+    let tasks = [start(&no_tls, &a), start(&no_answer, &b)];
+    let first = async {
+        dials.recv().await;
+        streams.recv().await;
+    };
+    let ten = Duration::from_secs(10);
+    tokio::time::timeout(ten, first)
+        .await
+        .expect("both dialled");
+    // Lets both dials reach their wait.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pass = async |seconds| {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    pass(45).await;
+    // The first wait before a new dial is about 1 s.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(dials.try_recv().is_err(), "given up in the TLS handshake");
+    assert!(streams.try_recv().is_err(), "given up on the stream");
+    pass(20).await;
+    let tls = tokio::time::timeout(ten, dials.recv()).await;
+    let stream = tokio::time::timeout(ten, streams.recv()).await;
+    tasks.iter().for_each(|t| t.abort());
+    accepting.abort();
+    assert!(tls.is_ok(), "silent from the TLS handshake on");
+    assert!(stream.is_ok(), "silent from the stream on");
 }
